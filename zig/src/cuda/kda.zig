@@ -28,6 +28,7 @@ pub const Kernels = struct {
     step: cuda.Function,
     out: cuda.Function,
     wy: ?cuda.Function = null,
+    fused_prefill: ?cuda.Function = null,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
 
     pub fn load(m: cuda.Module) !Kernels {
@@ -40,6 +41,11 @@ pub const Kernels = struct {
             if (wy_fn.allowDynamicShared(wy_smem)) |_| {
                 k.wy = wy_fn;
             } else |_| {}
+        }
+        k.fused_prefill = null;
+        var fp_handle: cuda.abi.Function = null;
+        if (m.d.api.cuModuleGetFunction(&fp_handle, m.handle, "tf_glm_kda_fused_prefill") == cuda.abi.success) {
+            k.fused_prefill = .{ .d = m.d, .handle = fp_handle };
         }
         k.pdl = false;
         return k;
@@ -144,6 +150,28 @@ pub fn wy(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, out: u
     a.add(out);
     a.add(state_out);
     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = wy_threads }, .shared = wy_smem, .pdl = false }, stream, &a);
+}
+
+/// W3-3 (L7b-Exact) bit-exact fused serial KDA prefill (`tf_glm_kda_fused_prefill`): leaves `c.p` and `c.state_in` untouched.
+pub fn fusedPrefill(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, out: u64, state_out: u64) !void {
+    try validate(c, rows);
+    const f = ks.fused_prefill orelse return error.FormatNotLoaded;
+    var a: cuda.Args = .{};
+    a.add(@as(c_int, @intCast(c.heads)));
+    a.add(c.p);
+    a.add(@as(c_int, @intCast(c.p_stride)));
+    a.add(@as(c_int, @intCast(c.b_off)));
+    a.add(c.a);
+    a.add(@as(c_int, @intCast(c.a_stride)));
+    a.add(c.g);
+    a.add(@as(c_int, @intCast(c.g_stride)));
+    for ([_]u64{ c.conv_state, c.conv_w, c.state_in, c.a_log, c.dt_bias, c.norm_w }) |v| a.add(v);
+    a.add(c.eps);
+    a.add(c.lower);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(out);
+    a.add(state_out);
+    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = 1024 }, .pdl = false }, stream, &a);
 }
 
 /// kda.replay: the state after the first `rows` saved rows, from state_in.

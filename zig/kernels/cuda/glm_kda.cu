@@ -1,5 +1,6 @@
 // GLM keeps its existing image, entry points, bounds and compiler flags.
 #include "common/kda.cuh"
+#include "common/kda_fused_exact.cuh"
 #include "common/kda_wy.cuh"
 #include "glm_pdl.cuh"
 
@@ -79,4 +80,28 @@ extern "C" __global__ void __launch_bounds__(512, 1) tf_glm_kda_wy_c32_bf16_3t(
     glm_kda_wy::wy_c32_body<2, false>(
         H, P, p_stride, b_off, A, a_stride, G, g_stride,
         cs, cw, state_in, a_log, dt_bias, norm_w, eps, lower, rows, out, state_out);
+}
+
+// W3-3 (L7b-Exact): Single-kernel bit-exact (memcmp == 0) fused serial prep+step+out KDA prefill.
+// Grid: (H, 1, 1), Block: (1024, 1, 1), static smem = 45,888 B, 0 spills.
+// Leaves P (for convShift) and state_in untouched; zero const __restrict__ on producer-written buffers.
+extern "C" __global__ void __launch_bounds__(1024, 1) tf_glm_kda_fused_prefill(
+        int H,
+        const __nv_bfloat16* P, int p_stride, int b_off,
+        const __nv_bfloat16* A, int a_stride,
+        const __nv_bfloat16* G, int g_stride,
+        const __nv_bfloat16* cs,
+        const float* cw,
+        const float* state_in,
+        const float* a_log,
+        const float* dt_bias,
+        const __nv_bfloat16* norm_w,
+        float eps, float lower, int rows,
+        __nv_bfloat16* out,
+        float* state_out) {
+    glm_pdl::enter();
+    __shared__ __align__(16) unsigned char smem[glm_kda_exact::FUSED_SMEM_BYTES];
+    glm_kda_exact::fused_prefill_body<glm_kda_exact::FUSED_TR>(
+        H, P, p_stride, b_off, A, a_stride, G, g_stride,
+        cs, cw, state_in, a_log, dt_bias, norm_w, eps, lower, rows, out, state_out, smem);
 }

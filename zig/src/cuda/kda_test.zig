@@ -138,7 +138,7 @@ test "shared KDA: chunkwise WY loads with allowDynamicShared(95872), launches ex
 
         fn get(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) cuda.abi.Result {
             const span = std.mem.span(name);
-            const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "wy_c32_bf16_3t" };
+            const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "wy_c32_bf16_3t", "fused_prefill" };
             inline for (names, 1..) |suffix, id| if (std.mem.eql(u8, span, "tf_glm_kda_" ++ suffix)) {
                 out.* = @ptrFromInt(id);
                 return 0;
@@ -225,4 +225,23 @@ test "shared KDA: chunkwise WY loads with allowDynamicShared(95872), launches ex
     var no_wy = ks;
     no_wy.wy = null;
     try std.testing.expectError(error.FormatNotLoaded, kda.wy(&no_wy, stream, c, 64, 0xaaaa, 0xbbbb));
+
+    // W3-3 (L7b-Exact) bit-exact fused prefill launch ABI
+    try std.testing.expect(ks.fused_prefill != null);
+    for ([_]usize{ 1, 31, 32, 33, 63, 64, 65, 2048, 4096 }) |rows| {
+        WyCapture.calls = 0;
+        try kda.fusedPrefill(&ks, stream, c, rows, 0xaaaa, 0xbbbb);
+        try std.testing.expectEqual(@as(usize, 1), WyCapture.calls);
+        try std.testing.expectEqual(@as(usize, 8), WyCapture.last.id);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, WyCapture.last.grid);
+        try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, WyCapture.last.block);
+        try std.testing.expectEqual(@as(u32, 0), WyCapture.last.shared);
+        try std.testing.expectEqual(@as(u64, heads), WyCapture.last.args[0]);
+        try std.testing.expectEqual(@as(u64, rows), WyCapture.last.args[16]);
+        try std.testing.expectEqual(@as(u64, 0xaaaa), WyCapture.last.args[17]);
+        try std.testing.expectEqual(@as(u64, 0xbbbb), WyCapture.last.args[18]);
+    }
+    var no_fp = ks;
+    no_fp.fused_prefill = null;
+    try std.testing.expectError(error.FormatNotLoaded, kda.fusedPrefill(&no_fp, stream, c, 64, 0xaaaa, 0xbbbb));
 }

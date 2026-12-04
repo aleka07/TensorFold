@@ -115,6 +115,7 @@ test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GL
         .step = function(&d, 14),
         .out = function(&d, 15),
         .wy = function(&d, 16),
+        .fused_prefill = function(&d, 17),
         .pdl = false,
     };
     const l = layer(32, 4096);
@@ -130,7 +131,7 @@ test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GL
     // Prompt + TF_GLM_KDA_WY=1: WY kernel dispatches for ANY row count (1, 17, 63, 64, 65, 2048, 4096 -> G4)
     for ([_]usize{ 1, 17, 63, 64, 65, 2048, 4096 }) |rows| {
         Rec.n = 0;
-        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true);
+        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true, true);
         try std.testing.expectEqual(@as(usize, 1), Rec.n);
         try std.testing.expectEqual(@as(usize, 16), Rec.ids[0]);
         try std.testing.expectEqual([3]u32{ 32, 1, 1 }, Rec.grids[0]);
@@ -138,28 +139,46 @@ test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GL
         try std.testing.expectEqual(@as(u32, 95872), Rec.shared[0]);
     }
 
-    // TF_GLM_KDA_WY=0 (wy=false) at rows >= 64: clean fallback to stock 3-kernel prep/step/out
+    // Prompt + TF_GLM_KDA_WY=0 (default bit-exact): fused_prefill dispatches for ANY row count!
+    for ([_]usize{ 1, 17, 63, 64, 65, 2048, 4096 }) |rows| {
+        Rec.n = 0;
+        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true, false);
+        try std.testing.expectEqual(@as(usize, 1), Rec.n);
+        try std.testing.expectEqual(@as(usize, 17), Rec.ids[0]);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, Rec.grids[0]);
+        try std.testing.expectEqual(@as(u32, 1024), Rec.blocks[0]);
+        try std.testing.expectEqual(@as(u32, 0), Rec.shared[0]);
+    }
+
+    // Decode (prompt=false) at rows >= 64: clean fallback to stock 3-kernel prep/step/out (writes k/v/g/b saves)
     Rec.n = 0;
-    try kda.chainRows(&ks, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, false);
+    try kda.chainRows(&ks, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, false, false);
     try std.testing.expectEqual(@as(usize, 3), Rec.n);
     try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
 
-    // Decode (!prompt => wy=false) at rows < 64: wide=false -> chain; wide=true -> prep/step/out
+    // Decode (prompt=false) at rows < 64: wide=false -> chain; wide=true -> prep/step/out
     Rec.n = 0;
-    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, false, false);
+    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, false, false, false);
     try std.testing.expectEqual(@as(usize, 1), Rec.n);
     try std.testing.expectEqual(@as(usize, 10), Rec.ids[0]);
 
     Rec.n = 0;
-    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, true, false);
+    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, true, false, false);
     try std.testing.expectEqual(@as(usize, 3), Rec.n);
     try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
 
-    // Smaller-smem device (ks.wy == null): clean fallback to stock prep/step/out even when wy=true
+    // Smaller-smem device (ks.wy == null): prompt with wy=true falls back cleanly to bit-exact fused_prefill;
+    // when fused_prefill == null too, falls back to stock prep/step/out.
     var no_wy = ks;
     no_wy.wy = null;
     Rec.n = 0;
-    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true);
+    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true, true);
+    try std.testing.expectEqual(@as(usize, 1), Rec.n);
+    try std.testing.expectEqual(@as(usize, 17), Rec.ids[0]);
+
+    no_wy.fused_prefill = null;
+    Rec.n = 0;
+    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true, true);
     try std.testing.expectEqual(@as(usize, 3), Rec.n);
     try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
 }
