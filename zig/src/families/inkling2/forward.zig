@@ -1865,6 +1865,9 @@ pub const Forward = struct {
         var nb: usize = 0;
         const hd: usize = c.head_dim;
         const kvw = f.shape.kv * hd;
+        const can_fuse_roce_cm = !async_roce and n == 1 and h == 4608 and k.roce_fuse_cm and k.mix_cluster and k.mix_cl_c4608_v2 != null and f.canRoceAr(1) and (if (f.exchange.nccl.group) |g| g.canRoceConvMixC4608() else false);
+        var attn_mix_fused = false;
+        var final_mix_fused = false;
         // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
         const qp: ?*const Q8Prompt = if (!exact and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
         const mxfp8_qg = qp != null and n >= 128 and f.m.bf16_gemm.?.mxfp8_on;
@@ -1890,7 +1893,10 @@ pub const Forward = struct {
             mix.norm = l.norms;
             const pre: ?MixPlan = if (!exact_mix_v2 and b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
             try prof.mark(.mix_conv);
-            try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, exact);
+            if (!attn_mix_fused) {
+                try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, exact);
+            }
+            attn_mix_fused = false;
             const xq = b.normed;
             const xk = if (global) b.normed + n * h * 2 else xq;
             const xv = if (global) b.normed + 2 * n * h * 2 else xq;
@@ -1912,6 +1918,7 @@ pub const Forward = struct {
             } else 0;
             const boundary = i % c.block_layers == 0;
             var ao: Parts = undefined;
+            var fused_o_cm = false;
             if (async_roce) {
                 // Lever #3 Part 3: 2048-row causal micro-slices overlapping o_proj split-phase RoCE wait_reduce
                 // of slice sl on Side.hi (<=8 CTAs) with Dense+Conv+CausalAttn+o_proj of slice sl+1 on main stream.
@@ -2157,25 +2164,51 @@ pub const Forward = struct {
                     try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
                 }
                 try prof.mark(.o_proj_roce);
-                ao = if (ar_bf16) blk: {
-                    try f.exchange.nccl.group.?.allReduceBf16(s, b.ao, b.ao, n * h * 2);
-                    break :blk .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
-                } else try f.summed(b.ao, n, b.moe);
-                if (boundary) {
-                    try prof.mark(.mix_conv);
-                    if (nb == ops.max_blocks) return error.Inkling2Blocks;
-                    try copy(f.d, b.blocks + nb * n * h * 2, b.x, n * h * 2, s);
-                    // TF_INKLING2_MIX_PRE: the new block's rr and its scores against every later mix query, once
-                    if (pre) |pp| try ops.mixPre(k, s, b.blocks + nb * n * h * 2, pp.qs[nb], pp.nq[nb], n, h, pp.store[nb]);
-                    nb += 1;
+                if (can_fuse_roce_cm and ar_bf16 and (nb + @intFromBool(boundary)) <= ops.max_blocks) {
+                    try f.exchange.nccl.group.?.allReduceConvMixC4608(s, .{
+                        .ar_in = b.ao,
+                        .blocks_base = b.blocks,
+                        .bx = b.x,
+                        .resid = b.resid,
+                        .conv_state = cv[2],
+                        .conv_w = l.attn_conv,
+                        .conv_hist = histAt(hs, i, 2),
+                        .conv_segs = conv_segs,
+                        .mix_query = l.mlp_query,
+                        .mix_norm0 = l.mlp_norm,
+                        .mix_norm1 = 0,
+                        .mix_norm2 = 0,
+                        .mix_out = b.normed,
+                        .nb_before = @intCast(nb),
+                        .boundary = @intFromBool(boundary),
+                        .mode = 1,
+                        .eps = c.eps,
+                    }, 1);
+                    if (boundary) nb += 1;
+                    fused_o_cm = true;
+                } else {
+                    ao = if (ar_bf16) blk: {
+                        try f.exchange.nccl.group.?.allReduceBf16(s, b.ao, b.ao, n * h * 2);
+                        break :blk .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
+                    } else try f.summed(b.ao, n, b.moe);
+                    if (boundary) {
+                        try prof.mark(.mix_conv);
+                        if (nb == ops.max_blocks) return error.Inkling2Blocks;
+                        try copy(f.d, b.blocks + nb * n * h * 2, b.x, n * h * 2, s);
+                        // TF_INKLING2_MIX_PRE: the new block's rr and its scores against every later mix query, once
+                        if (pre) |pp| try ops.mixPre(k, s, b.blocks + nb * n * h * 2, pp.qs[nb], pp.nq[nb], n, h, pp.store[nb]);
+                        nb += 1;
+                    }
                 }
             }
-            try prof.mark(.mix_conv);
-            try f.convRun(.{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
-            var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
-            for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
-            mm.norm[0] = l.mlp_norm;
-            try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, exact);
+            if (!fused_o_cm) {
+                try prof.mark(.mix_conv);
+                try f.convRun(.{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
+                var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+                for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
+                mm.norm[0] = l.mlp_norm;
+                try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, exact);
+            }
             try prof.mark(.router);
             if (exact and ops.routes(k, @min(n, ops.q8_tc_rows_max), c.experts, h, c.topk) and @min(n, ops.q8_tc_rows_max) * 4 <= stage_tail) {
                 var r0: usize = 0;
@@ -2312,25 +2345,80 @@ pub const Forward = struct {
                 else => {},
             };
             if (!moe_async_done) try prof.mark(.moe_combine_roce);
-            const mo: Parts = if (moe_async_done)
-                .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true }
-            else if (moe_is_bf16) blk: {
-                try f.exchange.nccl.group.?.allReduceBf16(f.stream, out, b.moe, n * h * 2);
-                break :blk .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
-            } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
-            try prof.mark(.mix_conv);
-            try f.convRun(.{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
+            var fused_mlp_cm = false;
+            if (can_fuse_roce_cm and !moe_async_done and moe_is_bf16 and out == b.moe and nb <= ops.max_blocks) {
+                if (i + 1 < f.w.layers.len) {
+                    const nl = &f.w.layers[i + 1];
+                    if (nl.nq == 1 or nl.nq == 3) {
+                        try f.exchange.nccl.group.?.allReduceConvMixC4608(f.stream, .{
+                            .ar_in = out,
+                            .blocks_base = b.blocks,
+                            .bx = b.x,
+                            .resid = b.resid,
+                            .conv_state = cv[3],
+                            .conv_w = l.mlp_conv,
+                            .conv_hist = histAt(hs, i, 3),
+                            .conv_segs = conv_segs,
+                            .mix_query = nl.attn_query,
+                            .mix_norm0 = nl.norms[0],
+                            .mix_norm1 = if (nl.nq == 3) nl.norms[1] else 0,
+                            .mix_norm2 = if (nl.nq == 3) nl.norms[2] else 0,
+                            .mix_out = b.normed,
+                            .nb_before = @intCast(nb),
+                            .boundary = 0,
+                            .mode = 2,
+                            .eps = c.eps,
+                        }, nl.nq);
+                        attn_mix_fused = true;
+                        fused_mlp_cm = true;
+                    }
+                } else if (!(f.skip_logits and !f.defer_head and f.taps == null)) {
+                    try f.exchange.nccl.group.?.allReduceConvMixC4608(f.stream, .{
+                        .ar_in = out,
+                        .blocks_base = b.blocks,
+                        .bx = b.x,
+                        .resid = b.resid,
+                        .conv_state = cv[3],
+                        .conv_w = l.mlp_conv,
+                        .conv_hist = histAt(hs, i, 3),
+                        .conv_segs = conv_segs,
+                        .mix_query = f.w.out_query,
+                        .mix_norm0 = f.w.norm,
+                        .mix_norm1 = 0,
+                        .mix_norm2 = 0,
+                        .mix_out = b.normed,
+                        .nb_before = @intCast(nb),
+                        .boundary = 0,
+                        .mode = 2,
+                        .eps = c.eps,
+                    }, 1);
+                    final_mix_fused = true;
+                    fused_mlp_cm = true;
+                }
+            }
+            if (!fused_mlp_cm) {
+                const mo: Parts = if (moe_async_done)
+                    .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true }
+                else if (moe_is_bf16) blk: {
+                    try f.exchange.nccl.group.?.allReduceBf16(f.stream, out, b.moe, n * h * 2);
+                    break :blk .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
+                } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
+                try prof.mark(.mix_conv);
+                try f.convRun(.{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
+            }
         }
         try prof.mark(.other);
         try prof.end48L();
         try prof.finishAndLog(n, p.ni, p.last, async_roce);
         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
         if (f.skip_logits and !f.defer_head and f.taps == null) return; // nothing draws from this call's rows
-        var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
-        for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
-        fm.norm[0] = f.w.norm;
-        const fpre: u64 = if (!exact_mix_v2 and b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
-        try ops.mixWithExact(k, s, fm, fpre, exact);
+        if (!final_mix_fused) {
+            var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+            for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
+            fm.norm[0] = f.w.norm;
+            const fpre: u64 = if (!exact_mix_v2 and b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
+            try ops.mixWithExact(k, s, fm, fpre, exact);
+        }
         if (f.taps) |t| if (!t.prenorm48) try f.tap(t, b.normed, n, tap_layers.len - 1);
         if (f.skip_logits or f.defer_head) return; // taps only, or caller runs `runHead` in stripes
         var head_in: u64 = undefined;

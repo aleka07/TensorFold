@@ -71,6 +71,7 @@ pub const Kernels = struct {
     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
     roce_ar_bf16: bool, // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
+    roce_fuse_cm: bool, // TF_INKLING2_ROCE_FUSE_CM (default on): spin-hiding RoCE+conv+mix mega-kernel for r==1, C==4608
     moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
     moe_half: bool, // TF_INKLING2_MOE_HALF: the experts' whole swap beside the combine of this rank's own rows
     prompt_tail: cuda.Function,
@@ -118,6 +119,7 @@ pub const Kernels = struct {
     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
     q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
+    route_v2: ?cuda.Function = null, // TF_INKLING2_ROUTE_V2 (default on): 96-CTA x 128t float4-ldcg topk r=1 router (0-ULP)
     route_m4: cuda.Function, // tf_ink2_route_m4: multi-row (up to 4 rows/CTA) weight-reusing fused router
     route_m8: cuda.Function, // tf_ink2_route_m8: multi-row (up to 8 rows/CTA) weight-reusing fused router
     route_batch: ?[2]cuda.Function = null, // TF_INKLING2_ROUTE_BATCH (default on, sm_80+): 0-ULP 2D cp.async multi-row router (rows 5..32)
@@ -151,6 +153,7 @@ pub const Kernels = struct {
             .tiles2 = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_TILES2", true),
             .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
             .roce_ar_bf16 = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_AR_BF16", true),
+            .roce_fuse_cm = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_FUSE_CM", true),
             .moe_pipe = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_PIPE", false),
             .moe_half = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_HALF", false),
             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
@@ -207,6 +210,7 @@ pub const Kernels = struct {
             .top1_parts = try mod.function("tf_ink2_top1_parts"),
             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
             .route = try mod.function("tf_ink2_route"),
+            .route_v2 = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_V2", true)) try mod.function("tf_ink2_route_v2") else null,
             .route_m4 = try mod.function("tf_ink2_route_m4"),
             .route_m8 = try mod.function("tf_ink2_route_m8"),
             .route_batch = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_BATCH", true) and try d.currentCapability() >= 80) .{ try mod.function("tf_ink2_route_batch_r4"), try mod.function("tf_ink2_route_batch_r8") } else null,
@@ -648,6 +652,9 @@ pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bia
     a.add(done);
     const gy: u32 = @intCast((experts + 7) / 8);
     if (rows == 1) {
+        if (k.route_v2) |rv2| {
+            return goDep(k, rv2, s, .{ .x = 1, .y = @intCast((experts + 3) / 4) }, 128, &a);
+        }
         return goDep(k, k.route, s, .{ .x = 1, .y = gy }, 256, &a);
     }
     a.add(int(rows));

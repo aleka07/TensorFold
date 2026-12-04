@@ -159,6 +159,17 @@ pub const Group = struct {
         return g.fast.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
     }
 
+    /// Whether the spin-hiding fused RoCE+conv+mix mega-kernel (r == 1, C == 4608, non-RSAG) is available.
+    pub fn canRoceConvMixC4608(g: *const Group) bool {
+        if (g.fast) |f| return f.fitsAllReduce(4608 * 2) and !f.canUseRsag(4608 * 2);
+        return false;
+    }
+
+    /// Spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r == 1, C == 4608, nb <= 8).
+    pub fn allReduceConvMixC4608(g: *const Group, s: Stream, cm: roce.Gather.ConvMixArgs, nq: usize) !void {
+        return g.fast.?.allReduceConvMixC4608(s.handle, cm, nq);
+    }
+
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
     fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
         if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;
