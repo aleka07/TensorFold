@@ -7,9 +7,9 @@ pub const slots = 4;
 pub const flag_stride = 128;
 pub const ctrl_bytes = 256; // 64 u32 words: fits c_probe for max_world * max_hcas
 
-/// Payloads at or below 16 KiB use a single full-width stripe (stripe 0) to halve MMIO doorbells and relay tails.
+/// Payloads at or below 32 KiB use a single full-width stripe (stripe 0) to halve MMIO doorbells and relay tails.
 /// Must match SINGLE_STRIPE_MAX_PACKS * 16 in zig/kernels/cuda/roce_gather.cu.
-pub const single_stripe_max: usize = 16 * 1024;
+pub const single_stripe_max: usize = 32 * 1024;
 
 /// Host-only RoCE control mailbox (for follow.zig <= 448 B control envelopes, zero GPU sync):
 /// Each 512 B slot stores: [0..8) seq_head: u64, [8..12) msg_len: u32, [12..16) pad: u32,
