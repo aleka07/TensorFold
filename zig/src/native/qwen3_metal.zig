@@ -39,6 +39,7 @@ fn memory(_: ?*anyopaque, reset: bool) ?api.Memory {
 pub fn refusal(a: Allocator, o: api.Open) !?[]const u8 {
     if (try o.slideRefusal(a, "Macs")) |why| return why;
     if (o.kv8) return "--kv-cache fp8 keeps fp8 caches on CUDA; the Metal engines keep bf16: serve without it";
+    if (o.kv4) return "--kv-cache int4 keeps int4 caches on CUDA; the Metal engines keep bf16: serve without it";
     if (o.tp != 1 or o.rank != 0) return "--tp: Qwen3 embeddings on Metal use one device";
     if (o.precision != null) return "--precision: Qwen3 embedding checkpoints use their stored BF16 precision";
     if (o.loops != null) return "--loops: Qwen3 embedding checkpoints have no recurrent blocks";

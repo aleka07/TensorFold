@@ -1,4 +1,4 @@
-//! Inkling 2 on CUDA is admitted only as it was run: on GB10 (sm_121) at two ranks, placed by TF_INKLING2_RANK/WORLD.
+//! Inkling 2 on CUDA is admitted on GB10 (sm_121) at two or four ranks, placed by TF_INKLING2_RANK/WORLD.
 const std = @import("std");
 const cuda = @import("cuda");
 const environment = @import("sys").environment;
@@ -7,7 +7,7 @@ pub const Refusal = error{ Inkling2RequiresSm121, Inkling2RequiresTwoRanks };
 
 pub fn admit(sm: u32, world: usize) Refusal!void {
     if (sm != 121) return error.Inkling2RequiresSm121;
-    if (world != 2) return error.Inkling2RequiresTwoRanks;
+    if (world != 2 and world != 4) return error.Inkling2RequiresTwoRanks;
 }
 
 /// The first check of the family's open: the device's capability, then the rank count, before any image loads.
@@ -18,7 +18,7 @@ pub fn check(ctx: *const cuda.Context, world: usize) (Refusal || cuda.Error)!voi
 pub fn explain(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.Inkling2RequiresSm121 => "Inkling 2 on CUDA is validated on GB10 (sm_121) only",
-        error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on exactly two ranks: set TF_INKLING2_RANK (0 or 1) and TF_INKLING2_WORLD=2",
+        error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on 2 or 4 ranks: set TF_INKLING2_RANK (0..world-1) and TF_INKLING2_WORLD=2 or 4",
         error.Inkling2NoRank => "TF_INKLING2_RANK and TF_INKLING2_WORLD go together, with the rank below the world",
         else => null,
     };

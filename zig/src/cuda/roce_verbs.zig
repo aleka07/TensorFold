@@ -1,7 +1,7 @@
 //! libibverbs for the RoCE all-gather (rdma-core's verbs.h ABI, offsets checked) and the HCA and GID lookups.
 const std = @import("std");
 
-pub const max_hcas = 2;
+pub const max_hcas = 4;
 
 // -- libibverbs (the ABI of rdma-core's verbs.h; offsets checked against its headers) ---------------------------------
 pub const Device = opaque {};
@@ -131,14 +131,20 @@ pub fn hcaSetting() !?[*:0]const u8 {
     return std.c.getenv("NCCL_IB_HCA");
 }
 
-/// The HCAs to stripe over, at most two: TF_ROCE_HCA, else NCCL_IB_HCA without "=^" prefixes or ":port" suffixes.
+/// The HCAs to stripe over: positive list from TF_ROCE_HCA or NCCL_IB_HCA without "=" prefixes or ":port" suffixes.
+/// Refuses "^" exclude syntax (call `resolveHcas` so sysfs is enumerated and excluded devices are filtered out).
 pub fn hcaNames(given: ?[*:0]const u8, names: *[max_hcas][64]u8, lens: *[max_hcas]usize) !u32 {
     const raw = given orelse return error.NoHca;
+    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '^' or std.mem.startsWith(u8, trimmed, "=^")) return error.NoHca;
     var n: u32 = 0;
-    var it = std.mem.tokenizeScalar(u8, std.mem.span(raw), ',');
+    var it = std.mem.tokenizeScalar(u8, trimmed, ',');
     while (it.next()) |w| {
+        const tw = std.mem.trim(u8, w, " \t\r\n");
+        if (tw.len == 0) continue;
+        if (tw[0] == '^' or std.mem.startsWith(u8, tw, "=^")) return error.NoHca;
         if (n == max_hcas) break;
-        var s = std.mem.trimStart(u8, std.mem.trim(u8, w, " "), "=^");
+        var s = std.mem.trimStart(u8, tw, "=");
         if (std.mem.indexOfScalar(u8, s, ':')) |c| s = s[0..c];
         if (s.len == 0 or s.len > 63) continue;
         @memcpy(names[n][0..s.len], s);
@@ -149,21 +155,233 @@ pub fn hcaNames(given: ?[*:0]const u8, names: *[max_hcas][64]u8, lens: *[max_hca
     return n;
 }
 
-/// The HCA's RoCE v2 IPv4 GID (TF_ROCE_GID_INDEX overrides): its index differs between hosts' tables.
-pub fn gidIndex(io: std.Io, gpa: std.mem.Allocator, name: []const u8, set: bool) !c_int {
+fn excludedBy(cand: []const u8, patterns: []const u8, global_exact: bool) bool {
+    var it = std.mem.tokenizeScalar(u8, patterns, ',');
+    while (it.next()) |w| {
+        var s = std.mem.trim(u8, w, " \t\r\n");
+        if (s.len > 0 and s[0] == '^') s = s[1..];
+        const exact = global_exact or (s.len > 0 and s[0] == '=');
+        s = std.mem.trimStart(u8, s, "=");
+        if (std.mem.indexOfScalar(u8, s, ':')) |c| s = s[0..c];
+        if (s.len == 0) continue;
+        if (exact) {
+            if (std.mem.eql(u8, cand, s)) return true;
+        } else {
+            if (std.mem.startsWith(u8, cand, s)) return true;
+        }
+    }
+    return false;
+}
+
+fn hcaNameLess(a: []const u8, b: []const u8) bool {
+    if (std.ascii.lessThanIgnoreCase(a, b)) return true;
+    if (std.ascii.lessThanIgnoreCase(b, a)) return false;
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Resolve HCAs from `given` (TF_ROCE_HCA / NCCL_IB_HCA), enumerating `sysfs_dir` when `given` is unset/empty
+/// or uses NCCL `^` exclude syntax (`^hca0,hca1`, `^=hca0:1`, `=^hca0`).
+pub fn resolveHcasInDir(io: std.Io, sysfs_dir: []const u8, given: ?[*:0]const u8, names: *[max_hcas][64]u8, lens: *[max_hcas]usize) !u32 {
+    var exclude = false;
+    var global_exact = false;
+    var patterns: []const u8 = "";
+    if (given) |raw| {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.mem.startsWith(u8, trimmed, "=^") or std.mem.startsWith(u8, trimmed, "^=")) {
+                exclude = true;
+                global_exact = true;
+                patterns = trimmed[2..];
+            } else if (trimmed[0] == '^') {
+                exclude = true;
+                patterns = trimmed[1..];
+            } else {
+                return hcaNames(raw, names, lens);
+            }
+        }
+    }
+    var dir = std.Io.Dir.cwd().openDir(io, sysfs_dir, .{ .iterate = true }) catch return error.NoHca;
+    defer dir.close(io);
+    const max_scan = 64;
+    var found: [max_scan][64]u8 = undefined;
+    var found_len: [max_scan]usize = undefined;
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.name.len == 0 or entry.name.len > 63) continue;
+        if (count == max_scan) break;
+        @memcpy(found[count][0..entry.name.len], entry.name);
+        found_len[count] = entry.name.len;
+        count += 1;
+    }
+    if (count == 0) return error.NoHca;
+    // Sort case-insensitively (exact tie-break) so lowercase rocep1s0f* is not shadowed by uppercase roceP2p1s0f*.
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        var j = i;
+        while (j > 0 and hcaNameLess(found[j][0..found_len[j]], found[j - 1][0..found_len[j - 1]])) : (j -= 1) {
+            const tmp = found[j];
+            const tmp_l = found_len[j];
+            found[j] = found[j - 1];
+            found_len[j] = found_len[j - 1];
+            found[j - 1] = tmp;
+            found_len[j - 1] = tmp_l;
+        }
+    }
+    var n: u32 = 0;
+    for (0..count) |k| {
+        const cand = found[k][0..found_len[k]];
+        if (exclude and excludedBy(cand, patterns, global_exact)) continue;
+        if (n == max_hcas) break;
+        @memcpy(names[n][0..cand.len], cand);
+        lens[n] = cand.len;
+        n += 1;
+    }
+    if (n == 0) return error.NoHca;
+    return n;
+}
+
+/// Resolve HCAs using `/sys/class/infiniband` when `given` is unset or uses `^` exclude syntax.
+pub fn resolveHcas(io: std.Io, given: ?[*:0]const u8, names: *[max_hcas][64]u8, lens: *[max_hcas]usize) !u32 {
+    return resolveHcasInDir(io, "/sys/class/infiniband", given, names, lens);
+}
+
+/// The HCA's RoCE v2 IPv4 GID under `sysfs_dir` (`TF_ROCE_GID_INDEX` overrides when `set`).
+pub fn gidIndexInDir(io: std.Io, gpa: std.mem.Allocator, sysfs_dir: []const u8, name: []const u8, set: bool) !c_int {
     if (set) return @import("sys").environment.read(c_int, "TF_ROCE_GID_INDEX", 0);
     const cwd = std.Io.Dir.cwd();
     var i: c_int = 0;
     while (i < 16) : (i += 1) {
-        var pbuf: [160]u8 = undefined;
-        const tpath = try std.fmt.bufPrint(&pbuf, "/sys/class/infiniband/{s}/ports/1/gid_attrs/types/{d}", .{ name, i });
+        var pbuf: [256]u8 = undefined;
+        const tpath = try std.fmt.bufPrint(&pbuf, "{s}/{s}/ports/1/gid_attrs/types/{d}", .{ sysfs_dir, name, i });
         const t = cwd.readFileAlloc(io, tpath, gpa, .limited(64)) catch continue;
         defer gpa.free(t);
         if (!std.mem.startsWith(u8, t, "RoCE v2")) continue;
-        const gpath = try std.fmt.bufPrint(&pbuf, "/sys/class/infiniband/{s}/ports/1/gids/{d}", .{ name, i });
+        const gpath = try std.fmt.bufPrint(&pbuf, "{s}/{s}/ports/1/gids/{d}", .{ sysfs_dir, name, i });
         const gid = cwd.readFileAlloc(io, gpath, gpa, .limited(64)) catch continue;
         defer gpa.free(gid);
         if (std.mem.startsWith(u8, gid, "0000:0000:0000:0000:0000:ffff:")) return i;
     }
     return error.NoHca;
+}
+
+/// The HCA's RoCE v2 IPv4 GID (TF_ROCE_GID_INDEX overrides): its index differs between hosts' tables.
+pub fn gidIndex(io: std.Io, gpa: std.mem.Allocator, name: []const u8, set: bool) !c_int {
+    return gidIndexInDir(io, gpa, "/sys/class/infiniband", name, set);
+}
+
+/// Parse a sysfs GID text line (`0000:0000:...:c0a8:c10b`) into 16 big-endian bytes, or null if malformed.
+pub fn parseGid(raw: []const u8) ?[16]u8 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    var out: [16]u8 = undefined;
+    var it = std.mem.splitScalar(u8, s, ':');
+    var i: usize = 0;
+    while (it.next()) |part| : (i += 1) {
+        if (i >= 8 or part.len != 4) return null;
+        const v = std.fmt.parseInt(u16, part, 16) catch return null;
+        out[2 * i] = @intCast(v >> 8);
+        out[2 * i + 1] = @intCast(v & 0xff);
+    }
+    if (i != 8) return null;
+    return out;
+}
+
+/// Probe HCAs' RoCE v2 IPv4 GIDs directly from `sysfs_dir` without opening libibverbs or allocating MRs.
+/// Enumerates `sysfs_dir` when `given` is null or uses `^` exclude syntax. Returns 0 on any read/parse failure.
+pub fn probeGidsInDir(io: std.Io, gpa: std.mem.Allocator, sysfs_dir: []const u8, given: ?[*:0]const u8, gid_set: bool, out: *[max_hcas][16]u8) u32 {
+    var names: [max_hcas][64]u8 = undefined;
+    var lens: [max_hcas]usize = undefined;
+    const n = resolveHcasInDir(io, sysfs_dir, given, &names, &lens) catch return 0;
+    const cwd = std.Io.Dir.cwd();
+    for (0..n) |h| {
+        const name = names[h][0..lens[h]];
+        const idx = gidIndexInDir(io, gpa, sysfs_dir, name, gid_set) catch return 0;
+        var pbuf: [256]u8 = undefined;
+        const gpath = std.fmt.bufPrint(&pbuf, "{s}/{s}/ports/1/gids/{d}", .{ sysfs_dir, name, idx }) catch return 0;
+        const text = cwd.readFileAlloc(io, gpath, gpa, .limited(64)) catch return 0;
+        defer gpa.free(text);
+        out[h] = parseGid(text) orelse return 0;
+    }
+    return n;
+}
+
+/// Probe configured (or sysfs-discovered) HCAs' RoCE v2 IPv4 GIDs without opening libibverbs or allocating MRs.
+/// Returns the number of HCAs populated (0 if unavailable or any resolved HCA fails to read).
+pub fn probeGids(io: std.Io, gpa: std.mem.Allocator, out: *[max_hcas][16]u8) u32 {
+    const setting = hcaSetting() catch return 0;
+    const gid_set = @import("sys").getenv("TF_ROCE_GID_INDEX") != null;
+    return probeGidsInDir(io, gpa, "/sys/class/infiniband", setting, gid_set, out);
+}
+
+test "parseGid: decodes sysfs IPv4-mapped RoCE v2 GIDs and rejects malformed input" {
+    const got = parseGid("0000:0000:0000:0000:0000:ffff:c0a8:c10b\n").?;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 193, 11 }, &got);
+    try std.testing.expectEqual(@as(?[16]u8, null), parseGid("0000:0000:ffff"));
+    try std.testing.expectEqual(@as(?[16]u8, null), parseGid("0000:0000:0000:0000:0000:ffff:zzzz:c10b"));
+}
+
+test "resolveHcasInDir and probeGidsInDir: handles 0 HCAs, unreadable GIDs, unset env, and ^ exclude syntax" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var gids: [max_hcas][16]u8 = @splat(@splat(0));
+    var names: [max_hcas][64]u8 = undefined;
+    var lens: [max_hcas]usize = undefined;
+
+    // 1. 0 HCAs in sysfs -> fails closed (0 returned)
+    try std.testing.expectEqual(@as(u32, 0), probeGidsInDir(io, gpa, root, null, false, &gids));
+    try std.testing.expectError(error.NoHca, hcaNames("^rocep1s0f0", &names, &lens));
+    try std.testing.expectError(error.NoHca, hcaNames("=^rocep1s0f0", &names, &lens));
+
+    // Populate 3 fake HCAs: rocep1s0f0 (.193.11), rocep1s0f1 (.191.12), roceP2p1s0f0 (.194.11)
+    const addHca = struct {
+        fn run(d: std.Io.Dir, io_: std.Io, hca: []const u8, gtype: []const u8, gval: ?[]const u8) !void {
+            var p: [128]u8 = undefined;
+            try d.createDirPath(io_, try std.fmt.bufPrint(&p, "{s}/ports/1/gid_attrs/types", .{hca}));
+            try d.createDirPath(io_, try std.fmt.bufPrint(&p, "{s}/ports/1/gids", .{hca}));
+            try d.writeFile(io_, .{ .sub_path = try std.fmt.bufPrint(&p, "{s}/ports/1/gid_attrs/types/3", .{hca}), .data = gtype });
+            if (gval) |v| {
+                try d.writeFile(io_, .{ .sub_path = try std.fmt.bufPrint(&p, "{s}/ports/1/gids/3", .{hca}), .data = v });
+            }
+        }
+    }.run;
+    try addHca(tmp.dir, io, "rocep1s0f0", "RoCE v2\n", "0000:0000:0000:0000:0000:ffff:c0a8:c10b\n");
+    try addHca(tmp.dir, io, "rocep1s0f1", "RoCE v2\n", "0000:0000:0000:0000:0000:ffff:c0a8:bf0c\n");
+    try addHca(tmp.dir, io, "roceP2p1s0f0", "RoCE v2\n", "0000:0000:0000:0000:0000:ffff:c0a8:c20b\n");
+
+    // 2. Unset TF_ROCE_HCA / NCCL_IB_HCA (given == null) enumerates sysfs in case-insensitive sorted order
+    // so lowercase rocep1s0f* is not shadowed by uppercase roceP2p1s0f*.
+    try std.testing.expectEqual(@as(u32, 3), probeGidsInDir(io, gpa, root, null, false, &gids));
+    // Case-insensitive: "rocep1s0f0" (.193) < "rocep1s0f1" (.191) < "roceP2p1s0f0" (.194)
+    try std.testing.expectEqual(@as(u8, 193), gids[0][14]);
+    try std.testing.expectEqual(@as(u8, 191), gids[1][14]);
+    try std.testing.expectEqual(@as(u8, 194), gids[2][14]);
+    // Exact tie-break when case-insensitive keys match: uppercase 'P' < lowercase 'p'
+    try std.testing.expect(hcaNameLess("roceP1s0f0", "rocep1s0f0"));
+    try std.testing.expect(!hcaNameLess("rocep1s0f0", "roceP1s0f0"));
+    try std.testing.expect(hcaNameLess("rocep1s0f0", "roceP2p1s0f0"));
+    try std.testing.expect(!hcaNameLess("roceP2p1s0f0", "rocep1s0f0"));
+
+    // 3. NCCL `^` prefix exclude syntax (`^roceP2` excludes roceP2p1s0f0, keeping the two rocep1s0* HCAs)
+    try std.testing.expectEqual(@as(u32, 2), probeGidsInDir(io, gpa, root, "^roceP2", false, &gids));
+    try std.testing.expectEqual(@as(u8, 193), gids[0][14]);
+    try std.testing.expectEqual(@as(u8, 191), gids[1][14]);
+
+    // 4. NCCL `^=` exact exclude syntax (`^=rocep1s0f0:1,roceP2p1s0f0`) keeps only rocep1s0f1
+    try std.testing.expectEqual(@as(u32, 1), probeGidsInDir(io, gpa, root, "^=rocep1s0f0:1,roceP2p1s0f0", false, &gids));
+    try std.testing.expectEqual(@as(u8, 191), gids[0][14]);
+
+    // 5. Excluding all HCAs (`^roce`) fails closed (returns 0)
+    try std.testing.expectEqual(@as(u32, 0), probeGidsInDir(io, gpa, root, "^roce", false, &gids));
+
+    // 6. Unreadable GID on a configured/discovered HCA fails closed (returns 0)
+    try addHca(tmp.dir, io, "roce_broken", "RoCE v2\n", null);
+    try std.testing.expectEqual(@as(u32, 0), probeGidsInDir(io, gpa, root, null, false, &gids));
+    try std.testing.expectEqual(@as(u32, 0), probeGidsInDir(io, gpa, root, "rocep1s0f0,roce_broken", false, &gids));
+    // Excluding the broken HCA recovers the remaining 3 valid HCAs
+    try std.testing.expectEqual(@as(u32, 3), probeGidsInDir(io, gpa, root, "^roce_broken", false, &gids));
 }

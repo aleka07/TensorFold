@@ -30,7 +30,8 @@ test "inkling2 admission: GB10 at two ranks only, read from the device before an
     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
     Fake.sm = 121;
     try admit.check(&ctx, 2);
-    for ([_]usize{ 1, 3, 4 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
+    try admit.check(&ctx, 4);
+    for ([_]usize{ 1, 3, 5, 8 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
     for ([_]u32{ 80, 90, 100, 120, 122 }) |sm| {
         Fake.sm = sm;
         try t.expectError(error.Inkling2RequiresSm121, admit.check(&ctx, 2));

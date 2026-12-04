@@ -293,6 +293,57 @@ pub fn toolArguments(cx: *Cx, messages: Value) errors.Refused!Value {
     return .{ .array = out };
 }
 
+/// Backfill missing/empty `name` on `role == "tool"` messages from the nearest preceding assistant `tool_calls`
+/// entry matching `tool_call_id`. Zero-allocation when every tool message already has a non-empty `name`; explicit
+/// non-empty `message.name` is preserved verbatim.
+pub fn resolveToolNames(cx: *Cx, messages: Value) errors.Refused!Value {
+    if (messages != .array or messages.array.len == 0) return messages;
+    const msgs = messages.array;
+    var out: ?[]Value = null;
+    for (msgs, 0..) |msg, i| {
+        if (msg != .object) continue;
+        const role = msg.strField("role") orelse continue;
+        if (!std.mem.eql(u8, role, "tool")) continue;
+        if (msg.strField("name")) |existing| if (existing.len > 0) continue;
+        const tid = msg.strField("tool_call_id") orelse continue;
+        if (tid.len == 0) continue;
+        const resolved = findPrecedingToolName(msgs[0..i], tid) orelse continue;
+        if (out == null) {
+            const copy = try cx.a.alloc(Value, msgs.len);
+            @memcpy(copy, msgs);
+            out = copy;
+        }
+        out.?[i] = .{ .object = try withField(cx, msg.object, "name", .{ .string = resolved }) };
+    }
+    return if (out) |arr| .{ .array = arr } else messages;
+}
+
+fn findPrecedingToolName(preceding: []const Value, tid: []const u8) ?[]const u8 {
+    var j = preceding.len;
+    while (j > 0) {
+        j -= 1;
+        const prev = preceding[j];
+        if (prev != .object) continue;
+        const role = prev.strField("role") orelse continue;
+        if (!std.mem.eql(u8, role, "assistant")) continue;
+        const calls = prev.get("tool_calls") orelse continue;
+        if (calls != .array) continue;
+        var k = calls.array.len;
+        while (k > 0) {
+            k -= 1;
+            const tc = calls.array[k];
+            if (tc != .object) continue;
+            const id = tc.strField("id") orelse continue;
+            if (!std.mem.eql(u8, id, tid)) continue;
+            const func = tc.get("function") orelse continue;
+            if (func != .object) continue;
+            const name = func.strField("name") orelse continue;
+            if (name.len > 0) return name;
+        }
+    }
+    return null;
+}
+
 /// ``{"type": "text", "text": text}``: a chat content part.
 pub fn textPart(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Value {
     const p = try json.newObject(a);
@@ -433,4 +484,56 @@ test "a user message with a PDF file content part normalizes into image_url part
     try std.testing.expectEqualStrings("text", content[0].get("type").?.string);
     try std.testing.expectEqualStrings("image_url", content[1].get("type").?.string);
     try std.testing.expectEqualStrings("image_url", content[2].get("type").?.string);
+}
+
+test "resolveToolNames: zero-allocation fast path when explicit names are present, never overwriting them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const messages = (try json.parse(arena.allocator(),
+        \\[{"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "shell", "arguments": {}}}]},
+        \\ {"role": "tool", "tool_call_id": "call_0", "name": "explicit_override", "content": "ok"}]
+    )).ok;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var cx: Cx = .{ .a = failing.allocator() };
+    const out = try resolveToolNames(&cx, messages);
+    try std.testing.expectEqual(messages.array.ptr, out.array.ptr);
+    try std.testing.expectEqualStrings("explicit_override", out.array[1].strField("name").?);
+}
+
+test "resolveToolNames: legacy colliding call_0 histories resolve to nearest preceding call without future leakage" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "go"},
+        \\ {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "shell", "arguments": {}}}]},
+        \\ {"role": "tool", "tool_call_id": "call_0", "content": "r1"},
+        \\ {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": {}}}]},
+        \\ {"role": "tool", "tool_call_id": "call_0", "name": "", "content": "r2"},
+        \\ {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "edit", "arguments": {}}}]},
+        \\ {"role": "tool", "tool_call_id": "call_0", "content": "r3"}]
+    )).ok;
+    const out = try resolveToolNames(&cx, messages);
+    try std.testing.expectEqualStrings("shell", out.array[2].strField("name").?);
+    try std.testing.expectEqualStrings("read", out.array[4].strField("name").?);
+    try std.testing.expectEqualStrings("edit", out.array[6].strField("name").?);
+}
+
+test "resolveToolNames: parallel tool calls in any result order and orphan tool_call_id" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "go"},
+        \\ {"role": "assistant", "content": "", "tool_calls": [
+        \\   {"id": "call_a", "type": "function", "function": {"name": "shell", "arguments": {}}},
+        \\   {"id": "call_b", "type": "function", "function": {"name": "read", "arguments": {}}}]},
+        \\ {"role": "tool", "tool_call_id": "call_b", "content": "second first"},
+        \\ {"role": "tool", "tool_call_id": "call_a", "content": "first second"},
+        \\ {"role": "tool", "tool_call_id": "call_orphan", "content": "orphan"}]
+    )).ok;
+    const out = try resolveToolNames(&cx, messages);
+    try std.testing.expectEqualStrings("read", out.array[2].strField("name").?);
+    try std.testing.expectEqualStrings("shell", out.array[3].strField("name").?);
+    try std.testing.expect(out.array[4].strField("name") == null);
 }

@@ -14,6 +14,7 @@ const fill = @import("fill.zig");
 const trail = @import("trail.zig");
 const lone_costs = @import("lone_costs.zig");
 const open = @import("open.zig");
+const piggyback = @import("piggyback.zig");
 const handover = @import("handover.zig");
 const trim = @import("trim.zig");
 const Stream = sm.Stream;
@@ -102,6 +103,7 @@ pub const Engine = struct {
     pub const addStreamCommitted = open.addCommitted;
     pub const addStreams = open.addStreams;
     pub const batchable = open.batchable;
+    pub const batchableRows = open.batchableRows;
     pub const max_together = open.max_together;
 
     /// Whether the backend prefills several prompts in one pass (addStreams batches them).
@@ -112,6 +114,8 @@ pub const Engine = struct {
     pub const fills = open.fills;
     pub const fillStream = open.fillStream;
     pub const fillStreamCommitted = open.fillStreamCommitted;
+    pub const canPiggyback = piggyback.canPiggyback;
+    pub const fillStepWithDecode = piggyback.fillStepWithDecode;
     pub const adopt = handover.adopt;
     pub const detach = handover.detach;
     pub const discard = handover.discard;
@@ -161,7 +165,7 @@ pub const Engine = struct {
     }
 
     /// Least recently served streams within the stream and row limits, never cutting pending or forced rows.
-    fn takeTurns(e: *Engine, live: []*Stream) ![]*Stream {
+    pub fn takeTurns(e: *Engine, live: []*Stream) ![]*Stream {
         const a = e.arena.allocator();
         const order = try a.alloc(usize, live.len);
         for (order, 0..) |*o, i| o.* = i;
@@ -334,6 +338,7 @@ pub const Engine = struct {
                 }
             }
             if (s.recall) |r| if (p.kind != .copy) r.noteHead(path.len); // its own rounds: the bar a copy must beat
+            if (p.kind != .copy) s.copy_width = null; // leaving copy mode resets burst width back to first_copy
         }
         if (e.trim) |t| if (p.kind != .forced) {
             const chain = parents.len == 0 or accept.isChain(parents);
@@ -390,7 +395,7 @@ pub const Engine = struct {
         pub const askDrafts = Engine.askDrafts;
     } else struct {};
 
-    fn askDrafts(e: *Engine, original: []const be.DraftRequest) !void {
+    pub fn askDrafts(e: *Engine, original: []const be.DraftRequest) !void {
         const requests = try @import("root_copy.zig").prepare(e, original);
         for (requests) |r| try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(r.stream.id)), f("depth", int(r.depth)), f("position", int(r.position)), f("follow", .{ .u32s = r.follow }), f("rows", if (r.rows) |x| .{ .u32s = x } else .null) });
         // a lone stream's lanes: the head tree or chain + grafts with the most expected tokens a round time
@@ -484,7 +489,7 @@ pub const Engine = struct {
     }
 
     /// Land the queued token without queuing another (a shared round is synchronous).
-    fn landInflight(e: *Engine, s: *Stream) !void {
+    pub fn landInflight(e: *Engine, s: *Stream) !void {
         var current: Feed = .{ .handle = s.inflight.? };
         s.inflight = null;
         if (try e.forcedNext(s)) |t| current = .{ .value = t };

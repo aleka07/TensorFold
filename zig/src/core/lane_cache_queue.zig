@@ -60,6 +60,7 @@ pub fn lookup(h: *LaneHost, job: *Job) !pc.Lookup {
     store.reservation_guard = snapshot.guard();
     store.reservation_guard.?.promise = &job.cache_promise;
     defer store.reservation_guard = before;
+    job.promise_at = 0;
     errdefer job.cache_promise = .{};
     const r = job.request;
     const previous_salt = store.salt;
@@ -137,10 +138,27 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
     }
     const held = store.held;
     const slots = store.entries.items.len;
-    _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
+    const ok = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
     if (!planned) return;
-    job.cache_promise.bytes -|= store.held -| held;
-    job.cache_promise.slots -|= store.entries.items.len -| slots;
+    if (at > job.promise_at) {
+        job.promise_at = at;
+        if (ok) {
+            job.cache_promise.bytes -|= store.held -| held;
+            job.cache_promise.slots -|= store.entries.items.len -| slots;
+        } else if (std.mem.indexOfScalar(u32, job.marks, at) != null) {
+            job.cache_promise.bytes -|= store.family.vtable.bytes(store.family.ptr, at);
+            job.cache_promise.slots -|= 1;
+        }
+        // Cap remaining promise to future marks > at so failed keeps and zero-net-growth replacements never leak room.
+        var rem_bytes: u64 = 0;
+        var rem_slots: usize = 0;
+        for (job.marks) |m| if (m > at) {
+            rem_bytes +|= store.family.vtable.bytes(store.family.ptr, m);
+            rem_slots +|= 1;
+        };
+        job.cache_promise.bytes = @min(job.cache_promise.bytes, rem_bytes);
+        job.cache_promise.slots = @min(job.cache_promise.slots, rem_slots);
+    }
     if (job.marks.len == 0 or at >= job.marks[job.marks.len - 1]) job.cache_promise = .{};
 }
 

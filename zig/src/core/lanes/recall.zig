@@ -97,8 +97,9 @@ pub const Reader = struct {
     head: f64 = 2, // tokens the stream's own rounds landed lately: the bar a copy's expected tokens must pass
     band: usize = 0, // the last copy's band
     probing: bool = false, // the last copy was a probe
+    last_match: u32 = 0, // matched tokens of the last lookup (0 if none)
     quiet_until: u64 = 0,
-    memo: ?u64 = null, // the last ask's context and width, hashed: the same ask again in its round gets the same answer
+    memo: ?u64 = null, // the last ask's context, width and match floor, hashed: the same ask again in its round gets the same answer
     lookups: u64 = 0,
     proposals: u64 = 0,
     proposed: u64 = 0,
@@ -110,12 +111,19 @@ pub const Reader = struct {
 
     /// The record's continuation of `ctx` (owned until the next call), or empty when it is not expected to pay.
     pub fn propose(x: *Reader, ctx: []const u32, most: usize, round: u64) []const u32 {
+        return x.proposeMin(ctx, most, x.params.min_match, round);
+    }
+
+    /// Like `propose`, requiring at least `@max(x.params.min_match, min_match)` matching suffix tokens.
+    pub fn proposeMin(x: *Reader, ctx: []const u32, most: usize, min_match: u32, round: u64) []const u32 {
         if (ctx.len == 0 or most < 2 or round < x.quiet_until) return &.{};
-        const key = memoKey(ctx, most);
+        const floor = @max(x.params.min_match, min_match);
+        const key = memoKey(ctx, most, floor);
         if (x.memo) |m| if (m == key) return x.out.items;
         x.out.clearRetainingCapacity();
         x.out.ensureTotalCapacity(x.gpa, most) catch return &.{};
         x.memo = key;
+        x.last_match = 0;
         x.shared.lock();
         defer x.shared.unlock();
         const rates = &x.shared.rates;
@@ -126,7 +134,8 @@ pub const Reader = struct {
         }
         x.lookups += 1;
         const m = x.shared.record.longest(ctx);
-        if (m.len < x.params.min_match) return &.{};
+        x.last_match = m.len;
+        if (m.len < floor) return &.{};
         const got = x.shared.record.copy(m.at, x.out.allocatedSlice()[0..most]);
         if (got.len < 2) return &.{};
         const b = Rates.band(m.len);
@@ -142,9 +151,10 @@ pub const Reader = struct {
         return x.out.items;
     }
 
-    /// What a lookup reads of `ctx` (its last max_match ids) and the width asked, hashed.
-    fn memoKey(ctx: []const u32, most: usize) u64 {
-        return std.hash.Wyhash.hash(most, std.mem.sliceAsBytes(ctx[ctx.len -| record.max_match..]));
+    /// What a lookup reads of `ctx` (its last max_match ids), the width asked and the match floor, hashed.
+    fn memoKey(ctx: []const u32, most: usize, floor: u32) u64 {
+        const seed: u64 = (@as(u64, most) << 16) ^ @as(u64, floor);
+        return std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(ctx[ctx.len -| record.max_match..]));
     }
 
     /// The last copy landed `accepted` of its `proposed` ids; none landed keeps the stream off a few rounds.

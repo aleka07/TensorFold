@@ -42,9 +42,10 @@ pub fn renderRequest(srv: *Server, cx: *Cx, messages: Value, tools: []const Valu
 pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, require_off: bool, starts: ?*[]const u32) errors.Refused![]const u32 {
     const messages_in = if (srv.text.vtable.format == .kimi) messages else try messages_mod.normalizeWith(cx, messages, srv.late_system, srv.needs_user_after_tool, srv.media());
     const normalized = if (srv.text.vtable.format == .kimi or srv.text.native_deepseek) messages_in else try messages_mod.toolArguments(cx, messages_in);
+    const resolved = if (srv.text.native_inkling2) try messages_mod.resolveToolNames(cx, normalized) else normalized;
     // Flash Next's positional tool_response blocks carry no call IDs.
-    if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and normalized == .array)
-        try messages_mod.orderParallelResults(cx.a, normalized.array);
+    if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and resolved == .array)
+        try messages_mod.orderParallelResults(cx.a, resolved.array);
     var problem: []const u8 = "";
     const options: model_text.RenderOptions = .{
         .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
@@ -56,7 +57,7 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
         .response_format = cx.template_fields.get("response_format"),
         .images = srv.info.vision != null,
     };
-    const rendered = render(srv, cx.a, normalized, options, &problem, starts) catch |e| switch (e) {
+    const rendered = render(srv, cx.a, resolved, options, &problem, starts) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Template => return cx.fail(.request, "{s}", .{problem}),
     };
@@ -170,12 +171,12 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     cx.template_fields = input.fields;
     var message_starts: []const u32 = &.{};
     const marks = srv.info.prompt_cache or srv.chunks.step > 0; // read only by the prompt cache and prompt cuts
-    const prompt = try renderStarts(srv, cx, input.messages, input.tools, thinking, effort, true, input.explicit_off, if (marks) &message_starts else null);
-    const history = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, false);
+    const prompt = try renderStarts(srv, cx, input.messages, input.shownTools(), thinking, effort, true, input.explicit_off, if (marks) &message_starts else null);
+    const history = try renderIds(srv, cx, input.messages, input.shownTools(), thinking, effort, false);
     var history_len: usize = 0;
     if (history.len > 0 and history.len < prompt.len and std.mem.eql(u32, prompt[0..history.len], history)) history_len = history.len;
     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
-    if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.tools, thinking, effort, history, history_len);
+    if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.shownTools(), thinking, effort, history, history_len);
     // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
     if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
     // audio input: the rendered prompt with each clip's rows (audio.zig)

@@ -111,8 +111,14 @@ pub const Backend = struct {
         cancel_prefill: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Several prompts in one pass, each as after `prefill`; false or an error leaves none prefilled.
         prefill_many: ?*const fn (ptr: *anyopaque, ss: []const *Stream) anyerror!bool = null,
-        /// Prompts of at most this many tokens prefill_many takes while prompts otherwise fill by chunks (0: none).
+        /// Prompts of at most this many uncached tokens prefill_many takes while prompts otherwise fill by chunks (0: none).
         many_rows: u32 = 0,
+        /// Total uncached tokens a single prefill_many pass accepts at most (0: uncapped).
+        many_budget: u32 = 0,
+        /// Whether prefill_many also accepts resumed prompts (s.reuse.saved != null) whose uncached delta fits many_rows.
+        many_resumes: bool = false,
+        /// One prompt-pass chunk co-batched with live decode windows in a single forward; error.PiggybackRefused leaves state untouched.
+        prefill_with_verify: ?*const fn (ptr: *anyopaque, prefill: *Stream, max_rows: u32, windows: []const Window, out: []Verified) anyerror!bool = null,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.

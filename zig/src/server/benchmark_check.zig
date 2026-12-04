@@ -186,7 +186,7 @@ const Check = struct {
             const managed = s.get("managed").?.bool;
             const kv = s.get("kv_cache") orelse return c.fail("settings must hold exactly its fields");
             if (managed) {
-                try c.need(oneOf(kv, &.{ "bf16", "fp8" }), "settings.kv_cache must be bf16 or fp8 for a managed run");
+                try c.need(oneOf(kv, &.{ "bf16", "fp8", "int4" }), "settings.kv_cache must be bf16, fp8 or int4 for a managed run");
             } else {
                 try c.need(kv == .null, "settings.kv_cache must be null for an attached run: its server's own format is not known here");
             }

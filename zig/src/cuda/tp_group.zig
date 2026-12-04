@@ -28,6 +28,8 @@ pub const Group = struct {
     aborted: std.atomic.Value(bool) = .init(false),
     fast: ?*roce.Gather = null, // the ranks' small all-gathers by RoCE writes (openRoce), when every rank brought it up
     multi: ?Multi = null, // three ranks or more: small all-gathers on a borrowed wire, set once every rank's probe agreed
+    ring_topo: bool = false, // physical 4-node switchless ring detected (tracked independently of live RoCE init)
+    direct_p2p_confirmed: bool = false, // all-to-all direct P2P connectivity positively confirmed across all ranks
 
     /// Rank `rank` of `world` (NCCL opened at run time; NCCL_COMM_ID names rank 0's address, every rank the same).
     pub fn open(d: *const driver.Driver, rank: usize, world: usize) !Group {
@@ -78,7 +80,19 @@ pub const Group = struct {
             if (g.rank == 0) std.log.info("RoCE all-gather: {d} ranks; this path carries at most {d}, NCCL carries every gather", .{ g.world, roce.max_world });
             return;
         }
-        g.fast = try roce.Gather.init(gpa, io, d, g, s, roce.wanted(g.world), max_bytes);
+        var topo: roce.Gather.TopoReport = .{};
+        g.fast = try roce.Gather.init(gpa, io, d, g, s, roce.wanted(g.world), max_bytes, &topo);
+        if (topo.ring) {
+            g.ring_topo = true;
+            g.direct_p2p_confirmed = false;
+            if (g.fast == null and g.rank == 0) {
+                std.log.info("RoCE all-gather: 4-node switchless ring topology detected (RoCE inactive); keeping ring-safe collectives", .{});
+            }
+        } else if (topo.direct_confirmed) {
+            g.direct_p2p_confirmed = true;
+        } else if (g.world >= 4 and g.rank == 0) {
+            std.log.info("RoCE all-gather: direct all-to-all P2P topology unconfirmed at world={d}; failing closed to ring-safe collectives", .{g.world});
+        }
     }
 
     /// A failed RoCE gather's error (its rows hold nothing valid): call it after a synchronize that reads a gather.
@@ -92,6 +106,52 @@ pub const Group = struct {
         if (g.fast) |f| if (f.fits(bytes)) return f.gather(s.handle, mine, all, bytes);
         if (g.multi) |m| if (m.fits(m.ctx, bytes)) return m.gather(m.ctx, s.handle, mine, all, bytes);
         try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
+    }
+
+    /// Whether this group must avoid non-neighbor P2P ncclSend/ncclRecv (ring-safe collectives only).
+    /// Fails CLOSED for world >= 4: returns true unless direct all-to-all P2P connectivity is positively confirmed.
+    pub fn isRing(g: *const Group) bool {
+        if (g.ring_topo) return true;
+        if (g.fast) |f| if (f.ring != null) return true;
+        if (g.world >= 4 and !g.direct_p2p_confirmed) return true;
+        return false;
+    }
+
+    /// Whether one-round BF16 RoCE all-reduce of `bf16_bytes` is available on this group (sliced if > slot cap).
+    pub fn canRoceAllReduce(g: *const Group, bf16_bytes: usize) bool {
+        if (g.fast) |f| return f.fitsAllReduce(bf16_bytes);
+        return false;
+    }
+
+    /// Whether a single BF16 RoCE all-reduce slice of `bf16_bytes` supports split-phase stage + wait_reduce.
+    pub fn canSplitRoceAllReduce(g: *const Group, bf16_bytes: usize) bool {
+        if (g.fast) |f| return f.canSplitAllReduce(bf16_bytes);
+        return false;
+    }
+
+    /// One-round BF16 RoCE all-reduce of `bf16_bytes` from `in` into `out` (may alias), on `s`.
+    pub fn allReduceBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+        return g.fast.?.allReduceBf16(s.handle, in, out, bf16_bytes);
+    }
+
+    /// Background-stream BF16 RoCE all-reduce capped at low CTA count so concurrent main-stream compute retains SMs.
+    pub fn allReduceBf16LowCta(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+        return g.fast.?.allReduceBf16LowCta(s.handle, in, out, bf16_bytes);
+    }
+
+    /// Split-phase BF16 RoCE all-reduce Phase 1 (stage + doorbell, non-spinning) on `s`.
+    pub fn allReduceBf16Stage(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+        return g.fast.?.allReduceBf16Stage(s.handle, in, out, bf16_bytes);
+    }
+
+    /// Split-phase BF16 RoCE all-reduce Phase 2 (wait + reduce + epoch advance, low CTA) on `s`.
+    pub fn allReduceBf16WaitReduce(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+        return g.fast.?.allReduceBf16WaitReduce(s.handle, in, out, bf16_bytes);
+    }
+
+    /// One-round FP32->BF16 RoCE all-reduce of `2 * bf16_bytes` FP32 at `in` into `bf16_bytes` BF16 at `out`, on `s`.
+    pub fn allReduceF32ToBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+        return g.fast.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
     }
 
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
@@ -244,4 +304,28 @@ test "benchmark group: communicator count and rank refuse stored placement hints
     Fake.fail_count = true;
     defer Fake.fail_count = false;
     try std.testing.expectError(error.NcclFailed, g.benchmarkShape());
+}
+
+test "isRing fails closed at world >= 4 unless direct P2P is positively confirmed, even with TF_ROCE=0" {
+    // Unknown topology at world == 4 (e.g. TF_ROCE=0, 0 HCAs, unreadable GID, or openRoce skipped) -> fails CLOSED
+    try std.testing.expect(!roce.asked(4, "0"));
+    var g: Group = .{ .lib = undefined, .comm = null, .rank = 0, .world = 4 };
+    try std.testing.expect(g.fast == null);
+    try std.testing.expect(g.isRing());
+
+    // Positively confirmed direct all-to-all mesh (e.g. switched cluster) -> allows direct ordered exchange
+    g.direct_p2p_confirmed = true;
+    try std.testing.expect(!g.isRing());
+
+    // Physical ring detected always forces ring-safe collectives even if fast transport is null
+    g.ring_topo = true;
+    try std.testing.expect(g.isRing());
+
+    // world >= 4 (e.g. world == 8) also fails closed when unconfirmed
+    var g8: Group = .{ .lib = undefined, .comm = null, .rank = 0, .world = 8 };
+    try std.testing.expect(g8.isRing());
+
+    // world < 4 keeps direct exchange enabled by default
+    var g2: Group = .{ .lib = undefined, .comm = null, .rank = 0, .world = 2 };
+    try std.testing.expect(!g2.isRing());
 }

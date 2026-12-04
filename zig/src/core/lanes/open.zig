@@ -59,10 +59,22 @@ pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bo
     };
 }
 
-/// Whether `s` may join a batched prompt pass beside chunked fills: short, text only, nothing kept to resume from.
+/// Uncached prompt rows `s` computes in a batched prompt pass.
+pub fn batchableRows(s: *const Stream) u64 {
+    if (s.reuse.saved != null) return s.prompt_len -| s.reuse.at;
+    return s.prompt_len;
+}
+
+/// Whether `s` may join a batched prompt pass beside chunked fills: short delta, text only, resumed only when supported.
 pub fn batchable(e: *const Engine, s: *const Stream) bool {
     const n = e.backend.vtable.many_rows;
-    return n > 0 and s.prompt_len <= n and s.images.len == 0 and s.reuse.saved == null;
+    if (n == 0 or s.images.len > 0) return false;
+    if (s.reuse.saved != null) {
+        if (!e.backend.vtable.many_resumes) return false;
+        if (s.reuse.at == 0 or s.reuse.at >= s.prompt_len) return false;
+        return s.prompt_len - s.reuse.at <= n;
+    }
+    return s.prompt_len <= n;
 }
 
 fn addEach(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
@@ -81,7 +93,7 @@ pub fn openedWith(e: *Engine, s: *Stream, reach: Reach) !void {
     return openedCommitted(e, s, reach, null);
 }
 
-fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !void {
+pub fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !void {
     if (s.promptOnly()) {
         if (s.isCancelled()) {
             e.backend.release(s);

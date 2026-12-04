@@ -91,6 +91,7 @@ pub const graph_cache = @import("graph_cache.zig");
 
 test {
     _ = priority_copies;
+    _ = cublaslt;
     _ = nccl;
     _ = @import("p2p_nvml.zig");
     _ = @import("p2p_probe.zig");
