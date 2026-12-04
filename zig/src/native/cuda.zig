@@ -404,7 +404,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         const image: ?*const pc.rows.Image = if (F == nemotron.native) &cuda_disk.image else if (F == @import("glm_cuda").native) &@import("cuda_glm_disk.zig").image else if (comptime cuda_disk.keptDisk(F)) |K| &K.image else null;
         const copies: pc.Snapshots = .{ .ptr = loaded.target, .vtable = &snaps.Snaps(F, image).vtable };
         var rules = snaps.passRules(F, @import("cuda_startup.zig").rows(F, loaded));
-        if (o.tp != 1) rules.warm = .off; // no warm passes across ranks: the cache keeps as without warm turns
+        const multi_rank = o.tp != 1 or (if (@hasField(@TypeOf(loaded), "peer_room")) loaded.peer_room != null else false);
+        if (!snaps.tpWarmEnabled(F, multi_rank)) rules.warm = .off; // disable warm passes on multi-rank engines unless family is TP-warm-safe and TF_TP_WARM=1
         store.* = pc.Store.init(gpa, copies, rules, if (@hasDecl(F, "snap_slots")) cache else try snaps.cacheBudget(F, loaded.target, cache));
         errdefer {
             const disk = store.disk;
@@ -414,6 +415,12 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         }
         try kv_pages.store(F, store, loaded, kept); // its snapshot slots, before a disk probe takes one
         h.store = store;
+        if (comptime @hasDecl(F, "snap_bind_expire")) F.snap_bind_expire(loaded.target, store, struct {
+            fn expire(ctx: *anyopaque, saved: *anyopaque) void {
+                const st: *pc.Store = @ptrCast(@alignCast(ctx));
+                st.expired(saved);
+            }
+        }.expire);
         if (o.learn_conversations) if (o.learn) |root| {
             if (F == nemotron.native) try cuda_disk.attach(a, io, &g.ctx, o, root, kernels, loaded, store) else if (F == @import("glm_cuda").native) try @import("cuda_glm_disk.zig").attach(a, io, &g.ctx, o, root, kernels, loaded, store);
             if (comptime cuda_disk.keptDisk(F)) |K| try cuda_disk.attachKept(K, F.model_type, a, io, &g.ctx, o, root, kernels, loaded, store);
@@ -475,7 +482,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         .decode_share = o.decode_share,
         .default_decode_share = 0.25, // #3397: shares long fills only (past Share.default_arm_rows); short prompts keep main's cells
         .prompt_cache_capacity = cache_capacity,
-        .warm_turns = if (h.store) |s| s.rules.warm != .off else false, // a family's warm_quiet on one rank
+        .warm_turns = if (h.store) |s| s.rules.warm != .off else false, // a family's warm_quiet (enabled on multi-rank when tp_warm_safe and TF_TP_WARM=1)
         .logprobs = served.backend.vtable.first_row != null,
         .prompt_logprobs = served.backend.vtable.prompt_rows,
         .penalties = served.backend.penalties,

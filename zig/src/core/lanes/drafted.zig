@@ -32,6 +32,7 @@ pub const Drafted = struct {
     /// The target reads held drafts from the drafter itself (Window.held), so windows without fillers pass as they are.
     held_on_target: bool = false,
     first_rows: bool = false,
+    table: be.Backend.VTable = undefined,
 
     /// The wrapper, with the target told the drafter's taps before any forward.
     pub fn init(gpa: Allocator, target: be.Backend, drafter: dr.Drafter) !Drafted {
@@ -50,48 +51,38 @@ pub const Drafted = struct {
         x.firsts.deinit(x.gpa);
     }
 
-    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
-    const planned_vtable: be.Backend.VTable = blk: {
-        var v = legacy_vtable;
-        v.proposal_draft = draft;
-        v.clear_proposals = clearProposals;
-        break :blk v;
-    };
-    /// The same over a target that steps its prompt passes and reports their fill: the host interleaves them.
-    const stepped_legacy: be.Backend.VTable = blk: {
-        var v = legacy_vtable;
-        v.prefill_step = prefillStep;
-        v.reports_fill = true;
-        break :blk v;
-    };
-    const stepped_planned: be.Backend.VTable = blk: {
-        var v = planned_vtable;
-        v.prefill_step = prefillStep;
-        v.reports_fill = true;
-        break :blk v;
-    };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows) };
-    }
-
-    const cancellable: [4]be.Backend.VTable = blk: {
-        var tables = [_]be.Backend.VTable{ legacy_vtable, planned_vtable, stepped_legacy, stepped_planned };
-        for (&tables) |*v| v.cancel_prefill = cancelPrefill;
-        break :blk tables;
-    };
-
-    const row_tables: [8]be.Backend.VTable = blk: {
-        var tables = [_]be.Backend.VTable{ legacy_vtable, planned_vtable, stepped_legacy, stepped_planned, cancellable[0], cancellable[1], cancellable[2], cancellable[3] };
-        for (&tables) |*v| v.first_row = firstRow;
-        break :blk tables;
-    };
-
-    fn vtableFor(planned: bool, steps: bool, cancels: bool, rows: bool) *const be.Backend.VTable {
-        if (rows) return &row_tables[@as(usize, @intFromBool(cancels)) * 4 + @as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned)];
-        if (cancels) return &cancellable[@as(usize, @intFromBool(steps)) * 2 + @intFromBool(planned)];
-        if (steps) return if (planned) &stepped_planned else &stepped_legacy;
-        return if (planned) &planned_vtable else &legacy_vtable;
+        const v = x.target.vtable;
+        const steps = v.prefill_step != null and v.reports_fill and v.features != null;
+        const many = v.prefill_many != null and v.features != null;
+        const piggy = steps and v.prefill_with_verify != null;
+        x.table = .{
+            .prefill = prefill,
+            .prefill_step = if (steps) prefillStep else null,
+            .cancel_prefill = if (v.cancel_prefill != null) cancelPrefill else null,
+            .prefill_many = if (many) prefillMany else null,
+            .many_rows = if (many) v.many_rows else 0,
+            .many_budget = if (many) v.many_budget else 0,
+            .many_resumes = many and v.many_resumes,
+            .prefill_with_verify = if (piggy) prefillWithVerify else null,
+            .first = first,
+            .first_masked = firstMasked,
+            .first_row = if (x.first_rows) firstRow else null,
+            .queue = queue,
+            .read = read,
+            .verify = verify,
+            .keep = keep,
+            .draft = draft,
+            .proposal_draft = if (planned) draft else null,
+            .clear_proposals = if (planned) clearProposals else null,
+            .held = held,
+            .probabilities = probabilities,
+            .tree = tree,
+            .reports_fill = steps,
+            .release = release,
+        };
+        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = &x.table };
     }
 
     fn cancelPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
@@ -159,7 +150,7 @@ pub const Drafted = struct {
     /// The target's prompt pass, then the drafter absorbs its rows but the last; a later failure releases both.
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const x = self(ptr);
-        if (s.drafts) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
+        if (s.drafts and s.max_new > 0) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
             x.lanes.putAssumeCapacity(s, .{});
@@ -167,7 +158,7 @@ pub const Drafted = struct {
             return streamed(x.target.ptr, s, x.drafter.taps(), .{ .ptr = x, .take = take });
         };
         try x.target.prefill(s);
-        if (!s.drafts) return;
+        if (!s.drafts or s.max_new == 0) return;
         errdefer x.dropStream(s);
         try x.lanes.ensureUnusedCapacity(x.gpa, 1); // before open: a stream opened is always one the wrapper releases
         try x.drafter.open(s);
@@ -184,7 +175,7 @@ pub const Drafted = struct {
     fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
         const x = self(ptr);
         const step = x.target.vtable.prefill_step.?;
-        if (!s.drafts) return step(x.target.ptr, s, max_rows);
+        if (!s.drafts or s.max_new == 0) return step(x.target.ptr, s, max_rows);
         errdefer x.dropStream(s);
         const done = try step(x.target.ptr, s, max_rows);
         if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
@@ -194,6 +185,95 @@ pub const Drafted = struct {
         }
         const lane = x.lanes.getPtr(s).?;
         const from = lane.stepped orelse s.cached; // a resumed pass starts at its kept state
+        const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
+        lane.stepped = if (done) null else to;
+        if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
+        return done;
+    }
+
+    /// Several prompts in one target pass, then the drafter opens and absorbs all their non-final prompt rows in one batch.
+    fn prefillMany(ptr: *anyopaque, ss: []const *Stream) anyerror!bool {
+        const x = self(ptr);
+        const many = x.target.vtable.prefill_many orelse return false;
+        if (!try many(x.target.ptr, ss)) return false;
+        var opened_n: usize = 0;
+        errdefer {
+            for (ss[0..opened_n]) |s| if (x.lanes.remove(s)) x.drafter.release(s);
+            for (ss) |s| x.target.release(s);
+        }
+        x.absorbs.clearRetainingCapacity();
+        for (ss) |s| {
+            if (!s.drafts or s.max_new == 0) {
+                opened_n += 1;
+                continue;
+            }
+            try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+            try x.drafter.open(s);
+            x.lanes.putAssumeCapacity(s, .{});
+            opened_n += 1;
+            const ids = s.prompt();
+            const from: usize = s.cached;
+            if (ids.len < from + 2) continue;
+            const n: u32 = @intCast(ids.len - 1 - from);
+            const f = try x.target.features(s, x.drafter.taps(), from, n);
+            try x.absorbs.append(x.gpa, .{ .stream = s, .features = f, .start = from, .follow = ids[from + 1 ..] });
+        }
+        if (x.absorbs.items.len > 0) try x.drafter.absorb(x.absorbs.items);
+        return true;
+    }
+
+    /// One prompt chunk co-batched with live decode windows: resolves held drafts, runs the mixed pass, and absorbs chunk taps.
+    fn prefillWithVerify(ptr: *anyopaque, s: *Stream, max_rows: u32, windows: []const be.Window, out: []be.Verified) anyerror!bool {
+        const x = self(ptr);
+        const pwv = x.target.vtable.prefill_with_verify orelse return error.PiggybackRefused;
+        x.windows.clearRetainingCapacity();
+        try x.windows.appendSlice(x.gpa, windows);
+        var total: usize = 0;
+        var through = x.held_on_target;
+        for (windows) |w| {
+            if (w.held > 0 and w.tokens.len != 0) return error.MixedDrafts;
+            total += w.held;
+            if (through and w.held > 0 and (x.lanes.getPtr(w.stream) orelse return error.NotDrafting).filler > 0) through = false;
+        }
+        if (total > 0 and !through) {
+            try x.tokens.resize(x.gpa, total);
+            x.streams.clearRetainingCapacity();
+            x.outs.clearRetainingCapacity();
+            var at: usize = 0;
+            for (windows, x.windows.items) |w, *v| {
+                if (w.held == 0) continue;
+                const lane = x.lanes.getPtr(w.stream) orelse return error.NotDrafting;
+                const slot = x.tokens.items[at..][0..w.held];
+                at += w.held;
+                v.tokens = slot;
+                v.held = 0;
+                if (lane.filler > 0) {
+                    @memset(slot, w.pending);
+                    continue; // defer clearing lane.filler until pwv succeeds so PiggybackRefused is side-effect free
+                }
+                try x.streams.append(x.gpa, w.stream);
+                try x.outs.append(x.gpa, slot);
+            }
+            if (x.streams.items.len > 0) try x.drafter.held(x.streams.items, x.outs.items);
+        }
+        const done = try pwv(x.target.ptr, s, max_rows, x.windows.items, out);
+        // Mixed forward succeeded: commit decode lane state updates matching verify().
+        for (windows) |w| if (x.lanes.getPtr(w.stream)) |lane| {
+            if (w.held > 0 and !through and lane.filler > 0) lane.filler = 0;
+            if (lane.tree_first) |head| {
+                lane.offered = if (w.held == 0 and w.tokens.len > 0 and w.tokens[0] == head) @intCast(w.tokens.len) else 0;
+                lane.tree_first = null;
+            }
+        };
+        if (!s.drafts or s.max_new == 0) return done;
+        errdefer x.dropStream(s);
+        if (!x.lanes.contains(s)) {
+            try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+            try x.drafter.open(s);
+            x.lanes.putAssumeCapacity(s, .{});
+        }
+        const lane = x.lanes.getPtr(s).?;
+        const from = lane.stepped orelse s.cached;
         const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
         lane.stepped = if (done) null else to;
         if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
@@ -450,4 +530,11 @@ test "draft_round fuses absorb and hold" {
     try std.testing.expectEqual(@as(u32, 1), mock.rounds);
     try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
     try std.testing.expectEqual(@as(u32, 0), mock.holds);
+
+    // Background warm pass (max_new == 0): must skip drafter open/absorb even when drafts == true.
+    var warm_s = try Stream.init(gpa, .{ .id = "warm", .prompt = &.{ 10, 20, 30, 40 }, .max_new = 0 });
+    defer warm_s.deinit(gpa);
+    try x.backend().prefill(&warm_s);
+    x.backend().release(&warm_s);
+    try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
 }

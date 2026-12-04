@@ -46,12 +46,13 @@ pub fn main(init: std.process.Init) !u8 {
     const place = try ink.admit.place();
     var group: ?cuda.tp_group.Group = null;
     defer if (group) |*g| g.close(); // after the engine (its graphs hold the comm's kernels), as the server closes
-    const e = try ink.engine.Engine.init(gpa, io, &driver, args[2], place.rank, place.world, .{ .capacity = ink.native_exl3.capacity(context) });
+    const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+    const e = try ink.engine.Engine.init(gpa, io, &driver, args[2], place.rank, place.world, .{ .capacity = ink.native_exl3.capacity(context), .sms = sms });
     defer e.deinit();
     if (place.world > 1) {
         group = try cuda.tp_group.Group.open(&driver, place.rank, place.world);
         try group.?.openRoce(gpa, io, &driver, e.stream, e.roceBytes());
-        e.exchange = .{ .nccl = .{ .lib = &group.?.lib, .comm = group.?.comm, .group = &group.? } };
+        e.exchange = .{ .nccl = .{ .lib = &group.?.lib, .comm = group.?.comm, .group = &group.?, .ordered = try ink.forward.orderedFromEnv() } };
     }
     try e.reserve(16);
     try std.Io.Dir.cwd().createDirPath(io, args[4]);
@@ -101,7 +102,7 @@ fn greedy(e: *ink.engine.Engine, a: std.mem.Allocator, ids: []const u32, n: usiz
     e.begin(null);
     var at: usize = 0;
     var tok: u32 = while (true) : (at += ink.engine.prompt_rows) {
-        if (try e.prefillChunk(ids, at)) |t| break t;
+        if (try e.prefillChunk(ids, at, ink.engine.prompt_rows)) |t| break t;
     };
     const toks = try a.alloc(u32, n);
     for (toks) |*x| {
@@ -128,7 +129,7 @@ fn graphCase(e: *ink.engine.Engine, a: std.mem.Allocator, texts: []const Text, k
             e.begin(null);
             var p: usize = 0;
             pend[i] = while (true) : (p += ink.engine.prompt_rows) {
-                if (try e.prefillChunk(src[i], p)) |t| break t;
+                if (try e.prefillChunk(src[i], p, ink.engine.prompt_rows)) |t| break t;
             };
         }
     }

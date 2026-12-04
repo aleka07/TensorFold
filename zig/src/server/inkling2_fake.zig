@@ -143,9 +143,13 @@ pub fn expectCall(calls: ?[]Value, index: usize, name: []const u8, arguments: []
     const all = calls.?;
     try std.testing.expect(all.len > index);
     const call = all[index];
-    var id_buffer: [32]u8 = undefined;
-    const id = try std.fmt.bufPrint(&id_buffer, "call_{d}", .{index});
-    try std.testing.expectEqualStrings(id, call.get("id").?.string);
+    const id = call.get("id").?.string;
+    try std.testing.expectEqual(@as(usize, 5 + 24), id.len);
+    try std.testing.expect(std.mem.startsWith(u8, id, "call_"));
+    for (id[5..]) |ch| try std.testing.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
+    for (all, 0..) |other, j| if (j != index) {
+        try std.testing.expect(!std.mem.eql(u8, id, other.get("id").?.string));
+    };
     try std.testing.expectEqualStrings("function", call.get("type").?.string);
     const function = call.get("function").?;
     try std.testing.expectEqualStrings(name, function.get("name").?.string);

@@ -114,9 +114,14 @@ fn held(strings: []const []const u8, raw: []const u8) ?usize {
     return start;
 }
 
+fn toolsDeclared(g: anytype) bool {
+    return if (comptime @hasField(@TypeOf(g.*), "tools_declared")) g.tools_declared else g.tools.len > 0;
+}
+
 /// The reply as its raw text shows it before byte `at`, where a stop starts: whole tokens, then part of one.
 fn cut(g: anytype, ids: []const u32, at: usize) Allocator.Error!?parser.Stream {
     var s = try parser.Stream.init(g.a, g.srv.text);
+    s.stray_rescue = parser.strayOn() and !toolsDeclared(g);
     var offset: usize = 0;
     for (ids, 0..) |id, k| {
         const bytes = (try g.srv.text.tokenBytes(g.a, id)) orelse return null;
@@ -162,8 +167,8 @@ fn bareCalls(g: anytype, result: *native_reply.Result) Allocator.Error!void {
         return;
     };
     if (cut_calls == null) result.content = try policy.parsedContent(g.a, parsed.content);
-    // numbered as the native calls are, so the whole reply and its stream give the same ids
-    for (found, 0..) |call, i| if (call == .object) try call.object.put(g.a, "id", .{ .string = try std.fmt.allocPrint(g.a, "call_{d}", .{i}) });
+    // unique fallback ids; openai_calls.attach replaces them with per-request ids.Calls HMAC ids
+    for (found) |call| if (call == .object) try call.object.put(g.a, "id", .{ .string = try @import("ids.zig").make(g.a, "call_", 24) });
     result.calls = found;
 }
 
@@ -177,11 +182,16 @@ pub fn read(g: anytype, ids: []const u32, finished: bool) Allocator.Error!native
     var whole: parser.Stream = undefined;
     const s: *parser.Stream = if (g.inkling2) |*p| p else blk: {
         whole = try parser.Stream.init(g.a, g.srv.text);
+        whole.stray_rescue = parser.strayOn() and !toolsDeclared(g);
         break :blk &whole;
     };
+    if (s.next == 0) s.stray_rescue = parser.strayOn() and !toolsDeclared(g);
     if (stopping and s.next == 0) s.track_raw = true;
     var result = try s.extend(ids, g.tools);
-    if (finished) result = try s.done();
+    if (finished) {
+        result = try s.done();
+        if (s.stray > 0) @import("log.zig").line("inkling2: a reply on a request with no tools wrote {d} tool-call block(s); returned in content as a fenced block or a noted call (TF_INKLING2_STRAY_CALLS=0: as before)", .{s.stray});
+    }
     if (stopping and s.raw_ok) {
         // one coordinate: a stop is found in the lossy decode the generation checks, then placed in the exact bytes
         const raw = s.raw.items;

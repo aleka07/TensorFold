@@ -215,17 +215,21 @@ pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
     if (e.cfg.max_copy == 0 or s.force.items.len > 0 or (e.cfg.root_copies and s.root_copy_miss)) return .{};
     const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
     const most = @min(@as(i64, width), s.draftRoom() - 1);
+    var best: Copy = .{};
     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
         if (p.vtable.priced) return .{ .tokens = p.propose(s.context.items, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1)) catch &.{} };
         const copied = p.proposeAfter(s.context.items, &.{}, most) catch &.{};
         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
-        if (copied.len >= least and p.lastMatch() >= e.cfg.enter_match) return .{ .tokens = copied };
+        if (copied.len >= least and p.lastMatch() >= e.cfg.enter_match) {
+            if (copied.len >= @as(usize, @intCast(most))) return .{ .tokens = copied };
+            best = .{ .tokens = copied };
+        }
     };
-    const r = s.recall orelse return .{};
-    if (most < 2) return .{};
-    const got = r.propose(s.context.items, @intCast(most), s.rounds);
-    return if (got.len >= 2) .{ .tokens = got, .recalled = true } else .{};
+    const r = s.recall orelse return best;
+    if (most < 2) return best;
+    const got = r.proposeMin(s.context.items, @intCast(most), @intCast(e.cfg.enter_match), s.rounds);
+    return if (got.len >= 2 and got.len > best.tokens.len) .{ .tokens = got, .recalled = true } else best;
 }
 
 pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {

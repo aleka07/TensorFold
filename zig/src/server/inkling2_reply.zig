@@ -4,9 +4,22 @@ const json = @import("json");
 const model_text = @import("model_text.zig");
 const native_reply = @import("native_reply.zig");
 const tool_specs = @import("tool_specs.zig");
+const stray_rescue = @import("inkling2_stray.zig");
 const Allocator = std.mem.Allocator;
 const Value = json.Value;
 pub const Result = native_reply.Result;
+
+/// TF_INKLING2_STRAY_CALLS: unset or 1 = on (default), 0 = off (read once).
+pub fn strayOn() bool {
+    const S = struct {
+        var v: std.atomic.Value(u8) = .init(0);
+    };
+    const got = S.v.load(.monotonic);
+    if (got != 0) return got == 2;
+    const off = if (std.c.getenv("TF_INKLING2_STRAY_CALLS")) |e| std.mem.eql(u8, std.mem.trim(u8, std.mem.span(e), " "), "0") else false;
+    S.v.store(if (off) 1 else 2, .monotonic);
+    return !off;
+}
 
 const Kind = enum {
     message_model,
@@ -147,6 +160,7 @@ fn finishTool(a: Allocator, payload: []const u8, tools: []const Value, calls: *s
         }
     }
     if (!offered) {
+        @import("log.zig").line("inkling2 tool call rejected: unoffered tool '{s}' ({d} offered)", .{ name, tools.len });
         rejected.* += 1;
         return;
     }
@@ -155,7 +169,7 @@ fn finishTool(a: Allocator, payload: []const u8, tools: []const Value, calls: *s
     try function.put(a, "name", .{ .string = name });
     try function.put(a, "arguments", .{ .string = try json.stringify(a, arguments, .{ .ascii = false, .compact = true }) });
     const call = try json.newObject(a);
-    try call.put(a, "id", .{ .string = try std.fmt.allocPrint(a, "call_{d}", .{calls.items.len}) });
+    try call.put(a, "id", .{ .string = try @import("ids.zig").make(a, "call_", 24) });
     try call.put(a, "type", .{ .string = "function" });
     try call.put(a, "function", .{ .object = function });
     try calls.append(a, .{ .object = call });
@@ -215,8 +229,11 @@ pub const Stream = struct {
     content: Channel = .{},
     reasoning: Channel = .{},
     tool_payload: Channel = .{},
+    header_text: Channel = .{},
     calls: std.ArrayList(Value) = .empty,
     state: State = .none,
+    stray_rescue: bool = false,
+    stray: usize = 0,
     reasoning_tokens: usize = 0, // every id from a thinking block's header through its close
     header: usize = 0, // ids of the current message header so far, which a thinking block counts as its own
     messages: usize = 0, // message headers seen; text before the first is a bare reply, as a grammar holds one
@@ -310,6 +327,7 @@ pub const Stream = struct {
                 s.state = .none;
                 s.messages += 1;
                 s.header = 1;
+                s.header_text.clear();
                 s.foreign = kind == .message_other;
                 s.next += 1;
                 continue;
@@ -321,9 +339,33 @@ pub const Stream = struct {
                 continue;
             }
             if (kind == .end_message) {
-                if (s.state == .tool_json) try finishTool(s.a, try s.tool_payload.view(s.a, true), tools, &s.calls, &s.rejected);
+                if (s.state == .tool_json) {
+                    const payload_txt = try s.tool_payload.view(s.a, true);
+                    if (s.stray_rescue and tools.len == 0) {
+                        const before = try s.content.view(s.a, false);
+                        const named = try s.header_text.view(s.a, true);
+                        if (try stray_rescue.call(s.a, before, named, payload_txt)) |rescued| {
+                            try s.content.add(s.a, rescued);
+                            s.stray += 1;
+                        } else {
+                            try finishTool(s.a, payload_txt, tools, &s.calls, &s.rejected);
+                        }
+                    } else {
+                        try finishTool(s.a, payload_txt, tools, &s.calls, &s.rejected);
+                    }
+                } else if (s.state == .none and !s.foreign and s.header > 0 and s.stray_rescue and tools.len == 0) {
+                    const hdr_txt = try s.header_text.view(s.a, true);
+                    if (hdr_txt.len > 0) {
+                        const before = try s.content.view(s.a, false);
+                        if (try stray_rescue.header(s.a, before, hdr_txt)) |rescued| {
+                            try s.content.add(s.a, rescued);
+                            s.stray += 1;
+                        }
+                    }
+                }
                 s.state = .none;
                 s.header = 0;
+                s.header_text.clear();
                 s.next += 1;
                 continue;
             }
@@ -342,7 +384,10 @@ pub const Stream = struct {
             };
             const ch = s.channel() orelse {
                 // a header's name, a foreign turn's text, or text between blocks: never the reply's
-                if (s.state == .none and s.header > 0) s.header += 1;
+                if (s.state == .none and s.header > 0) {
+                    s.header += 1;
+                    if (!s.foreign and s.stray_rescue and s.payload(id)) try s.add(&s.header_text, ids[s.next .. s.next + 1]);
+                }
                 s.next += 1;
                 continue;
             };

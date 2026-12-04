@@ -32,6 +32,12 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         job.custom = ps.make(ps.ctx, h.gpa, r.prompt, r.eos) catch return !h.drop(job, "the drafter could not start");
     } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return !h.drop(job, "the drafter could not start");
     const recall = recalls.reader(h, job);
+    // Ours until Stream.init succeeds: the stream only borrows it, and a stream that never starts never frees it.
+    const reply_grammar = if (r.structure) |st| h.constraint(st) catch |e| {
+        freeProposer(h, job);
+        recalls.release(job);
+        return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
+    } else null;
     job.stream = lanes.Stream.init(h.gpa, .{
         .id = "request",
         .prompt = r.prompt,
@@ -60,11 +66,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .history_len = r.history_len,
         .shared_prefixes = r.shared_prefixes,
         .reuse = reuse,
-        .grammar = if (r.structure) |st| h.constraint(st) catch |e| {
-            freeProposer(h, job);
-            recalls.release(job);
-            return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
-        } else null,
+        .grammar = reply_grammar,
         .decode_spans = h.spans(r),
         .decide = r.decide,
         .untaught = r.untaught,
@@ -75,6 +77,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
     }) catch {
         freeProposer(h, job);
         recalls.release(job);
+        if (reply_grammar) |g| g.deinit(h.gpa);
         return !h.drop(job, "out of memory");
     };
     job.started = true;
@@ -84,11 +87,27 @@ pub fn open(h: *LaneHost, job: *Job) bool {
 }
 
 /// The job's kept state looked up: its entry borrowed, its marks and promise planned from what it resumes.
-fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
+pub fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
     const store = h.cache.?;
-    const l = @import("lane_cache_queue.zig").lookup(h, job) catch return .{};
-    job.entry = l.entry;
     job.kept0 = store.counts.kept;
+    const l = @import("lane_cache_queue.zig").lookup(h, job) catch |err| {
+        store.counts.failed += 1;
+        job.cache_promise = .{};
+        var promised_bytes: u64 = 0;
+        var promised_slots: usize = 0;
+        h.lock();
+        for (h.admitted.items) |other| {
+            promised_bytes +|= other.cache_promise.bytes;
+            promised_slots +|= other.cache_promise.slots;
+        }
+        h.unlock();
+        @import("prompt_cache.zig").note(
+            "lookup failed ({s}); held={d} MiB / budget={d} MiB, entries={d}, promised={d} MiB/{d} slots",
+            .{ @errorName(err), store.held >> 20, store.budget >> 20, store.entries.items.len, promised_bytes >> 20, promised_slots },
+        );
+        return .{};
+    };
+    job.entry = l.entry;
     job.marks = l.marks;
     return .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted } };
 }

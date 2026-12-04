@@ -164,9 +164,10 @@ pub const kernels = [_]Kernel{
     .{ .name = "idol", .flags = glue }, // ours: Idol's denoiser glue and its fp16 head-64 attention
     .{ .name = "idol_decoder", .flags = glue }, // ours: Idol's decoders' stem, to_kv, head norms and attention
     .{ .name = "inkling2_attn", .src = "inkling2/attention", .flags = &.{"-O3"} }, // ours: Inkling 2's relative-bias attention
-    .{ .name = "inkling2_pattn", .src = "inkling2/prompt_attention", .flags = &.{"-O3"} }, // ours: Inkling 2's global-layer prompt attention
+    .{ .name = "inkling2_pattn", .src = "inkling2/prompt_attention", .flags = &.{"-O3"}, .arch_specific = true }, // ours: Inkling 2's global-layer prompt attention (sm_121a FP8 m16n8k32)
     .{ .name = "inkling2_ops", .src = "inkling2/ops", .flags = glue }, // ours: Inkling 2's residual mix, convs, router
     .{ .name = "inkling2_rows", .src = "inkling2/rows", .flags = glue }, // ours: Inkling 2's router row dots on prompt rows
+    .{ .name = "inkling2_mtp", .src = "inkling2/mtp", .flags = glue }, // ours: Inkling 2 Small's DSpark drafter and the verifier's taps and conv backups
     // ours: Inkling 2's vision tower glue
     .{ .name = "inkling2_vision", .src = "inkling2/vision", .flags = glue },
     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step
@@ -174,6 +175,8 @@ pub const kernels = [_]Kernel{
     // Mini's tensor-path expert epilogue and ascending combine: the modelopt contract's baseline
     .{ .name = "inkling2_experts", .src = "inkling2/experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
     .{ .name = "inkling2_modelopt", .src = "inkling2/modelopt", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // Mini packed experts on BF16 activations
+    .{ .name = "inkling2_modelopt_tc", .src = "inkling2/modelopt_tc", .flags = &.{"-O3"}, .arch_specific = true }, // ours: TF_INKLING2_PREFILL_TC's NVFP4 x NVFP4 prompt experts (sm_121a)
+    .{ .name = "inkling2_exl3_mxfp8", .src = "inkling2/exl3_mxfp8", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .arch_specific = true }, // ours: TF_INKLING2_EXL3_PROMPT_MXFP8's MXFP8 m16n8k32 EXL3 prompt gate/up (sm_121a)
     .{ .name = "inkling2_loop_math", .src = "inkling2/loop_math", .flags = &.{"-O3"} }, // Mini residuals, cross-pass messages, gates and split QKV
     .{ .name = "glm_quant", .flags = torch_ops }, // ours: GLM's draft-only weight quantizers, torch at load in the Python family
     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5

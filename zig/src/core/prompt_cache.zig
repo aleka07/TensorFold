@@ -57,6 +57,8 @@ pub const Snapshots = struct {
         forget: ?*const fn (ptr: *anyopaque, dir: [:0]const u8, key: u64) void = null,
         /// --learn-conversations: the state's image as rows and parts, and copies out of and into kept states.
         rows: ?*const rows.Image = null,
+        /// Unbind any backend expiry callback pointing back to this Store before teardown.
+        unbind_expire: ?*const fn (ptr: *anyopaque) void = null,
     };
 };
 /// What a paged store asks of the backend's pages: who holds each, and how many are free.
@@ -155,6 +157,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(s: *Store) void {
+        if (s.family.vtable.unbind_expire) |f| f(s.family.ptr);
         if (s.disk) |r| rows.write.stop(r, rows.write.nowNs());
         for (s.entries.items) |e| s.free(e);
         s.entries.deinit(s.gpa);
@@ -288,6 +291,7 @@ pub const Store = struct {
         var l = try s.lookupUser(a, prompt, @intCast(prompt.len), history_len, rewind_len, user_end, shared, starts, spans);
         // the first lookup's marks, kept for the pass from the start if no shorter kept state resumes
         var fresh_marks: ?[]const u32 = null;
+        errdefer if (fresh_marks) |m| a.free(m);
         var refused_restore = false;
         while (l.entry) |e| {
             if (s.family.vtable.restore(s.family.ptr, owner, e.saved)) |_| {
@@ -329,6 +333,14 @@ pub const Store = struct {
 
     /// `lookupUser`; with `disk` false only RAM states (a retry after a refusal must not recall the refused one).
     fn lookupUserAt(s: *Store, a: Allocator, prompt: []const u32, born: u32, history_len: u32, rewind_len: u32, user_end: u32, shared: []const u32, starts: []const u32, spans: []const modes.Span, disk: bool) !Lookup {
+        const prev_rewind_at = s.active_rewind_at;
+        const prev_rewind_key = s.active_rewind_key;
+        const prev_carry = s.resume_carry;
+        errdefer {
+            s.active_rewind_at = prev_rewind_at;
+            s.active_rewind_key = prev_rewind_key;
+            s.resume_carry = prev_carry;
+        }
         s.resume_carry = .{};
         s.collectExpired();
         const endpoint = if (s.rules.planned) s.startAt(starts, history_len) else history_len;
@@ -341,11 +353,6 @@ pub const Store = struct {
             s.active_rewind_at = at; // a state kept under min_gap before it is the rewind state: no new copy
         };
         s.active_rewind_key = if (s.active_rewind_at > 0) sharedKey(prompt[0 .. s.active_rewind_at + s.rules.lookahead]) else 0;
-        for (s.entries.items) |kept| if (s.active_rewind_at > 0 and kept.salt == s.salt and kept.at == s.active_rewind_at and kept.tokens.len <= prompt.len and
-            std.mem.eql(u32, kept.tokens, prompt[0..kept.tokens.len]) and modes.equal(kept.decode_spans, spans, kept.at) and images.matches(s, kept))
-        {
-            kept.rewind = true;
-        };
         const e = if (disk)
             rows.read.recall(s, prompt, born, starts, spans, s.recall(prompt, born, starts, spans, s.find(prompt, starts, spans)))
         else
@@ -367,6 +374,23 @@ pub const Store = struct {
         const marked = intermediate.add(s, a, prompt, from, history_len, starts, spans, marks_, endpoint, endpoint_bytes, e) catch |err| {
             a.free(marks_);
             return err;
+        };
+        var rewind_marked: [8]u64 = undefined;
+        var rewind_marked_len: usize = 0;
+        errdefer for (rewind_marked[0..rewind_marked_len]) |serial| {
+            for (s.entries.items) |kept| if (kept.serial == serial) {
+                kept.rewind = false;
+                break;
+            };
+        };
+        for (s.entries.items) |kept| if (!kept.rewind and s.active_rewind_at > 0 and kept.salt == s.salt and kept.at == s.active_rewind_at and kept.tokens.len <= prompt.len and
+            std.mem.eql(u32, kept.tokens, prompt[0..kept.tokens.len]) and modes.equal(kept.decode_spans, spans, kept.at) and images.matches(s, kept))
+        {
+            kept.rewind = true;
+            if (rewind_marked_len < rewind_marked.len) {
+                rewind_marked[rewind_marked_len] = kept.serial;
+                rewind_marked_len += 1;
+            }
         };
         for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
             const at = if (s.rules.planned) s.startAt(starts, w) else w;
@@ -439,6 +463,7 @@ pub const Store = struct {
         const short = !s.rules.planned and prompt.len < s.rules.min_prompt; // the history's mark only, where the pass cuts a chunk anyway
         if (short and s.rules.chunk == 0) return &.{};
         var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(a);
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         // a warm pass (its history the whole prompt) keeps where a state can be keyed, its lookahead before the end

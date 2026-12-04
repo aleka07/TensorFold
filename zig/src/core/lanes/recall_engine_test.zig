@@ -283,3 +283,209 @@ test "a priced proposer's copy is taken as it gives it, and its none stands: no 
     try std.testing.expect(!kept_one.recalled);
     try std.testing.expectEqualSlices(u32, one.out, kept_one.tokens);
 }
+
+test "wide copy-burst escalates 32->64->128->256 via cross-request Recall, resets on mismatch, and never fires under confident_match=24" {
+    const p = prompt(40, 77);
+    const pat = prompt(600, 1234); // non-periodic 600-token realistic code/prose sequence
+    const total_new: u32 = 540;
+    for ([_]?Sampling{ null, .{ .seed = 42, .temperature = 0.7, .top_k = 20 } }) |sampling| {
+        const cycle: ?usize = if (sampling == null) 0 else null;
+        // Inkling-2 Lever #4 wide copy-burst model config: first_copy_rows=32, exact_width=256, copy_match=24, DSpark drafts=7
+        var burst_cfg = try Config.init(gpa, .{
+            .exact_width = 256,
+            .first_copy_rows = 32,
+            .copy_drafts = true,
+            .copy_guard = false,
+            .copy_match = 24,
+            .copy_first = true,
+            .gpu_tokens = false,
+            .mtp = true,
+            .speculate = true,
+            .speculate_early = false,
+            .drafts = 7,
+            .mtp_step_ms = 0.5,
+            .hidden_rows = true,
+            .batch_rows = 256,
+            .max_streams = 16,
+            .draft_streams = true,
+        }, 256, 255);
+        defer burst_cfg.deinit(gpa);
+
+        // 1. Plain reference (drafts = false; eos=999 > fake.vocab so full 540-token escalation ladder runs)
+        var target_plain: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
+        defer target_plain.deinit();
+        var clock0: fake.FixedClock = .{};
+        var eng0 = Engine.init(gpa, &burst_cfg, target_plain.backend(), clock0.clock());
+        defer eng0.deinit();
+        var s0 = try sm.Stream.init(gpa, .{ .id = "plain", .prompt = &p, .max_new = total_new, .eos = &.{999}, .sampling = sampling, .drafts = false });
+        defer s0.deinit(gpa);
+        try eng0.addStream(&s0);
+        while (eng0.activeCount() > 0) try eng0.step();
+
+        // 2. Novel prose with empty Recall and no >=24 suffix match: every verify window stays <= 8 rows (zero regression)
+        var shared = try newShared();
+        defer shared.record.deinit();
+        {
+            var target_novel: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
+            defer target_novel.deinit();
+            var clock_n: fake.FixedClock = .{};
+            var eng_n = Engine.init(gpa, &burst_cfg, target_novel.backend(), clock_n.clock());
+            defer eng_n.deinit();
+            var prop_n = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            defer prop_n.deinit();
+            var r_n: recall.Reader = .{ .gpa = gpa, .shared = &shared };
+            defer r_n.deinit();
+            // Seed a short 18-token match (< confident_match 24): must NOT trigger a Recall copy burst
+            var short_seg: [28]u32 = undefined;
+            @memcpy(short_seg[0..18], p[p.len - 18 ..]);
+            @memcpy(short_seg[18..28], s0.emitted()[0..10]);
+            try shared.record.add(&short_seg);
+            var s_n = try sm.Stream.init(gpa, .{
+                .id = "novel",
+                .prompt = &p,
+                .max_new = 40,
+                .eos = &.{999},
+                .sampling = sampling,
+                .drafts = true,
+                .proposer = prop_n.proposer(),
+                .recall = &r_n,
+            });
+            defer s_n.deinit(gpa);
+            var widths_n: std.ArrayList(usize) = .empty;
+            defer widths_n.deinit(gpa);
+            try eng_n.addStream(&s_n);
+            while (eng_n.activeCount() > 0) {
+                try eng_n.step();
+                try widths_n.append(gpa, target_novel.last_rows);
+            }
+            try std.testing.expectEqualSlices(u32, s0.emitted()[0..40], s_n.emitted());
+            try std.testing.expectEqual(@as(u64, 0), r_n.proposals);
+            for (widths_n.items) |w_rows| try std.testing.expect(w_rows <= 8);
+        }
+
+        // 3. Cross-request Recall with >= 24-token match: escalates 32 -> 64 -> 128 -> 256 rows and matches plain bit-for-bit!
+        try remember(&shared, &p, s0.emitted());
+        {
+            var target_burst: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
+            defer target_burst.deinit();
+            var clock_b: fake.FixedClock = .{};
+            var eng_b = Engine.init(gpa, &burst_cfg, target_burst.backend(), clock_b.clock());
+            defer eng_b.deinit();
+            var prop_b = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            defer prop_b.deinit();
+            var r_b: recall.Reader = .{ .gpa = gpa, .shared = &shared };
+            defer r_b.deinit();
+            var s_b = try sm.Stream.init(gpa, .{
+                .id = "burst",
+                .prompt = &p,
+                .max_new = total_new,
+                .eos = &.{999},
+                .sampling = sampling,
+                .drafts = true,
+                .proposer = prop_b.proposer(),
+                .recall = &r_b,
+            });
+            defer s_b.deinit(gpa);
+            var widths_b: std.ArrayList(usize) = .empty;
+            defer widths_b.deinit(gpa);
+            try eng_b.addStream(&s_b);
+            while (eng_b.activeCount() > 0) {
+                try eng_b.step();
+                try widths_b.append(gpa, target_burst.last_rows);
+            }
+            try std.testing.expectEqualSlices(u32, s0.emitted(), s_b.emitted());
+            // Verify exact adaptive ladder 32 -> 64 -> 128 -> 256 appeared in verify windows
+            try std.testing.expect(widths_b.items.len >= 4);
+            try std.testing.expectEqual(@as(usize, 32), widths_b.items[0]);
+            try std.testing.expectEqual(@as(usize, 64), widths_b.items[1]);
+            try std.testing.expectEqual(@as(usize, 128), widths_b.items[2]);
+            try std.testing.expectEqual(@as(usize, 256), widths_b.items[3]);
+            try std.testing.expect(s_b.rounds <= 6);
+            try std.testing.expect(r_b.accepted >= 500);
+        }
+
+        // 4. Mid-burst mismatch resets burst width back to 32 (and leaving copy mode resets copy_width = null)
+        var corrupted = try gpa.dupe(u32, s0.emitted());
+        defer gpa.free(corrupted);
+        corrupted[40] = (corrupted[40] + 1) % 90; // force mismatch inside the 64-row second burst (32 accepted + mismatch at +8)
+        var shared_miss = try newShared();
+        defer shared_miss.record.deinit();
+        try remember(&shared_miss, &p, corrupted);
+        {
+            var target_m: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
+            defer target_m.deinit();
+            var clock_m: fake.FixedClock = .{};
+            var eng_m = Engine.init(gpa, &burst_cfg, target_m.backend(), clock_m.clock());
+            defer eng_m.deinit();
+            var prop_m = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            defer prop_m.deinit();
+            var r_m: recall.Reader = .{ .gpa = gpa, .shared = &shared_miss };
+            defer r_m.deinit();
+            var s_m = try sm.Stream.init(gpa, .{
+                .id = "miss",
+                .prompt = &p,
+                .max_new = 120,
+                .eos = &.{999},
+                .sampling = sampling,
+                .drafts = true,
+                .proposer = prop_m.proposer(),
+                .recall = &r_m,
+            });
+            defer s_m.deinit(gpa);
+            var widths_m: std.ArrayList(usize) = .empty;
+            defer widths_m.deinit(gpa);
+            try eng_m.addStream(&s_m);
+            while (eng_m.activeCount() > 0) {
+                try eng_m.step();
+                try widths_m.append(gpa, target_m.last_rows);
+            }
+            try std.testing.expectEqualSlices(u32, s0.emitted()[0..120], s_m.emitted());
+            // Round 0: 32 rows (100% accept -> escalates to 64); Round 1: 64 rows (mismatches -> resets width, falls back to <= 8)
+            try std.testing.expectEqual(@as(usize, 32), widths_m.items[0]);
+            try std.testing.expectEqual(@as(usize, 64), widths_m.items[1]);
+            try std.testing.expect(widths_m.items[2] <= 8);
+            try std.testing.expect(s_m.copy_width == null);
+        }
+
+        // 5. Same-request SuffixLookup (no Recall) also escalates 32 -> 64 -> 128 -> 256 with bit-exact parity!
+        if (sampling == null) {
+            var copy_prompt: [600 + 32]u32 = undefined;
+            @memcpy(copy_prompt[0..600], &pat);
+            @memcpy(copy_prompt[600..632], pat[0..32]);
+            const follow_pat = pat[32..];
+
+            var t_c0: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = copy_prompt.len, .pattern = follow_pat };
+            defer t_c0.deinit();
+            var c_c0: fake.FixedClock = .{};
+            var e_c0 = Engine.init(gpa, &burst_cfg, t_c0.backend(), c_c0.clock());
+            defer e_c0.deinit();
+            var s_c0 = try sm.Stream.init(gpa, .{ .id = "sc0", .prompt = &copy_prompt, .max_new = total_new, .eos = &.{999}, .sampling = null, .drafts = false });
+            defer s_c0.deinit(gpa);
+            try e_c0.addStream(&s_c0);
+            while (e_c0.activeCount() > 0) try e_c0.step();
+
+            var t_c1: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = copy_prompt.len, .pattern = follow_pat };
+            defer t_c1.deinit();
+            var c_c1: fake.FixedClock = .{};
+            var e_c1 = Engine.init(gpa, &burst_cfg, t_c1.backend(), c_c1.clock());
+            defer e_c1.deinit();
+            var prop_c1 = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            defer prop_c1.deinit();
+            var s_c1 = try sm.Stream.init(gpa, .{ .id = "sc1", .prompt = &copy_prompt, .max_new = total_new, .eos = &.{999}, .sampling = null, .drafts = true, .proposer = prop_c1.proposer() });
+            defer s_c1.deinit(gpa);
+            var widths_c: std.ArrayList(usize) = .empty;
+            defer widths_c.deinit(gpa);
+            try e_c1.addStream(&s_c1);
+            while (e_c1.activeCount() > 0) {
+                try e_c1.step();
+                try widths_c.append(gpa, t_c1.last_rows);
+            }
+            try std.testing.expectEqualSlices(u32, s_c0.emitted(), s_c1.emitted());
+            try std.testing.expect(widths_c.items.len >= 4);
+            try std.testing.expectEqual(@as(usize, 32), widths_c.items[0]);
+            try std.testing.expectEqual(@as(usize, 64), widths_c.items[1]);
+            try std.testing.expectEqual(@as(usize, 128), widths_c.items[2]);
+            try std.testing.expectEqual(@as(usize, 256), widths_c.items[3]);
+        }
+    }
+}

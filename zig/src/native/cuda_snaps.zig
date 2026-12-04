@@ -26,6 +26,15 @@ pub fn warmQuiet(comptime F: type) u64 {
     return if (@hasDecl(F, "warm_quiet")) F.warm_quiet else 0;
 }
 
+/// Whether `F` may run background `warm_turns` across ranks (`TF_TP_WARM`, default 1).
+/// Only families that declare `tp_warm_safe = true` (rank-0 cancel/yield checked before every TP chunk broadcast)
+/// run warm passes when `multi_rank` is true; all other families keep `rules.warm = .off` across ranks.
+pub fn tpWarmEnabled(comptime F: type, multi_rank: bool) bool {
+    if (!multi_rank) return true;
+    if (!(@hasDecl(F, "tp_warm_safe") and F.tp_warm_safe)) return false;
+    return @import("sys").environment.read(bool, "TF_TP_WARM", true) catch true;
+}
+
 /// Native CUDA families own their grid, independently of the server's template chunk starts.
 pub fn passRules(comptime F: type, prompt_rows: u32) api.prompt_cache.Rules {
     var rules = cacheRules(F);
@@ -83,6 +92,7 @@ pub fn Snaps(comptime F: type, comptime image: ?*const api.prompt_cache.rows.Ima
             .spare = if (@hasDecl(F, "snap_spare")) F.snap_spare else null,
             .trim = if (@hasDecl(F, "snap_trim")) F.snap_trim else null,
             .reuses = if (@hasDecl(F, "snap_reuses")) F.snap_reuses else null,
+            .unbind_expire = if (@hasDecl(F, "snap_unbind_expire")) F.snap_unbind_expire else null,
         };
     };
 }

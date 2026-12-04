@@ -46,7 +46,18 @@ pub const Kernels = struct {
     prompt: cuda.Function,
     act: cuda.Function,
     combine: cuda.Function,
+    combine_f32: cuda.Function,
     resident: usize,
+    tc: ?Tc = null, // TF_INKLING2_PREFILL_TC=1: listed prompt groups on the block-scaled FP4 mma (lossy)
+
+    /// modelopt_tc.cu: prompt inputs to NVFP4, and the NVFP4 x NVFP4 grouped projection (sm_120a / sm_121a only).
+    pub const Tc = struct { mod: cuda.Module, quant: cuda.Function, experts: cuda.Function };
+
+    pub fn loadTc(k: *Kernels, d: *const cuda.Driver) !void {
+        var mod = try cuda.Module.load(d, cuda.kernels.inkling2_modelopt_tc);
+        errdefer mod.unload();
+        k.tc = .{ .mod = mod, .quant = try mod.function("tf_ink2tc_quant"), .experts = try mod.function("tf_ink2tc_experts") };
+    }
 
     pub fn load(d: *const cuda.Driver, sms: usize) !Kernels {
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_modelopt);
@@ -59,11 +70,13 @@ pub const Kernels = struct {
             .prompt = try mod.function("tf_ink2moe_prompt_up"),
             .act = try mod.function("tf_ink2moe_act"),
             .combine = try mod.function("tf_ink2moe_combine"),
+            .combine_f32 = try mod.function("tf_ink2moe_combine_f32"),
             .resident = @max(1, try decode.occupancy(128, 0)) * sms,
         };
     }
 
     pub fn unload(k: *Kernels) void {
+        if (k.tc) |*t| t.mod.unload();
         k.mod.unload();
     }
 };
@@ -80,6 +93,13 @@ pub const Layout = struct {
     items: u64,
     item_count: u64,
     members: u64,
+    // TF_INKLING2_PREFILL_TC: the prompt rows and the activations as NVFP4 codes, e4m3 scales and amax / 2688 a row
+    xq: u64,
+    xs: u64,
+    xi: u64,
+    aq: u64,
+    as: u64,
+    ai: u64,
     bytes: usize,
 };
 
@@ -102,7 +122,13 @@ pub fn layout(base: u64, rows: usize, slots: usize, hidden: usize, intermediate:
     const items = take(&at, items_max * 12);
     const item_count = take(&at, 4);
     const members = take(&at, pairs * 4);
-    return .{ .gate = gate, .up = up, .act = act, .down = down, .items = items, .item_count = item_count, .members = members, .bytes = at - base };
+    const xq = take(&at, rows * hidden / 2);
+    const xs = take(&at, rows * hidden / 16);
+    const xi = take(&at, rows * 4);
+    const aq = take(&at, pairs * intermediate / 2);
+    const as = take(&at, pairs * intermediate / 16);
+    const ai = take(&at, pairs * 4);
+    return .{ .gate = gate, .up = up, .act = act, .down = down, .items = items, .item_count = item_count, .members = members, .xq = xq, .xs = xs, .xi = xi, .aq = aq, .as = as, .ai = ai, .bytes = at - base };
 }
 
 /// Gate, up, activation and per-expert outputs, plus the ascending-expert group plan.
@@ -132,7 +158,7 @@ pub fn weight(p: Projection, l: Layer, row0: i32, row_step: i32) Weight {
 }
 
 /// Output columns a decode warp of tf_ink2moe_up owns (modelopt.cu kDecodeTiles n8 tiles); the prompt kernel owns 32.
-const decode_columns: usize = 8;
+const decode_columns: usize = 16;
 
 /// `up` (decode only): w is w13 in row order, gate rows to `out` and up rows to `up`.
 fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize, x: u64, x_stride: usize, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
@@ -151,13 +177,30 @@ fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize,
     a.add(@as(i32, -1));
     if (!prompt) a.add(up);
     const bound = item_bound * nb;
-    const grid = if (prompt) (bound + 3) / 4 else @min((bound + 3) / 4, resident);
+    // every unit its own warp: a persistent grid of `resident` blocks leaves the last wave part empty
+    _ = resident;
+    const grid = (bound + 3) / 4;
     if (grid == 0) return;
     try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 }
 
-/// Run one MoE layer. `pick` is row-major int32 expert IDs; routing `weights` are fp32.
+/// Run one MoE layer. `pick` is row-major int32 expert IDs; routing `weights` are fp32. Writes bf16 `out`.
 pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, false, false);
+}
+
+/// Run one MoE layer and write fp32 `out` (for TP all-gather partials).
+pub fn runF32(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, true, false);
+}
+
+/// runF32 on the decode kernels at any row count: a verify window's rows get a lone decode row's bits (no listed
+/// prompt kernel, no TF_INKLING2_PREFILL_TC).
+pub fn runF32Decode(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, true, true);
+}
+
+fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64, out_f32: bool, decode: bool) !void {
     if (rows == 0 or rows > 2048 or slots == 0 or slots > max_slots or l.experts == 0 or l.experts > max_experts) return error.BadExperts;
     if (l.w13.n % 64 != 0 or l.w13.k % 32 != 0 or l.w2.n % 32 != 0 or l.w2.k % 32 != 0) return error.BadExperts;
     if (l.w13.k != l.w2.n or l.w13.n / 2 != l.w2.k or x_stride < l.w13.k) return error.BadExperts;
@@ -165,14 +208,24 @@ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
     const intermediate: usize = l.w2.k;
     const pairs = rows * slots;
     const b = layout(scratch, rows, slots, hidden, intermediate);
-    const listed = rows >= 32;
+    const listed = rows >= 32 and !decode;
     const tile: usize = if (listed) 64 else 16;
     const item_bound = (pairs + tile - 1) / tile + @min(pairs, @as(usize, l.experts));
 
     var g: cuda.Args = .{};
     for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| g.add(v);
     for ([_]usize{ rows, slots, l.experts, tile }) |v| g.add(i32d(v));
-    try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &g);
+    try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &g); // modelopt.cu kPlanThreads
+
+    const tc_ok = listed and l.format == .nvfp4 and l.w13.k % tc_k == 0 and l.w2.k % tc_k == 0 and l.w13.n % tc_n == 0 and l.w2.n % tc_n == 0;
+    if (tc_ok) if (k.tc) |*tc| {
+        try tcQuant(tc, s, x, x_stride, rows, hidden, b.xq, b.xs, b.xi);
+        try tcProjection(tc, s, b.xq, b.xs, b.xi, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.gate, b.up, item_bound);
+        try actRun(k, s, b, pairs * intermediate, caps);
+        try tcQuant(tc, s, b.act, intermediate, pairs, intermediate, b.aq, b.as, b.ai);
+        try tcProjection(tc, s, b.aq, b.as, b.ai, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32);
+    };
 
     const fn_ = if (listed) k.prompt else k.decode;
     if (listed) {
@@ -182,19 +235,53 @@ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
         try projection(s, fn_, false, k.resident, x, x_stride, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.gate, b.up, item_bound);
     }
 
+    try actRun(k, s, b, pairs * intermediate, caps);
+    try projection(s, fn_, listed, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+    try combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32);
+}
+
+fn actRun(k: *const Kernels, s: cuda.Stream, b: Layout, n: usize, caps: experts.Caps) !void {
     var aa: cuda.Args = .{};
     for ([_]u64{ b.gate, b.up, b.act }) |v| aa.add(v);
-    aa.add(i32d(pairs * intermediate));
+    aa.add(i32d(n));
     aa.add(caps.gate);
     aa.add(caps.up);
-    try cuda.launch.launch(k.act, .{ .grid = .{ .x = @intCast((pairs * intermediate + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &aa);
-    try projection(s, fn_, listed, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+    try cuda.launch.launch(k.act, .{ .grid = .{ .x = @intCast((n + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &aa);
+}
 
+fn combineRun(k: *const Kernels, s: cuda.Stream, pick: u64, weights: u64, b: Layout, out: u64, rows: usize, hidden: usize, slots: usize, experts_n: u32, out_f32: bool) !void {
     var ca: cuda.Args = .{};
     for ([_]u64{ pick, weights, b.down, out }) |v| ca.add(v);
-    for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), i32d(l.experts) }) |v| ca.add(v);
+    for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), @intCast(experts_n) }) |v| ca.add(v);
     const count = rows * hidden;
-    try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+    try cuda.launch.launch(if (out_f32) k.combine_f32 else k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+}
+
+/// modelopt_tc.cu's tiles: k192 stages, 64 weight rows a block.
+const tc_k = 192;
+const tc_n = 64;
+
+/// Rows bf16 [rows][x_stride] to NVFP4 codes [rows][k / 2], e4m3 scales [rows][k / 16] and amax / 2688 a row.
+fn tcQuant(tc: *const Kernels.Tc, s: cuda.Stream, x: u64, x_stride: usize, rows: usize, k: usize, codes: u64, scales: u64, inv: u64) !void {
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(i32d(x_stride));
+    a.add(i32d(rows));
+    a.add(i32d(k));
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    try cuda.launch.launch(tc.quant, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// One grouped projection on the FP4 mma; `up` set (w13): even weight rows to `out`, odd ones to `up`.
+fn tcProjection(tc: *const Kernels.Tc, s: cuda.Stream, codes: u64, scales: u64, inv: u64, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    a.add(i32d(slots));
+    a.add(w);
+    for ([_]u64{ items, item_count, members, out, up }) |v| a.add(v);
+    const grid = item_bound * @as(usize, @intCast(@divExact(w.n, tc_n)));
+    if (grid == 0) return;
+    try cuda.launch.launch(tc.experts, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 }
 
 fn put(e: anytype, bytes: []const u8) !u64 {

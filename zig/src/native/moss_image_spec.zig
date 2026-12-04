@@ -55,7 +55,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
         .{ .asked = o.vision != null, .why = "--vision loads a checkpoint's image tower, and MOSS-Image generates pictures and reads none of a request's: serve it without --vision" },
         .{ .asked = o.tp != 1 or o.rank != 0, .why = "--tp runs a token family over several ranks, and MOSS-Image's encoder, transformer and decoder load on one CUDA device: serve it without --tp" },
         .{ .asked = o.record != null, .why = "--record writes a token family's committed rows, and MOSS-Image commits no tokens: serve it without --record" },
-        .{ .asked = o.kv8, .why = "--kv-cache fp8 keeps a token family's attention caches in fp8, and MOSS-Image keeps none: serve it without --kv-cache" },
+        .{ .asked = o.kv8 or o.kv4, .why = "--kv-cache fp8 or int4 keeps a token family's attention caches quantized, and MOSS-Image keeps none: serve it without --kv-cache" },
         .{ .asked = o.prompt_int8, .why = "--prompt-precision int8 sets a token family's prompt matmul precision, and MOSS-Image's recipe is bf16: serve it without --prompt-precision" },
         .{ .asked = o.context != null, .why = "--context sizes a token family's window, and MOSS-Image takes a prompt's tokens from the request: serve it without --context" },
         .{ .asked = o.max_frames != null, .why = "--max-frames sizes a speech reply, and MOSS-Image serves pictures: serve it without --max-frames" },

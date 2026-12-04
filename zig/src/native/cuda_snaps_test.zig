@@ -106,6 +106,42 @@ test "CUDA warm rules: a warm end stays usable only where a family declares it, 
     try std.testing.expect(!cacheRules(Ends).warm_usable);
 }
 
+test "CUDA warm rules: TP-safe warm_turns is gated by family declaration and TF_TP_WARM" {
+    const snaps = @import("cuda_snaps.zig");
+    const sys = @import("sys");
+    const TpSafe = struct {
+        pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
+        pub const tp_warm_safe = true;
+    };
+    const OneRankOnly = struct {
+        pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
+    };
+    const saved = if (std.c.getenv("TF_TP_WARM")) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (saved) |v| {
+            _ = sys.env.setenv("TF_TP_WARM", v, 1);
+            std.testing.allocator.free(v);
+        } else _ = sys.env.unsetenv("TF_TP_WARM");
+    }
+    _ = sys.env.unsetenv("TF_TP_WARM");
+    // TP=1 always allowed regardless of tp_warm_safe.
+    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, false));
+    try std.testing.expect(snaps.tpWarmEnabled(OneRankOnly, false));
+    // Multi-rank: enabled by default for tp_warm_safe families (including Inkling 2), disabled for others.
+    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, true));
+    try std.testing.expect(snaps.tpWarmEnabled(@import("inkling2").native_exl3, true));
+    try std.testing.expect(!snaps.tpWarmEnabled(OneRankOnly, true));
+    // Explicit TF_TP_WARM=0 opts out cleanly on multi-rank while leaving TP=1 unaffected.
+    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_TP_WARM", "0", 1));
+    try std.testing.expect(!snaps.tpWarmEnabled(TpSafe, true));
+    try std.testing.expect(!snaps.tpWarmEnabled(@import("inkling2").native_exl3, true));
+    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, false));
+    // Explicit TF_TP_WARM=1 enables tp_warm_safe families and still refuses non-safe families.
+    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_TP_WARM", "1", 1));
+    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, true));
+    try std.testing.expect(!snaps.tpWarmEnabled(OneRankOnly, true));
+}
+
 test "snap hooks: a family's spare, trim and reuses reach the prompt cache, and the Qwen entries declare all three" {
     const Snaps = @import("cuda_snaps.zig").Snaps;
     const Plain = struct {

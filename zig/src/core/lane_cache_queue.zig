@@ -135,12 +135,20 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
         if (store.held +| (if (store.family.vtable.trim == null) store.spare() else 0) +| bytes +| job.cache_promise.bytes > store.budget -| promised.bytes or
             store.entries.items.len +| job.cache_promise.slots >= store.most -| promised.slots) return;
     }
+    const existed = reserve.existsFrame(store, job.cacheKey(), at, h.spans(job.request), job.request.images, job.frame);
     const held = store.held;
     const slots = store.entries.items.len;
-    _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
+    const ok = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
     if (!planned) return;
-    job.cache_promise.bytes -|= store.held -| held;
-    job.cache_promise.slots -|= store.entries.items.len -| slots;
+    if (ok) {
+        job.cache_promise.bytes -|= store.held -| held;
+        job.cache_promise.slots -|= store.entries.items.len -| slots;
+    } else if (!existed) {
+        // Release the failed mark's promised room immediately so other admitted jobs are not starved,
+        // only when the mark was not already present (an existing mark contributed 0 bytes and 0 slots).
+        job.cache_promise.bytes -|= store.family.vtable.bytes(store.family.ptr, at);
+        job.cache_promise.slots -|= 1;
+    }
     if (job.marks.len == 0 or at >= job.marks[job.marks.len - 1]) job.cache_promise = .{};
 }
 

@@ -43,6 +43,14 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
             }
         }.f else null,
         .many_rows = v.many_rows,
+        .many_budget = v.many_budget,
+        .many_resumes = v.many_resumes,
+        .prefill_with_verify = if (v.prefill_with_verify != null) struct {
+            fn f(p: *anyopaque, s: *lanes.Stream, max_rows: u32, w: []const be.Window, out: []be.Verified) anyerror!bool {
+                const x = H.bind(p);
+                return x.inner.vtable.prefill_with_verify.?(x.inner.ptr, s, max_rows, w, out);
+            }
+        }.f else null,
         .first = struct {
             fn f(p: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
                 const x = H.bind(p);
@@ -167,7 +175,7 @@ test "every entry the family's backend gives is forwarded, and none it leaves ou
     readout.readout_finish = struct {
         fn f(_: *anyopaque, _: *lanes.Stream, _: []u16) anyerror!void {}
     }.f;
-    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
+    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), fake.piggybacked(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
         const w = vtable(H, b.vtable.*);
         const info = @typeInfo(be.Backend.VTable).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
@@ -210,6 +218,12 @@ test "each forwarded entry calls the family's entry of the same name, once" {
         .cancel_prefill = struct {
             fn f(p: *anyopaque, _: *S) anyerror!void {
                 Rec.hit(p, "cancel_prefill");
+            }
+        }.f,
+        .prefill_with_verify = struct {
+            fn f(p: *anyopaque, _: *S, _: u32, _: []const be.Window, _: []be.Verified) anyerror!bool {
+                Rec.hit(p, "prefill_with_verify");
+                return true;
             }
         }.f,
         .first = struct {
@@ -336,6 +350,8 @@ test "each forwarded entry calls the family's entry of the same name, once" {
     try w.cancel_prefill.?(p, &s);
     try std.testing.expectEqual(before_cancel + 1, h.binds);
     try rec.once("cancel_prefill");
+    _ = try w.prefill_with_verify.?(p, &s, 0, &.{}, &verified);
+    try rec.once("prefill_with_verify");
     _ = try w.first(p, &s, 0);
     try rec.once("first");
     _ = try w.queue(p, &s, feed, 0);

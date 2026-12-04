@@ -67,6 +67,9 @@ pub const Fake = struct {
     fail_pieces: usize = 0, // the next this many `piece` calls fail with error.Unbound
     many_passes: usize = 0, // prefill_many calls that took their streams (batched())
     many_streams: usize = 0, // streams those calls prefilled
+    piggyback_passes: usize = 0, // prefill_with_verify calls that co-batched decode + prefill
+    piggyback_decode_rows: usize = 0, // total decode rows verified inside prefill_with_verify
+    refuse_piggyback: bool = false, // prefill_with_verify returns error.PiggybackRefused without touching state
     prefill_hook: ?*const fn (ctx: *anyopaque, s: *Stream, chunk: usize) void = null,
     prefill_hook_ctx: ?*anyopaque = null,
     release_hook: ?*const fn (ctx: *anyopaque, s: *Stream) void = null, // after a stream's release, as a backend ending another
@@ -140,6 +143,24 @@ pub const Fake = struct {
 
     pub fn batchedSteps(x: *Fake) be.Backend {
         return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .prefill_many = prefillMany, .many_rows = 8, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .reports_fill = true }, .chunk_invariant = true };
+    }
+
+    /// Stepped + batched (including resumed warm-turns) + piggybacked decode-in-prefill continuous batching.
+    pub fn piggybacked(x: *Fake) be.Backend {
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_step = prefillStep, .prefill_many = prefillMany, .many_rows = 2048, .many_budget = 2048, .many_resumes = true, .prefill_with_verify = prefillWithVerify, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .reports_fill = true }, .chunk_invariant = true };
+    }
+
+    fn prefillWithVerify(ptr: *anyopaque, s: *Stream, max_rows: u32, windows: []const be.Window, out: []be.Verified) anyerror!bool {
+        const x = self(ptr);
+        if (x.refuse_piggyback) return error.PiggybackRefused;
+        if (x.refuse_sampled and s.sampling != null) return error.SamplingRefused;
+        if (x.memory_lanes) |n| if (!x.lanes.contains(s) and x.lanes.count() >= n) return error.LaneMemory;
+        if (s.isCancelled()) return error.Cancelled;
+        const done = try prefillStep(ptr, s, max_rows);
+        try verify(ptr, windows, out);
+        x.piggyback_passes += 1;
+        for (windows) |w| x.piggyback_decode_rows += w.rows();
+        return done;
     }
 
     /// The backend with prompts in pieces (begin / piece / finish) beside whole prompts.

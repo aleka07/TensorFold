@@ -198,3 +198,186 @@ test "queued cache: interrupted retention abandons only its own promise and prot
     try exercise(.cancelled_protect);
     try exercise(.cancelled_no_fit);
 }
+
+test "issue #7: failed lookup and failed keepAt do not freeze store, leak borrowers/promises, and next lookup hits" {
+    const lane_stream = @import("lane_stream.zig");
+    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(a);
+    var target: lanes.fake.Fake = .{ .gpa = a };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
+    defer core.deinit();
+    var family: Fake = .{ .gpa = a };
+    var store = pc.Store.init(a, family.snapshots(), .{ .min_prompt = 0, .min_gap = 0 }, 400);
+    defer store.deinit();
+    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
+    host.cache = &store;
+    defer host.admitted.deinit(a);
+    defer host.queued.deinit(a);
+
+    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    const req1: api.Request = .{ .prompt = &words, .history_len = 16, .rewind_len = 12, .max_tokens = 1 };
+    const req2: api.Request = .{ .prompt = &words, .history_len = 16, .max_tokens = 1 };
+
+    // Populate one cached prefix at 8 tokens.
+    _ = family.pass(&store, words[0..8], .{});
+    try std.testing.expect(store.keepBorn(&words, 8, 8, null, &.{}, &.{}));
+    try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
+
+    // 1. Simulate OOM inside lane_stream.kept() (lookup failure): must increment counts.failed,
+    // leave zero leaked borrowers/promises, restore active_rewind_at, and set kept0 cleanly.
+    var job1: api.LaneHost.Job = .{ .host = &host, .id = 1, .request = &req1, .sink = .{ .ctx = &family, .event = event } };
+    try host.admitted.append(a, &job1);
+    var fail_alloc = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    host.gpa = fail_alloc.allocator();
+    const reuse_oom = lane_stream.kept(&host, &job1);
+    host.gpa = a;
+    try std.testing.expectEqual(@as(u32, 0), reuse_oom.at);
+    try std.testing.expect(reuse_oom.saved == null);
+    try std.testing.expectEqual(@as(u64, 1), store.counts.failed);
+    try std.testing.expectEqual(store.counts.kept, job1.kept0);
+    try std.testing.expectEqual(@as(u64, 0), job1.cache_promise.bytes);
+    try std.testing.expectEqual(@as(usize, 0), job1.cache_promise.slots);
+    try std.testing.expectEqual(@as(u32, 0), store.active_rewind_at);
+    for (store.entries.items) |e| try std.testing.expectEqual(@as(u32, 0), e.borrowers);
+
+    // 2. Immediately recover on the next lookup and hit the cached 8-token entry!
+    const reuse_ok = lane_stream.kept(&host, &job1);
+    defer {
+        a.free(job1.marks);
+        job1.marks = &.{};
+        if (job1.entry) |e| store.release(e);
+        job1.entry = null;
+    }
+    try std.testing.expectEqual(@as(u32, 8), reuse_ok.at);
+    try std.testing.expect(reuse_ok.saved != null);
+    try std.testing.expectEqual(@as(u32, 1), job1.entry.?.borrowers);
+
+    // 3. Simulate a failed keepBornFrame on an intermediate planned mark (NotAtMark -> failed += 1):
+    // job1 must release the failed mark's promised bytes/slot so job2 is not starved!
+    job1.stream = try lanes.Stream.init(a, .{ .id = "j1", .prompt = &words, .max_new = 1 });
+    defer job1.stream.deinit(a);
+    job1.entry.?.borrowers -= 1; // release borrow as if restore completed
+    job1.entry = null;
+    const old_marks = job1.marks;
+    a.free(old_marks);
+    job1.marks = try a.dupe(u32, &.{ 12, 16 });
+    const b12 = store.family.vtable.bytes(store.family.ptr, 12);
+    const b16 = store.family.vtable.bytes(store.family.ptr, 16);
+    job1.cache_promise = .{ .bytes = b12 + b16, .slots = 2 };
+    family.at = 999; // force NotAtMark failure on keepBornFrame(at=12)
+    queue.keep(&host, &job1, &job1.stream, 12);
+    try std.testing.expectEqual(@as(u64, 2), store.counts.failed);
+    try std.testing.expectEqual(b16, job1.cache_promise.bytes);
+    try std.testing.expectEqual(@as(usize, 1), job1.cache_promise.slots);
+
+    // 4. Subsequent lookup by job2 recovers cleanly and hits the 8-token prefix with marks planned!
+    var job2: api.LaneHost.Job = .{ .host = &host, .id = 2, .request = &req2, .sink = .{ .ctx = &family, .event = event } };
+    const reuse2 = lane_stream.kept(&host, &job2);
+    defer {
+        a.free(job2.marks);
+        job2.marks = &.{};
+        if (job2.entry) |e| store.release(e);
+        job2.entry = null;
+    }
+    try std.testing.expectEqual(@as(u32, 8), reuse2.at);
+    try std.testing.expect(reuse2.saved != null);
+    try std.testing.expect(reuse2.marks.len > 0);
+}
+
+test "rt1-4: beginUser retry OOM frees fresh_marks, lookupUserAt OOM preserves kept.rewind, existing mark failure keeps promise, and Store.deinit unbinds expire" {
+    var family: Fake = .{ .gpa = a };
+    var unbound = false;
+    const Hooks = struct {
+        fake: *Fake,
+        refuse_restore: bool = false,
+        unbound: *bool,
+        fn bytes(ptr: *anyopaque, at: u32) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.fake.snapshots().vtable.bytes(self.fake.snapshots().ptr, at);
+        }
+        fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!pc.Saved {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.fake.snapshots().vtable.save(self.fake.snapshots().ptr, owner, at);
+        }
+        fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: pc.Saved) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.refuse_restore) return error.SnapshotStale;
+            return self.fake.snapshots().vtable.restore(self.fake.snapshots().ptr, owner, saved);
+        }
+        fn drop(ptr: *anyopaque, saved: pc.Saved) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.fake.snapshots().vtable.drop(self.fake.snapshots().ptr, saved);
+        }
+        fn unbind(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.unbound.* = true;
+        }
+    };
+    var hooks: Hooks = .{ .fake = &family, .unbound = &unbound };
+    const vtable: pc.Snapshots.VTable = .{
+        .bytes = Hooks.bytes,
+        .save = Hooks.save,
+        .restore = Hooks.restore,
+        .drop = Hooks.drop,
+        .unbind_expire = Hooks.unbind,
+    };
+    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    {
+        var store = pc.Store.init(a, .{ .ptr = &hooks, .vtable = &vtable }, .{ .min_prompt = 0, .min_gap = 0 }, 400);
+        defer store.deinit();
+
+        // Populate entry at 8 tokens (not marked rewind).
+        _ = family.pass(&store, words[0..8], .{});
+        try std.testing.expect(store.keepBorn(&words, 8, 8, null, &.{}, &.{}));
+        try std.testing.expect(!store.entries.items[0].rewind);
+
+        // 1. OOM during lookupUser with rewind_len matching the kept entry at 8 (8 + lookahead=1 -> rewind_len=9):
+        // must NOT leave kept.rewind mutated to true.
+        var fail0 = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, store.lookupUser(fail0.allocator(), &words, 20, 16, 9, 0, &.{}, &.{}, &.{}));
+        try std.testing.expect(!store.entries.items[0].rewind);
+        try std.testing.expectEqual(@as(u32, 0), store.active_rewind_at);
+
+        // 2. Refused restore in beginUser followed by retry OOM: must free fresh_marks (verified by std.testing.allocator).
+        hooks.refuse_restore = true;
+        var fail_retry = std.testing.FailingAllocator.init(a, .{ .fail_index = 4 });
+        const res = store.beginUser(fail_retry.allocator(), &words, 16, 0, 0, &.{}, &.{}, null, &.{});
+        try std.testing.expectError(error.OutOfMemory, res);
+    }
+    // 3. Store.deinit invoked unbind_expire cleanly.
+    try std.testing.expect(unbound);
+
+    // 4. Failed planned keepAt on an ALREADY-EXISTING mark (under store.hold) must NOT deduct slots/bytes from job.cache_promise.
+    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(a);
+    var target: lanes.fake.Fake = .{ .gpa = a };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
+    defer core.deinit();
+    var fam2: Fake = .{ .gpa = a };
+    var store2 = pc.Store.init(a, fam2.snapshots(), .{ .min_prompt = 0, .min_gap = 0 }, 400);
+    defer store2.deinit();
+    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
+    host.cache = &store2;
+    defer host.admitted.deinit(a);
+    defer host.queued.deinit(a);
+
+    _ = fam2.pass(&store2, words[0..8], .{});
+    try std.testing.expect(store2.keepBorn(&words, 8, 8, null, &.{}, &.{}));
+    const req: api.Request = .{ .prompt = &words, .history_len = 16, .max_tokens = 1 };
+    var job: api.LaneHost.Job = .{ .host = &host, .id = 7, .request = &req, .sink = .{ .ctx = &fam2, .event = event } };
+    job.stream = try lanes.Stream.init(a, .{ .id = "j7", .prompt = &words, .max_new = 1 });
+    defer job.stream.deinit(a);
+    job.marks = try a.dupe(u32, &.{ 8, 16 });
+    defer a.free(job.marks);
+    const b16 = store2.family.vtable.bytes(store2.family.ptr, 16);
+    // Mark 8 already existed so only mark 16 contributed to job.cache_promise.
+    job.cache_promise = .{ .bytes = b16, .slots = 1 };
+    store2.hold = true; // forces keepBornFrame(at=8) to return false before existing-entry touch
+    queue.keep(&host, &job, &job.stream, 8);
+    try std.testing.expectEqual(b16, job.cache_promise.bytes);
+    try std.testing.expectEqual(@as(usize, 1), job.cache_promise.slots);
+}

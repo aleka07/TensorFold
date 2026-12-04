@@ -36,6 +36,18 @@ fn exists(s: *const pc.Store, prompt: []const u32, at: u32, spans: []const modes
     return false;
 }
 
+/// Same prefix check as `exists`, scoped to explicit request images/frame and `s.salt` without mutating `s`.
+pub fn existsFrame(s: *const pc.Store, prompt: []const u32, at: u32, spans: []const modes.Span, img: []const @import("lanes").stream.Image, frame: u32) bool {
+    const n = @as(usize, at) + s.rules.lookahead;
+    for (s.entries.items) |e| {
+        if (!e.expired and e.salt == s.salt and e.at == at and e.tokens.len == n and n <= prompt.len and
+            std.mem.eql(u32, e.tokens, prompt[0..n]) and modes.equal(e.decode_spans, spans, at) and
+            e.image_frame == frame and images.equal(e.images, img, @intCast(e.tokens.len)))
+            return true;
+    }
+    return false;
+}
+
 /// The current restore funds its replacement only when no other borrower or branch will still need it.
 fn reclaimable(s: *const pc.Store, from: ?*pc.Entry, prompt: []const u32, born: u32) Room {
     const e = from orelse return .{};

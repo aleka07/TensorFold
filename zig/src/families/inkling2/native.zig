@@ -11,17 +11,27 @@ const follow = @import("follow.zig");
 const ink_lanes = @import("lanes.zig");
 const pictures = @import("pictures.zig");
 const tower = @import("vision.zig");
+const dspark = @import("dspark.zig");
 
 pub const model_type = "inkling2";
-pub const formats: []const []const u8 = &.{"exl3"};
+pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-mixed" };
 /// The model's native window: no rope, so 1M is served as trained.
 pub const default_context: i64 = 1048576;
 pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = engine.prompt_rows;
-/// Kept prompt states are taken where a prompt chunk starts.
-pub const snap_grid: u32 = prompt_rows;
+/// Inkling 2 prompt passes are chunk-invariant: cache at exact message starts and shared-prefix forks.
+/// State at `at` depends strictly on tokens [0..at), so lookahead=0 allows exact shared-prefix hits and warm-end saves.
+pub const snap_lookahead: u32 = 0;
+pub const snap_cut_invariant = true;
+pub const snap_fork = true;
+/// Background reply prefill waits 150 ms for quiet before waking followers; safe across TP=2/TP=4 ranks because
+/// rank 0 checks cancel/yield before every `follow.Leader.chunk` broadcast and releases slots in lockstep.
+pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
+pub const tp_warm_safe: bool = true;
 pub const window_rows: u32 = engine.window_rows;
 pub const explains_open = true;
+/// --drafter: the checkpoint folder (its mtp.safetensors, DSpark) or the .safetensors file itself; rank 0 runs it.
+pub const takes_drafter = true;
 
 /// The server's reading of this rank's room after its load (the budget streams are admitted by); null if unreadable.
 pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
@@ -32,6 +42,8 @@ pub const Options = struct {
     slide: bool = false,
     room: ?Room = null,
     vision: ?pictures.Limits = null, // --vision on every rank: rank 0's tower, every rank's image rows
+    kv8: bool = false, // --kv-cache fp8
+    kv4: bool = false, // --kv-cache int4: H-rotated int4 caches (inkling2/kv4.cuh)
 };
 /// A request's visual tokens in all unless --vision-image-tokens says otherwise.
 pub const default_image_tokens: u32 = pictures.default_image_tokens;
@@ -85,9 +97,9 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
     return (total - whole) / p.world + whole;
 }
 
-/// Positions a stream holds: `context` plus a window, in whole 64-key tiles.
+/// Positions a stream holds: `context` plus the widest copy-burst window (256 rows), in whole 64-key tiles.
 pub fn capacity(context: usize) usize {
-    return std.mem.alignForward(usize, context + engine.window_rows, 64);
+    return std.mem.alignForward(usize, context + engine.max_decode_rows, 64);
 }
 
 const Owned = struct {
@@ -99,6 +111,7 @@ const Owned = struct {
     link: ?follow.Link = null,
     lanes: ink_lanes.Lanes,
     offer: ?*pictures.Offer = null,
+    dir: []const u8 = "", // the target's folder: its config's mtp_config and its whole head for the drafter
 };
 
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
@@ -137,18 +150,20 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     // every shard byte, hashed beside the weights' load; the ranks compare the digests at ready
     var content: ?*core.checkpoint_identity.Content = try startIdentity(gpa, io, dir);
     errdefer if (content) |x| x.abandon();
-    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim });
+    const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
+    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim, .sms = sms, .kv8 = o.kv8, .kv4 = o.kv4 });
     errdefer own.e.deinit();
-    own.link = try follow.Link.init(gpa, ctx.d, &own.lib.?, own.comm, own.e.stream, @max(cap, engine.prompt_rows));
+    own.link = try follow.Link.init(gpa, ctx.d, &own.lib.?, own.comm, own.e.stream, @max(cap, own.e.pass_rows) + follow.batch_meta_max);
     errdefer own.link.?.deinit();
     // gathers up to a prompt call's partial by RoCE writes, both ranks or neither (TF_ROCE=0: NCCL); plan word on NCCL
     own.group = .{ .lib = own.lib.?, .comm = own.comm, .rank = p.rank, .world = p.world };
     try own.group.?.openRoce(gpa, io, ctx.d, own.e.stream, own.e.roceBytes());
     errdefer if (own.group.?.fast) |f| f.deinit();
-    own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.? } };
+    own.link.?.fast = own.group.?.fast;
+    own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.?, .ordered = try @import("forward.zig").orderedFromEnv() } };
     const hashing = content.?;
     content = null;
-    own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim);
+    own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o));
     try load_cache.finishAfter(.{ io, own.e.checkpoint_digest }, cuda.tp_watch.ready);
     // rank 0 admits by the smallest room of the ranks
     var peer: ?Peer = null;
@@ -159,30 +174,33 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         try rooms.upload(p.rank * 8, std.mem.asBytes(&mine));
         try own.lib.?.check(own.lib.?.api.ncclAllGather(rooms.ptr + p.rank * 8, rooms.ptr, 8, .u8, own.comm, own.e.stream.handle), "ncclAllGather");
         try own.e.stream.synchronize();
-        var all: [2]u64 = undefined;
+        var all: [8]u64 = undefined;
         try rooms.download(0, std.mem.sliceAsBytes(all[0..p.world]));
         for (all[1..p.world], 1..) |r, q| if (peer == null or r < peer.?.bytes) {
             peer = .{ .bytes = r, .rank = q };
         };
     }
     if (p.rank != 0) {
-        follow.follow(own.e, &own.link.?) catch |err| {
+        var fc: follow.Ctx = .{ .dir = dir, .group = &own.group.? };
+        follow.follow(own.e, &own.link.?, &fc) catch |err| {
             std.log.err("rank {d}: following rank 0 stopped ({s})", .{ p.rank, @errorName(err) });
             cuda.tp_watch.fail(@errorName(err));
             std.c._exit(1);
         };
         cuda.tp_watch.ended();
         std.log.info("rank {d}: rank 0 ended; leaving", .{p.rank});
+        fc.deinit();
         release(own);
         std.process.exit(0);
     }
     own.link.?.asleep = cuda.tp_watch.open();
     own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? } };
+    own.dir = try gpa.dupe(u8, dir);
     if (lim) |l| own.offer = try pictures.Offer.init(gpa, io, l);
     return .{
         .backend = own.lanes.backend(),
         .facts = own.lanes.facts(),
-        .rows = ink_lanes.max_rows,
+        .rows = @intCast(own.e.maxWindowRows()),
         .stream_bytes = own.e.seqBytes(),
         .ctx = own,
         .deinit = close,
@@ -191,6 +209,66 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .target = own,
         .vision = own.offer,
     };
+}
+
+/// The DSpark drafter of `dir` on rank 0's stream, reading its tapped rows (lanes' Drafted wrapper).
+pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !struct { drafter: lanes.drafter.Drafter, ctx: *anyopaque, close: *const fn (*anyopaque) void, reserve: *const fn (*anyopaque, u32) anyerror!void } {
+    if (bits != 0 and bits != 4 and bits != 16) return error.DSparkBits; // every value serves the stored bf16 weights
+    const own: *Owned = @ptrCast(@alignCast(p));
+    if (own.lanes.lanes.count() != 0) return error.TapsAfterStreams;
+    const d = blk: {
+        if (try splitFor(own)) |sp| {
+            // the other rank opens its part beside this rank's (its taps on first, the same folder there)
+            var words: [256]u32 = @splat(0);
+            if (dir.len > words.len * 4) return error.DSparkPath;
+            @memcpy(std.mem.sliceAsBytes(&words)[0..dir.len], dir);
+            try own.lanes.x.draft(@backingInt(dspark.Op.open), dir.len, words[0 .. (dir.len + 3) / 4]);
+            if (dspark.Drafter.init(gpa, io, own.e, own.dir, dir, sp)) |x| break :blk x else |err| {
+                if (err != error.DSparkPeerFailed) return err;
+                std.log.warn("Inkling 2 Small DSpark: rank 1 could not open its part; rank 0 drafts alone (TF_INKLING2_DSPARK_TP2=0)", .{});
+            }
+        }
+        break :blk try dspark.Drafter.init(gpa, io, own.e, own.dir, dir, null);
+    };
+    if (d.split) |sp| {
+        std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s}, split over {d} ranks (TF_INKLING2_DSPARK_TP2=1: heads, key heads and intermediate rows by rank, draft logits on each rank's resident head rows), {d:.2} GiB fixed and {d:.2} GiB a stream on rank 0", .{ dspark.depth, dir, sp.world, gib(d.fixedBytes()), gib(d.streamBytes()) });
+    } else std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s} on rank 0, {s} weights and the whole head, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dspark.depth, dir, if (d.fp8) "fp8" else "bf16", gib(d.fixedBytes()), gib(d.streamBytes()) });
+    return .{ .drafter = d.drafter(), .ctx = d, .close = closeDrafter, .reserve = reserveDrafter };
+}
+
+/// TF_INKLING2_DSPARK_TP2 (default on at two ranks): the drafter split over both, when the target's head rows are
+/// resident 8-bit or bf16 and the drafter runs FP8; else (or 0, or four ranks) rank 0 drafts alone.
+fn splitFor(own: *Owned) !?dspark.Split {
+    const env = @import("sys").environment;
+    const sh = own.e.w.share;
+    if (!try env.read(bool, "TF_INKLING2_DSPARK_TP2", sh.world == 2)) return null;
+    const why: ?[]const u8 = if (sh.world != 2)
+        "it splits over two ranks"
+    else if (own.e.w.head == .exl3)
+        "the head is EXL3 (no resident 8-bit or bf16 rows to score on)"
+    else if (!try env.read(bool, "TF_INKLING2_DSPARK_FP8", true))
+        "it needs TF_INKLING2_DSPARK_FP8=1"
+    else
+        null;
+    if (why) |w| {
+        std.log.warn("Inkling 2 Small DSpark: TF_INKLING2_DSPARK_TP2 off: {s}; rank 0 drafts alone", .{w});
+        return null;
+    }
+    return .{ .rank = 0, .world = 2, .group = &own.group.?, .leader = &own.lanes.x };
+}
+
+fn gib(n: usize) f64 {
+    return @as(f64, @floatFromInt(n)) / (1 << 30);
+}
+
+fn closeDrafter(p: *anyopaque) void {
+    const d: *dspark.Drafter = @ptrCast(@alignCast(p));
+    d.deinit();
+}
+
+fn reserveDrafter(p: *anyopaque, streams: u32) anyerror!void {
+    const d: *dspark.Drafter = @ptrCast(@alignCast(p));
+    try d.reserve(streams);
 }
 
 /// The host's admitted stream count: every rank's slots made at once.
@@ -214,7 +292,20 @@ pub fn snap_save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaq
     const k = try own.gpa.create(follow.Kept);
     errdefer own.gpa.destroy(k);
     k.* = try own.lanes.x.save(at);
+    own.e.states.bindSaved(k.id, k);
     return k;
+}
+
+/// Bind core's prompt-cache expiry callback so overwritten slots expire their stale entries immediately.
+pub fn snap_bind_expire(ptr: *anyopaque, ctx: *anyopaque, call: *const fn (*anyopaque, *anyopaque) void) void {
+    const own: *Owned = @ptrCast(@alignCast(ptr));
+    own.e.states.on_expire = .{ .ctx = ctx, .call = call };
+}
+
+/// Unbind core's prompt-cache expiry callback when pc.Store tears down before the family.
+pub fn snap_unbind_expire(ptr: *anyopaque) void {
+    const own: *Owned = @ptrCast(@alignCast(ptr));
+    own.e.states.unbindExpire();
 }
 
 /// A restore outside a prompt pass would leave the other rank behind: states resume inside it (Lanes.resumeFrom).
@@ -241,6 +332,7 @@ fn close(ptr: *anyopaque) void {
 }
 
 fn release(own: *Owned) void {
+    if (own.dir.len > 0) own.gpa.free(own.dir);
     if (own.offer) |v| v.deinit();
     if (own.link) |*l| l.deinit();
     own.e.deinit();
@@ -258,11 +350,16 @@ pub fn startIdentity(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*core
 }
 
 /// What the ranks compare at ready: every shard byte, the config the engine runs and the stream shape.
-pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictures.Limits) [32]u8 {
+/// The cache format the ready digest binds: 0 bf16, 1 fp8, 2 int4 (bf16 and fp8 keep the digests they had).
+pub fn kvFormat(o: Options) u64 {
+    return if (o.kv4) 2 else @intFromBool(o.kv8);
+}
+
+pub fn readyDigest(shards: [32]u8, c: *const cfg.Config, cap: usize, lim: ?pictures.Limits, kv: u64) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(&shards);
     c.hash(&h);
-    const shape = [3]u64{ cap, if (lim) |l| l.image_tokens else 0, if (lim) |l| l.max_images else 0 };
+    const shape = [4]u64{ cap, if (lim) |l| l.image_tokens else 0, if (lim) |l| l.max_images else 0, kv };
     h.update(std.mem.sliceAsBytes(&shape));
     return h.finalResult();
 }
@@ -273,11 +370,23 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoCommId => "Inkling 2's ranks meet over NCCL: set NCCL_COMM_ID to rank 0's address:port on both hosts",
         error.UnexpectedInkling2Tensor => "a tensor is not stored as the Inkling 2 EXL3 pack stores it (the log names it)",
         error.NotExl3 => "Inkling 2 on CUDA reads EXL3 packs: config.json needs a quantization_config with quant_method exl3",
-        error.UnsupportedExl3 => "this EXL3 pack is not from exllamav3 1.x on the mul1 codebook, the only form validated here",
+        error.UnsupportedExl3 => "this EXL3 checkpoint is neither an exllamav3 1.x pack on mul1 nor mcg routed experts beside BF16 dense weights, the forms validated here",
         error.CheckpointBytesDiffer => "the two ranks' packs or settings differ: copy the same pack to both hosts and start both alike",
         error.NoVision => "images need --vision on both ranks (rank 0 runs the tower from the pack's vision.safetensors)",
         error.ImagePlaceholders => "the prompt's image placeholders do not match its pictures",
         error.ImageTooLarge => pictures.Offer.explain(error.ImageTooLarge).?,
+        error.Inkling2NoRollback => "Inkling 2 rolls a window back only right after its verify (another forward ran in between)",
+        error.Inkling2KeepPath => "Inkling 2 keeps a prefix of a verified window: a kept path is empty or longer than the window",
+        error.Inkling2TapsNotHeld => "the DSpark drafter asked for tapped rows rank 0 no longer holds (kept until the stream's next forward)",
+        error.UnsupportedInkling2Taps => "a drafter asked Inkling 2 Small for taps other than its DSpark head's (layers 5, 11, 17, 23, 29, 35, 41 and the final norm, 48)",
+        error.UnpreparedInkling2Taps => "Inkling 2's tapped rows were read before the drafter attached",
+        error.TapsAfterStreams => "the DSpark drafter attaches before any stream opens",
+        error.DSparkPeerFailed => "the DSpark drafter's other rank could not open its part (its log names why)",
+        error.DSparkPath => "--drafter: the path is too long to send to the other rank (1,024 bytes at most)",
+        error.DSparkBits => "--drafter-bits: Inkling 2 Small's DSpark head serves its stored bf16 weights (0, 4 or 16 all load them)",
+        error.DSparkMissingFile => "--drafter: no mtp.safetensors in that folder; name the checkpoint folder or the .safetensors file",
+        error.DSparkMissingTensor, error.DSparkTensorShape => "--drafter: that mtp.safetensors is not Inkling 2 Small's DSpark head (the log names the tensor)",
+        error.DSparkNotConfigured, error.UnsupportedDSparkConfig => "--drafter: the checkpoint's mtp_config is not the DSpark head this engine serves (5 layers, block 8, rank 256, taps 5/11/17/23/29/35/41/48)",
         else => null,
     };
 }
@@ -286,8 +395,8 @@ test "native: refusals explain themselves; a stream's capacity holds the context
     try std.testing.expect(explain(null, error.Inkling2RequiresSm121) != null);
     try std.testing.expect(explain(null, error.Inkling2RequiresTwoRanks) != null);
     try std.testing.expect(explain(null, error.NoCommId) != null);
-    try std.testing.expectEqual(@as(usize, 1048576 + 64), capacity(1048576));
-    try std.testing.expectEqual(@as(usize, 131072 + 64), capacity(131072));
+    try std.testing.expectEqual(@as(usize, 1048576 + engine.max_decode_rows), capacity(1048576));
+    try std.testing.expectEqual(@as(usize, 131072 + engine.max_decode_rows), capacity(131072));
 }
 
 test "native: the ranks compare every shard byte, so one changed byte in a pack changes the digest" {
@@ -330,10 +439,13 @@ test "native: the ready digest binds the config the engine runs, so a config-onl
     const b = try cfg.parse(gpa, other);
     try std.testing.expect(a.eps != b.eps);
     const shards: [32]u8 = @splat(7);
-    const base = readyDigest(shards, &a, capacity(131072), null);
-    try std.testing.expectEqual(base, readyDigest(shards, &try cfg.parse(gpa, text), capacity(131072), null));
-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &b, capacity(131072), null)));
-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(1048576), null)));
-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), .{ .image_tokens = 1024, .max_images = 8 })));
-    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(@splat(8), &a, capacity(131072), null)));
+    const base = readyDigest(shards, &a, capacity(131072), null, 0);
+    try std.testing.expectEqual(base, readyDigest(shards, &try cfg.parse(gpa, text), capacity(131072), null, 0));
+    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &b, capacity(131072), null, 0)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(1048576), null, 0)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), .{ .image_tokens = 1024, .max_images = 8 }, 0)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(@splat(8), &a, capacity(131072), null, 0)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &readyDigest(shards, &a, capacity(131072), null, 1)));
+    try std.testing.expect(!std.mem.eql(u8, &readyDigest(shards, &a, capacity(131072), null, 1), &readyDigest(shards, &a, capacity(131072), null, 2)));
+    try std.testing.expectEqual(@as(u64, 2), kvFormat(.{ .context = 1, .drafts = false, .kv8 = true, .kv4 = true }));
 }

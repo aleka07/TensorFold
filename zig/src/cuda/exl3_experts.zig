@@ -37,6 +37,7 @@ pub const Layer = struct {
     uniform_k2: u32 = 0, // nonzero only when the loader verified this half-bit width for every projection
     uniform_k2_gu: u32 = 0, // nonzero when the loader verified this half-bit width for every gate and up matrix
     uniform_k2_d: u32 = 0, // nonzero when the loader verified this half-bit width for every down matrix
+    shared_gu_in: bool = false, // the loader verified one input-scale vector (suh) for every gate and up matrix
     shared_input: bool = false, // the loader verified identical gate/up input scales across every expert
     gu_stride: usize = 0, // gate/up trellis row stride in tiles (0: contiguous per projection)
     limit: f32 = 0, // the SwiGLU clamp (0: none)
@@ -46,11 +47,20 @@ pub const Layer = struct {
     caps: [2]f32 = .{ 0, 0 }, // the gate and up softcaps (act_mode 3, Inkling 2)
 };
 
+/// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+/// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
+pub const Proj = struct { f: Function, cols: usize, threads: u32 = 128, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
+
 /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
 pub const Items = struct {
     router: *const grouped.Router,
     plan: grouped.Plan,
     tile: usize = 16, // 16, or 32 for the 64-column wide kernel (mul1 only)
+    gu: ?Proj = null, // 16-member items: gate and up on this kernel instead of the codebook's grouped one
+    dn: ?Proj = null, // the same for the down projection
+    combine: ?Function = null, // the down epilogue and weighted sum instead of down_combine (same out; wts set)
+    rot_rows: ?Function = null, // shared-input rotation (rotates each row once into xg for gate and up)
+    g_sk_override: ?u32 = null, // optional gate/up K-split override (<= plan(d, w, true))
 };
 
 /// What one projection launches (experts.py default_config): the 8-tile 4-warp K splits, shape-fixed; n % 128 required.
@@ -205,7 +215,8 @@ pub const Experts = struct {
         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
         // SwiGLU-OAI: Grouped only
         if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
-        const g_sk = try plan(d, w, true);
+        const g_sk_plan = try plan(d, w, true);
+        const g_sk = if (it) |i| (if (i.g_sk_override) |o| @min(o, g_sk_plan) else g_sk_plan) else g_sk_plan;
         const d_sk = try plan(w, d, false);
         const p = rows * slots;
         const maxu = @min(p, l.experts);
@@ -221,14 +232,16 @@ pub const Experts = struct {
         const wide = tile == 32; // 32-pair items take the wide kernel, built for mul1
         if (items and (it.?.plan.members == 0 or it.?.plan.items == 0 or it.?.plan.counts == 0)) return error.TileNotBuilt;
         if ((tile != 16 and !wide) or (wide and l.codebook != .mul1)) return error.TileNotBuilt;
-        const nx: usize = if (items) grouped.maxItems(p, l.experts + 1, tile) else maxu; // grid x and nexp_max
+        const nx: usize = if (items) @min(grouped.maxItems(p, l.experts + 1, tile), @min(p, l.experts + 1) + p / tile) else maxu; // grid x and nexp_max
         const mtu: usize = if (items) 1 else mt; // member tiles a program (one item, or ceil(rows/16))
         const uids = if (items) it.?.plan.items else sc.ids;
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
-        const proj = if (wide) e.wide else e.grouped[@backingInt(l.codebook)];
-        const cols: usize = if (wide) 64 else 128;
+        const base: Proj = if (wide) .{ .f = e.wide, .cols = 64 } else .{ .f = e.grouped[@backingInt(l.codebook)], .cols = 128 };
+        const pg: Proj = if (items and !wide) it.?.gu orelse base else base;
+        const pd: Proj = if (items and !wide) it.?.dn orelse base else base;
+        if (pg.cols == 0 or pd.cols == 0 or w % pg.cols != 0 or d % pd.cols != 0) return error.TileNotBuilt;
         const std_a: i32 = if (items) 1 else 0;
         const skip_a: i32 = if (items) i32d(l.experts) else -1;
 
@@ -247,19 +260,30 @@ pub const Experts = struct {
             try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
         }
 
-        var r: launch_.Args = .{};
-        r.add(x);
-        r.add(i32d(x_stride));
-        r.add(@as(i32, @backingInt(x_dtype)));
-        r.add(pick);
-        r.add(l.suh_g);
-        r.add(l.suh_u);
-        r.add(sc.xg);
-        r.add(sc.xu);
-        r.add(i32d(d));
-        r.add(i32d(slots));
-        r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        if (items and it.?.rot_rows != null) {
+            var r: launch_.Args = .{};
+            r.add(x);
+            r.add(i32d(x_stride));
+            r.add(@as(i32, @backingInt(x_dtype)));
+            r.add(l.suh_g);
+            r.add(sc.xg);
+            r.add(i32d(d));
+            try launch_.launch(it.?.rot_rows.?, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        } else {
+            var r: launch_.Args = .{};
+            r.add(x);
+            r.add(i32d(x_stride));
+            r.add(@as(i32, @backingInt(x_dtype)));
+            r.add(pick);
+            r.add(l.suh_g);
+            r.add(l.suh_u);
+            r.add(sc.xg);
+            r.add(sc.xu);
+            r.add(i32d(d));
+            r.add(i32d(slots));
+            r.add(i32d(l.experts));
+            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        }
 
         var g: launch_.Args = .{};
         g.add(sc.xg);
@@ -283,7 +307,9 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(std_a);
         g.add(skip_a);
-        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        const gx: u32 = @intCast(nx);
+        const gy: u32 = @intCast(w / pg.cols);
+        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = pg.threads, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -323,7 +349,9 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(std_a);
         dn.add(skip_a);
-        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        const dx: u32 = @intCast(nx);
+        const dy: u32 = @intCast(d / pd.cols);
+        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = pd.threads, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
@@ -337,7 +365,8 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        try launch_.launch(e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
+        const dc = if (wts != 0 and ey == 0) (if (it) |i| i.combine orelse e.down_combine else e.down_combine) else e.down_combine;
+        try launch_.launch(dc, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
     }
 };
 

@@ -20,7 +20,7 @@ pub const Heuristic = extern struct {
     reserved: [4]c_int,
 };
 
-pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14 };
+pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14, fp8_e4m3 = 28 };
 pub const compute_32f: c_int = 68;
 pub const Op = enum(c_int) { n = 0, t = 1 };
 pub const Order = enum(c_int) { col = 0, row = 1 };
@@ -29,6 +29,11 @@ pub const desc_transa: c_int = 3;
 pub const desc_transb: c_int = 4;
 pub const desc_epilogue: c_int = 7;
 pub const desc_bias_pointer: c_int = 8;
+pub const desc_a_scale_pointer: c_int = 17;
+pub const desc_b_scale_pointer: c_int = 18;
+pub const desc_a_scale_mode: c_int = 31;
+pub const desc_b_scale_mode: c_int = 32;
+pub const scale_vec32_ue8m0: c_int = 2;
 pub const layout_order: c_int = 1;
 pub const layout_batch_count: c_int = 5;
 pub const layout_batch_stride: c_int = 6;
@@ -175,6 +180,51 @@ pub const Linear = struct {
         self.epilogue = .none;
         if (epilogue != .none) try self.fuse(epilogue, workspace_limit);
         return self;
+    }
+
+    /// Hardware Blackwell MXFP8 (VEC32_UE8M0) block-scaled E4M3 matmul: D[m,n] = X[m,k] . W[n,k]^T -> `out`.
+    pub fn initMxfp8(lt: *const Library, m: u64, n: u64, k: u64, out: DataType, workspace_limit: usize) Error!Linear {
+        var self: Linear = undefined;
+        self.lt = lt;
+        try lt.check(lt.api.cublasLtCreate(&self.handle), "cublasLtCreate");
+        errdefer _ = lt.api.cublasLtDestroy(self.handle);
+        try lt.check(lt.api.cublasLtMatmulDescCreate(&self.desc, compute_32f, .f32), "cublasLtMatmulDescCreate");
+        errdefer _ = lt.api.cublasLtMatmulDescDestroy(self.desc);
+        const ta: c_int = @backingInt(Op.t);
+        const tb: c_int = @backingInt(Op.n);
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
+        const mode: c_int = scale_vec32_ue8m0;
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_mode, &mode, @sizeOf(c_int)), "set a scale mode");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_mode, &mode, @sizeOf(c_int)), "set b scale mode");
+        const dummy: abi.DevicePtr = 256;
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_pointer, &dummy, @sizeOf(abi.DevicePtr)), "set a scale ptr");
+        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_pointer, &dummy, @sizeOf(abi.DevicePtr)), "set b scale ptr");
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.a, .fp8_e4m3, k, n, @intCast(k)), "layout W mxfp8");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.a);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, .fp8_e4m3, k, m, @intCast(k)), "layout X mxfp8");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.b);
+        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.c, out, n, m, @intCast(n)), "layout D mxfp8");
+        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.c);
+        try lt.check(lt.api.cublasLtMatmulPreferenceCreate(&self.pref), "cublasLtMatmulPreferenceCreate");
+        errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+        const limit: u64 = workspace_limit;
+        try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+        var found: [1]Heuristic = undefined;
+        var count: c_int = 0;
+        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic mxfp8");
+        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
+        self.algo = found[0].algo;
+        self.workspace_need = found[0].workspace_size;
+        self.epilogue = .none;
+        return self;
+    }
+
+    pub fn runMxfp8(self: *const Linear, x: abi.DevicePtr, sx: abi.DevicePtr, w: abi.DevicePtr, sw: abi.DevicePtr, d: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
+        if (workspace_len < self.workspace_need) return error.Invalid;
+        try self.lt.check(self.lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_pointer, &sw, @sizeOf(abi.DevicePtr)), "set sw");
+        try self.lt.check(self.lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_pointer, &sx, @sizeOf(abi.DevicePtr)), "set sx");
+        try self.run(x, w, d, workspace, workspace_len, stream);
     }
 
     pub fn deinit(self: *Linear) void {

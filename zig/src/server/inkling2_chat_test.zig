@@ -208,7 +208,8 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
     const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
     defer hf.deinit();
     var script: Script = .{ .a = a, .reply = reply, .stride = stride, .lane = lane };
-    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
+    var tool_key: @import("ids.zig").Key = .of(@import("ids.zig").test_key_text);
+    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false, .tool_id_key = &tool_key }, null);
     defer srv.deinit();
     var grammars: Grammars = .{};
     var tool_grammars: Grammars = .{};
@@ -336,9 +337,45 @@ test "Inkling 2 reply: repeated blocks and a native JSON tool call agree whole a
     const got = try probe(arena.allocator(), raw, tools);
     try t.expectEqualStrings("Check ", got.reasoning);
     try t.expectEqualStrings("Before After", got.content);
-    try t.expectEqualStrings("call_0", got.ids);
+    try t.expectEqual(@as(usize, 5 + 24), got.ids.len);
+    try t.expect(std.mem.startsWith(u8, got.ids, "call_"));
+    try t.expect(!std.mem.eql(u8, "call_0", got.ids));
+    for (got.ids[5..]) |ch| try t.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
     try t.expectEqualStrings("lookup", got.names);
     try t.expectEqualStrings("{\"q\":\"x\",\"nested\":{\"ok\":true}}", got.arguments);
+}
+
+test "Inkling 2 reply: multi-turn tool calls generate unique per-request ids and never collide on call_0" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw_one = "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"first\"}}<|end_message|><|content_model_end_sampling|>";
+    const raw_two = "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"a\"}}<|end_message|>" ++
+        "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"b\"}}<|end_message|><|content_model_end_sampling|>";
+    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]";
+    const turn1 = try run(a, "inkling2", try encodeReply(a, raw_one), tools, false, 1, "\"messages\":[{\"role\":\"user\",\"content\":\"turn 1\"}]", true);
+    const turn1_stream = try run(a, "inkling2", try encodeReply(a, raw_one), tools, true, 2, "\"messages\":[{\"role\":\"user\",\"content\":\"turn 1\"}]", true);
+    try t.expectEqualStrings(turn1.ids, turn1_stream.ids);
+    try t.expectEqual(@as(usize, 29), turn1.ids.len);
+    try t.expect(std.mem.startsWith(u8, turn1.ids, "call_"));
+    try t.expect(!std.mem.eql(u8, "call_0", turn1.ids));
+
+    const req2 = try std.fmt.allocPrint(
+        a,
+        "\"messages\":[{{\"role\":\"user\",\"content\":\"turn 1\"}},{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"{s}\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{\\\"q\\\":\\\"first\\\"}}\"}}}}]}},{{\"role\":\"tool\",\"tool_call_id\":\"{s}\",\"content\":\"ok\"}},{{\"role\":\"user\",\"content\":\"turn 2\"}}]",
+        .{ turn1.ids, turn1.ids },
+    );
+    const turn2 = try run(a, "inkling2", try encodeReply(a, raw_two), tools, false, 1, req2, true);
+    const turn2_stream = try run(a, "inkling2", try encodeReply(a, raw_two), tools, true, 2, req2, true);
+    try t.expectEqualStrings(turn2.ids, turn2_stream.ids);
+    try t.expectEqual(@as(usize, 58), turn2.ids.len); // two distinct 29-byte call_<24hex> ids
+    const id2a = turn2.ids[0..29];
+    const id2b = turn2.ids[29..58];
+    try t.expect(std.mem.startsWith(u8, id2a, "call_"));
+    try t.expect(std.mem.startsWith(u8, id2b, "call_"));
+    try t.expect(!std.mem.eql(u8, turn1.ids, id2a));
+    try t.expect(!std.mem.eql(u8, turn1.ids, id2b));
+    try t.expect(!std.mem.eql(u8, id2a, id2b));
 }
 
 test "Inkling 2 reply: another model keeps the same token bytes on the previous generic path" {

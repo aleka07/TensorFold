@@ -119,6 +119,8 @@ pub fn batches(h: *LaneHost) bool {
 pub fn many(h: *LaneHost) bool {
     var jobs: [lanes.Engine.max_together]*Job = undefined;
     var began: [lanes.Engine.max_together]i96 = undefined;
+    const budget: u64 = h.core.backend.vtable.many_budget;
+    var rows_acc: u64 = 0;
     var n: usize = 0;
     var took = false;
     while (n < jobs.len) {
@@ -133,24 +135,39 @@ pub fn many(h: *LaneHost) bool {
         took = true;
         const at = h.setup(job) orelse continue;
         // a prompt-only job ends through `launch`: after `addStreams` nothing would complete it
-        if (h.startsAlone(job) or job.stream.promptOnly() or (h.core.fills() and !h.core.batchable(&job.stream))) { // long, image, resumed: filled
+        if (h.startsAlone(job) or job.stream.promptOnly() or (h.core.fills() and !h.core.batchable(&job.stream))) { // long, image, non-batchable: filled
             _ = h.launch(job, at);
             continue;
         }
+        const delta = lanes.Engine.batchableRows(&job.stream);
+        if (budget > 0 and n > 0 and rows_acc + delta > budget) {
+            finishBatch(h, jobs[0..n], began[0..n]);
+            n = 0;
+            rows_acc = 0;
+        }
         jobs[n] = job;
         began[n] = at;
+        rows_acc += delta;
         n += 1;
     }
-    if (n == 1) return h.launch(jobs[0], began[0]);
+    if (n > 0) finishBatch(h, jobs[0..n], began[0..n]);
+    return took;
+}
+
+fn finishBatch(h: *LaneHost, jobs: []*Job, began: []const i96) void {
+    if (jobs.len == 1) {
+        _ = h.launch(jobs[0], began[0]);
+        return;
+    }
     var streams: [lanes.Engine.max_together]*lanes.Stream = undefined;
-    for (jobs[0..n], 0..) |job, i| streams[i] = &job.stream;
+    for (jobs, 0..) |job, i| streams[i] = &job.stream;
     var errs: [lanes.Engine.max_together]?anyerror = undefined;
     var done: [lanes.Engine.max_together]bool = undefined;
     const load = @import("lane_host_load.zig");
     const t0 = load.clock(h);
-    h.core.addStreams(streams[0..n], errs[0..n], done[0..n]);
-    load.creditBatch(h, jobs[0..n], done[0..n], t0); // one return, one credit: before any job reports alone
-    for (jobs[0..n], began[0..n], errs[0..n]) |job, at, err| {
+    h.core.addStreams(streams[0..jobs.len], errs[0..jobs.len], done[0..jobs.len]);
+    load.creditBatch(h, jobs, done[0..jobs.len], t0); // one return, one credit: before any job reports alone
+    for (jobs, began, errs[0..jobs.len]) |job, at, err| {
         if (err) |e| {
             _ = h.failedPass(job, e);
             continue;
@@ -158,7 +175,6 @@ pub fn many(h: *LaneHost) bool {
         h.prefilled(job, at);
         _ = h.deliver(job);
     }
-    return took;
 }
 
 fn testEvent(_: *anyopaque, _: @import("engine_api.zig").Id, _: *const @import("engine_api.zig").Event) void {}
