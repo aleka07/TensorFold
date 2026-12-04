@@ -267,6 +267,8 @@ pub const Engine = struct {
     taps_p: ?cuda.DeviceBuffer = null,
     taps_d: ?cuda.DeviceBuffer = null,
     held: ?cuda.DeviceBuffer = null,
+    head_q4: ?ops.HeadQ4 = null, // borrowed resident DSpark INT4 head copy for greedy Q4-screen + exact Q8-rescore
+    head_screen: ?cuda.DeviceBuffer = null, // ~521 KiB candidate scratch allocated lazily on attachHeadQ4
     helds: []Held = &.{},
     chunk_taps: []ChunkTap = &.{},
     pass_rows: usize = prompt_rows, // the most rows one prompt pass takes (prompt_rows or wide_rows)
@@ -432,6 +434,7 @@ pub const Engine = struct {
         e.gpa.free(e.cuts);
         e.gpa.free(e.helds);
         e.gpa.free(e.chunk_taps);
+        if (e.head_screen) |*b| b.free();
         e.hist_buf.free();
         e.bp.deinit();
         e.bd.deinit();
@@ -647,8 +650,39 @@ pub const Engine = struct {
         try r.spans.appendSlice(e.gpa, spans);
     }
 
+    /// Attach the resident split DSpark group-128 INT4 head copy for greedy Q4-screen + bit-exact Q8-rescore.
+    /// Allocates the ~521 KiB candidate scratch once and resets cached decode graphs so captures pick up the path.
+    pub fn attachHeadQ4(e: *Engine, hq: ops.HeadQ4) !void {
+        if (e.head_screen == null) {
+            e.head_screen = try cuda.DeviceBuffer.alloc(e.d, ops.head_screen_bytes);
+        }
+        e.head_q4 = hq;
+        e.graphs.deinit();
+        e.graphs = .init(e.gpa, e.gengine.engine(), .{});
+        e.graphs.name = "inkling2 decode";
+    }
+
+    /// Detach the DSpark INT4 head copy before the drafter frees its weight buffers.
+    pub fn detachHeadQ4(e: *Engine) void {
+        if (e.head_q4 == null) return;
+        e.head_q4 = null;
+        e.graphs.deinit();
+        e.graphs = .init(e.gpa, e.gengine.engine(), .{});
+        e.graphs.name = "inkling2 decode";
+    }
+
     fn forward(e: *Engine, b: *fw.Buffers, shape: fw.Shape) fw.Forward {
-        return .{ .d = e.d, .m = &e.m, .w = &e.w, .b = b, .shape = shape, .stream = e.stream, .exchange = e.exchange };
+        return .{
+            .d = e.d,
+            .m = &e.m,
+            .w = &e.w,
+            .b = b,
+            .shape = shape,
+            .stream = e.stream,
+            .exchange = e.exchange,
+            .head_q4 = e.head_q4,
+            .head_screen = if (e.head_screen) |hs| hs.ptr else 0,
+        };
     }
 
     /// Up to `rows` rows (prompt_rows, or pass_rows when no kept mark falls inside) of the bound slot's prompt from

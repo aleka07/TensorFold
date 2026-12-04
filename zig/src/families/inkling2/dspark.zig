@@ -361,7 +361,7 @@ pub const Drafter = struct {
     context: usize,
     vocab: usize, // the head's rows (padded vocabulary)
     valid: usize, // its real tokens
-    eng: *const engine.Engine,
+    eng: *engine.Engine,
     split: ?Split = null, // TF_INKLING2_DSPARK_TP2
     part: Part = undefined, // this rank's heads, key heads and intermediate rows
     vlo: usize = 0, // the draft logits' rows: global ids [vlo, vlo + nv), the first nvalid real
@@ -581,6 +581,9 @@ pub const Drafter = struct {
         errdefer x.deinit();
         if (split) |sp| if (!try agree(sp, e, true)) return error.DSparkPeerFailed;
         try x.timeBlock(io);
+        if (x.head_q4) |hq| {
+            try e.attachHeadQ4(.{ .codes = hq.codes, .scale = hq.scale, .n = hq.n, .k = hq.k });
+        }
         return x;
     }
 
@@ -893,6 +896,7 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(x: *Drafter) void {
+        if (x.head_q4 != null) x.eng.detachHeadQ4();
         x.enc_graphs.deinit();
         x.walk_graphs.deinit();
         x.lanes.deinit(x.gpa);

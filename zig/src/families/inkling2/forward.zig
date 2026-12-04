@@ -1313,6 +1313,7 @@ pub const Plan = struct {
     slot0: usize = 0,
     decode_rows: usize = 0,
     decode_tiles: usize = 0,
+    unique_conv_slots: bool = true,
     prompt_fa2_sliding: bool = false, // ni > 1 and every prompt item (items[decode_items..ni]) has >= 64 rows
     item_rows: [max_items]u32 = @splat(0),
     stripes: [max_plan_stripes]StripeMeta = undefined,
@@ -1455,6 +1456,8 @@ pub const Forward = struct {
     defer_head: bool = false, // stop after the final mix & tap 48 so the caller can stripe `runHead` over <= 32-row chunks
     logit_spans: ?[]const LogitSpan = null, // explicit row spans for lm_head (multi-item prefill_many / mixed decode+prefill)
     greedy_head: bool = false, // all-greedy decode batch: fuse post-softcap tile top-1 into Q8 TC lm_head epilogue
+    head_q4: ?ops.HeadQ4 = null, // borrowed resident DSpark INT4 head copy for greedy Q4-screen + exact Q8-rescore
+    head_screen: u64 = 0, // ~521 KiB candidate scratch for q4HeadScreenTop1Cap (0 = fallback to full Q8)
     /// A decode call (verify windows): every projection, expert and exchange on the decode kernels at any row count,
     /// so a window's row has the bits a lone decode row of the same token would.
     decode: bool = false,
@@ -1842,7 +1845,11 @@ pub const Forward = struct {
         var decode_rows: usize = 0;
         var prompt_fa2_sliding = items.len > 1;
         const per = [2]usize{ f.shape.kv * st.ring[0] * c.head_dim, f.shape.kv * st.ring[1] * c.head_dim };
+        var unique_conv_slots = true;
         for (items, 0..) |it, j| {
+            for (items[0..j]) |prev| if (prev.slot == it.slot) {
+                unique_conv_slots = false;
+            };
             const p0 = st.pos[it.slot];
             for (0..2) |r| segs[r][j] = .{ .row0 = @intCast(row0), .n = @intCast(it.ids.len), .p0 = @intCast(p0), .pad = @intCast(it.slot), .off = @intCast(it.slot * per[r]) };
             cs[j] = .{ @intCast(row0), @intCast(it.ids.len), @intCast(it.slot), 0 };
@@ -1908,6 +1915,7 @@ pub const Forward = struct {
             .slot0 = if (items.len > 0) items[0].slot else 0,
             .decode_rows = decode_rows,
             .decode_tiles = decode_tiles,
+            .unique_conv_slots = unique_conv_slots,
             .prompt_fa2_sliding = prompt_fa2_sliding and f.decode_items < ni,
             .item_rows = item_rows,
         };
@@ -1942,7 +1950,7 @@ pub const Forward = struct {
         var nb: usize = 0;
         const hd: usize = c.head_dim;
         const kvw = f.shape.kv * hd;
-        const can_fuse_roce_cm = !async_roce and n == 1 and h == 4608 and k.roce_fuse_cm and k.mix_cluster and k.mix_cl_c4608_v2 != null and f.canRoceAr(1) and (if (f.exchange.nccl.group) |g| g.canRoceConvMixC4608() else false);
+        const can_fuse_roce_cm = !async_roce and n >= 1 and n <= 8 and streams <= 8 and p.unique_conv_slots and h == 4608 and k.roce_fuse_cm and k.mix_cluster and k.mix_cl_c4608_v2 != null and f.canRoceAr(n) and (if (f.exchange.nccl.group) |g| g.canRoceConvMixC4608(n) else false);
         var attn_mix_fused = false;
         var final_mix_fused = false;
         // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
@@ -2265,6 +2273,8 @@ pub const Forward = struct {
                         .boundary = @intFromBool(boundary),
                         .mode = 1,
                         .eps = c.eps,
+                        .rows = @intCast(n),
+                        .n_streams = @intCast(streams),
                     }, 1);
                     if (boundary) nb += 1;
                     fused_o_cm = true;
@@ -2455,6 +2465,8 @@ pub const Forward = struct {
                             .boundary = 0,
                             .mode = 2,
                             .eps = c.eps,
+                            .rows = @intCast(n),
+                            .n_streams = @intCast(streams),
                         }, nl.nq);
                         attn_mix_fused = true;
                         fused_mlp_cm = true;
@@ -2478,6 +2490,8 @@ pub const Forward = struct {
                         .boundary = 0,
                         .mode = 2,
                         .eps = c.eps,
+                        .rows = @intCast(n),
+                        .n_streams = @intCast(streams),
                     }, 1);
                     final_mix_fused = true;
                     fused_mlp_cm = true;
@@ -3204,6 +3218,13 @@ pub const Forward = struct {
         if (n_head * nv * 4 > dst_bytes) return error.Inkling2Logits;
         if (greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
             const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
+            if (k.head_q4_screen and f.head_q4 != null and f.head_screen != 0 and c.logit_softcap > 0 and nv >= 64 and f.w.head.q8.k / ops.q8_group <= ops.head_screen_max_ng) {
+                const hq = f.head_q4.?;
+                if (hq.n == f.w.head.q8.n and hq.k == f.w.head.q8.k) {
+                    try ops.q4HeadScreenTop1Cap(k, s, normed, f.w.head.q8, hq, dst_logits, f.head_screen, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
+                    return;
+                }
+            }
             try ops.q8dotTop1Cap(k, s, normed, f.w.head.q8, dst_logits, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
         } else if (k.q8_tc and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
             try ops.q8dotCap(k, s, normed, f.w.head.q8, dst_logits, n_head, c.logit_softcap);
