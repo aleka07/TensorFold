@@ -617,3 +617,49 @@ test "GLM FP8 KV: prompt fused EXACT-512 MLA dispatches strictly on prompt flag 
     try t.expectEqual(kid(ks.chunks_32_fp8_paged), Rec.ids[0]);
     try t.expectEqual(kid(ks.merge), Rec.ids[1]);
 }
+
+test "GLM FP8 KV: absorbQ and expandV MMA dispatch strictly on prompt flag and respect TF_GLM_LATENT_MMA=0" {
+    const glue = @import("cuda_glue.zig");
+    const latent = @import("cuda_latent.zig");
+    var d: cuda.Driver = undefined;
+    var ks: glue.Kernels = undefined;
+    recording(&d, &ks);
+    Rec.arity[kid(ks.absorb_q_mma)] = 5;
+    Rec.arity[kid(ks.expand_v_mma)] = 5;
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+
+    // Prompt + latent_mma=true: MMA kernels for ANY row count (1, 63, 64, 65, 2048 -> G4 invariant)
+    const prompt_on: glue.Set = .{ .glue = &ks, .prompt = true, .latent_mma = true };
+    for ([_]usize{ 1, 63, 64, 65, 2048 }) |rows| {
+        Rec.n = 0;
+        try latent.absorbQ(prompt_on, stream, 0x100, 0x200, 0x300, rows, 32, 256, 512);
+        try latent.expandV(prompt_on, stream, 0x400, 0x500, 0x600, rows, 32, 256, 512);
+        try t.expectEqual(@as(usize, 2), Rec.n);
+        try t.expectEqual(kid(ks.absorb_q_mma), Rec.ids[0]);
+        try t.expectEqual([3]u32{ 4, @intCast((rows + 63) / 64), 32 }, Rec.grid[0]);
+        try t.expectEqual(@as(u32, 256), Rec.blocks[0]);
+        try t.expectEqual(@as(u32, 0), Rec.shared[0]);
+        try t.expectEqualSlices(u64, &.{ 0x100, 0x200, 0x300, rows, 32 }, Rec.args[0][0..5]);
+
+        try t.expectEqual(kid(ks.expand_v_mma), Rec.ids[1]);
+        try t.expectEqual([3]u32{ 2, @intCast((rows + 63) / 64), 32 }, Rec.grid[1]);
+        try t.expectEqual(@as(u32, 256), Rec.blocks[1]);
+        try t.expectEqual(@as(u32, 0), Rec.shared[1]);
+        try t.expectEqualSlices(u64, &.{ 0x400, 0x500, 0x600, rows, 32 }, Rec.args[1][0..5]);
+    }
+
+    // Decode (!prompt) or TF_GLM_LATENT_MMA=0: stock scalar kernels
+    for ([_]glue.Set{
+        .{ .glue = &ks, .prompt = false, .latent_mma = true },
+        .{ .glue = &ks, .prompt = true, .latent_mma = false },
+    }) |set| {
+        Rec.n = 0;
+        try latent.absorbQ(set, stream, 0x100, 0x200, 0x300, 64, 32, 256, 512);
+        try latent.expandV(set, stream, 0x400, 0x500, 0x600, 64, 32, 256, 512);
+        try t.expectEqual(@as(usize, 2), Rec.n);
+        try t.expectEqual(kid(ks.absorb_q), Rec.ids[0]);
+        try t.expectEqual(kid(ks.expand_v), Rec.ids[1]);
+        try t.expectEqual(@as(u32, 128), Rec.blocks[0]);
+        try t.expectEqual(@as(u32, 128), Rec.blocks[1]);
+    }
+}

@@ -164,6 +164,7 @@ pub const Forward = struct {
     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled
     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
+    latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -171,7 +172,7 @@ pub const Forward = struct {
     }
 
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .mla_fused = f.mla_fused, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .mla_fused = f.mla_fused, .latent_mma = f.latent_mma, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
     }
 
     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.

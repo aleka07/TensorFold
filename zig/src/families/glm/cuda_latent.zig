@@ -30,6 +30,11 @@ fn cdiv(a: usize, b: usize) u32 {
 /// latent.absorb_q (BF16 kv_b): out [rows][heads][lw] bf16 = q [rows][heads][d] . wk [heads][d][lw], fp32 sums.
 pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, rows: usize, heads: usize, d: usize, lw: usize) !void {
     if (d != 256 or lw != 512) return error.LatentShape;
+    if (set.prompt and set.latent_mma) {
+        var a: cuda.Args = .{};
+        inline for (.{ q, wk, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.absorb_q_mma, .{ .grid = .{ .x = @intCast(lw / 128), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
+    }
     try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
 }
 
@@ -44,6 +49,11 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
 /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
 pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
     if (dv != 256 or lw != 512) return error.LatentShape;
+    if (set.prompt and set.latent_mma) {
+        var a: cuda.Args = .{};
+        inline for (.{ ol, wv, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.expand_v_mma, .{ .grid = .{ .x = @intCast(dv / 128), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
+    }
     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
 }
 

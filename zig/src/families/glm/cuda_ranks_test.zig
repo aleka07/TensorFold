@@ -85,6 +85,8 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are 
     try std.testing.expectEqual(Mismatch{ .field = .topk_cfg, .rank = 1 }, mismatch(&all).?);
     all[1] = Fingerprint.of(2, 1, .{ .mla_fused = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .mla_fused, .rank = 1 }, mismatch(&all).?);
+    all[1] = Fingerprint.of(2, 1, .{ .latent_mma = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+    try std.testing.expectEqual(Mismatch{ .field = .latent_mma, .rank = 1 }, mismatch(&all).?);
 }
 
 test "TF_GLM_TOPK_TAU, _MIN, _RENORM: off by default, bounded parsing, refusals and rank agreement" {
@@ -170,6 +172,29 @@ test "TF_GLM_MLA_FUSED: on by default, 0 or 1, bad value refused" {
     try std.testing.expect((try Settings.read(&Env.on, &problem)).mla_fused);
     try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
     try std.testing.expectEqualStrings("TF_GLM_MLA_FUSED: 0 or 1", problem);
+}
+
+test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
+    const Env = struct {
+        fn empty(_: [:0]const u8) ?[]const u8 {
+            return null;
+        }
+        fn off(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_LATENT_MMA")) "0" else null;
+        }
+        fn on(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_LATENT_MMA")) "1" else null;
+        }
+        fn bad_v(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_LATENT_MMA")) "yes" else null;
+        }
+    };
+    var problem: []const u8 = "";
+    try std.testing.expect((try Settings.read(&Env.empty, &problem)).latent_mma);
+    try std.testing.expect(!(try Settings.read(&Env.off, &problem)).latent_mma);
+    try std.testing.expect((try Settings.read(&Env.on, &problem)).latent_mma);
+    try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
+    try std.testing.expectEqualStrings("TF_GLM_LATENT_MMA: 0 or 1", problem);
 }
 
 /// A world seen from `rank`: a group that sends to or receives from a rank it cannot reach fails at its end.
@@ -281,7 +306,7 @@ test "every media limit is part of the ranks' agreement" {
 test "every scheduling and identity field that differs stops the ranks" {
     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "latent_mma", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
         var all = [_]Fingerprint{ zero, one };
         @field(all[1], name) += 1;
         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);

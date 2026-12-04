@@ -36,6 +36,7 @@ pub const Settings = struct {
     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled (1..8)
     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
     mla_fused: bool = true, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
+    latent_mma: bool = true, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
 
     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
@@ -211,6 +212,12 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        if (get("TF_GLM_LATENT_MMA")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.latent_mma = true else if (std.mem.eql(u8, v, "0")) s.latent_mma = false else {
+                problem.* = "TF_GLM_LATENT_MMA: 0 or 1";
+                return error.BadSetting;
+            }
+        }
         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
@@ -277,6 +284,7 @@ pub const Fingerprint = extern struct {
     topk_tau_bits: u32 = 0, // TF_GLM_TOPK_TAU IEEE-754 f32 bits (0: off, stock exact)
     topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
     mla_fused: u32 = 1, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
+    latent_mma: u32 = 1, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
     capacity: u64, // tokens a sequence holds
     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
     heat_low: f64,
@@ -318,6 +326,7 @@ pub const Fingerprint = extern struct {
         topk_tau_bits,
         topk_cfg,
         mla_fused,
+        latent_mma,
         capacity,
         heat_high,
         heat_low,
@@ -365,6 +374,7 @@ pub const Fingerprint = extern struct {
             .topk_tau_bits = @bitCast(if (s.topk_tau == 0.0) @as(f32, 0.0) else s.topk_tau),
             .topk_cfg = (@as(u32, s.topk_min) << 1) | @intFromBool(s.topk_renorm),
             .mla_fused = @intFromBool(s.mla_fused),
+            .latent_mma = @intFromBool(s.latent_mma),
             .capacity = capacity,
             .heat_high = if (s.heat) |b| b.high_c else 0,
             .heat_low = if (s.heat) |b| b.low_c else 0,
@@ -414,6 +424,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "topk_tau_bits",
             "topk_cfg",
             "mla_fused",
+            "latent_mma",
             "capacity",
             "heat_high",
             "heat_low",
@@ -545,6 +556,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .topk_tau_bits => "TF_GLM_TOPK_TAU",
         .topk_cfg => "TF_GLM_TOPK_MIN or TF_GLM_TOPK_RENORM",
         .mla_fused => "TF_GLM_MLA_FUSED",
+        .latent_mma => "TF_GLM_LATENT_MMA",
         .capacity => "the sequence capacity (the context)",
         .heat_high => "TF_HEAT_HIGH",
         .heat_low => "TF_HEAT_LOW",

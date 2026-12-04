@@ -14,6 +14,7 @@ pub const Set = struct {
     packs: ?*const mm_mod.Packed = null,
     prompt: bool = false,
     mla_fused: bool = true,
+    latent_mma: bool = true,
     linear: cuda.qlinear.Linear = .{},
     copy_rows: ?cuda.Function = null,
     /// A decode window's DSA select on many CTAs (cuda_sparse.decodeSelect; TF_GLM_DSEL, default on).
@@ -50,7 +51,9 @@ pub const Kernels = struct {
     hc_finish: cuda.Function,
     hc_finish_f32w: cuda.Function,
     absorb_q: cuda.Function,
+    absorb_q_mma: cuda.Function,
     expand_v: cuda.Function,
+    expand_v_mma: cuda.Function,
     lat_write: cuda.Function,
     lat_write_fp8: cuda.Function,
     lat_write_fp8_paged: cuda.Function,
