@@ -1937,6 +1937,13 @@ union Q8TcSmem {
     float red[8][MT * 16][16];
 };
 
+template <>
+union Q8TcSmem<2> {
+    uint32_t wsh[8][8][36];
+    uint32_t wsh2[2][8][8][36];  // 18,432 B: holds both NT=2 weight tiles for 4-subpass split-kt q8_tc_m2
+    float red[8][32][16];        // 16,384 B
+};
+
 template <bool OUT_BF16, bool CAP = false, bool TOP1 = false, int MT = 1>
 __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
                                          const float* __restrict__ scale, void* __restrict__ out,
@@ -1963,54 +1970,120 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
 
     for (int grp = warp; grp < ng; grp += WK) {
         const int kb = grp * 128;
-        uint32_t a[MT][8][4];
+        if constexpr (MT == 2) {
+            float s0[NT], s1[NT];
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-#pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                const int o0 = kb + kt * 16 + 2 * t;
-                a[m][kt][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
-                a[m][kt][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
-                a[m][kt][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
-                a[m][kt][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
+            for (int i = 0; i < NT; ++i) {
+                const int col = c0 + i * 8 + g;
+                const bool ok = col < J;
+                const int8_t* wp = ok ? W + static_cast<size_t>(col) * C + kb : nullptr;
+                const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
+                const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 u1 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + 64 + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4* dst = reinterpret_cast<uint4*>(sh.wsh2[i][warp][g]);
+                dst[t] = u0;
+                dst[4 + t] = u1;
+                s0[i] = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
+                s1[i] = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
             }
-        }
-#pragma unroll
-        for (int i = 0; i < NT; ++i) {
-            const int col = c0 + i * 8 + g;
-            const bool ok = col < J;
-            const int8_t* wp = ok ? W + static_cast<size_t>(col) * C + kb : nullptr;
-            const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
-            const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 u1 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + 64 + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
-            uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
-            dst[t] = u0;
-            dst[4 + t] = u1;
             __syncwarp();
-            const uint16_t* row16 = reinterpret_cast<const uint16_t*>(sh.wsh[warp][g]);
-            float f[MT][4];
+            float f[MT][NT][4];
 #pragma unroll
-            for (int m = 0; m < MT; ++m) f[m][0] = f[m][1] = f[m][2] = f[m][3] = 0.0f;
+            for (int m = 0; m < MT; ++m)
 #pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                const uint32_t p0 = row16[kt * 8 + t];
-                const uint32_t p1 = row16[kt * 8 + 4 + t];
-                const uint32_t b0 = q8_i8x2_bf16x2(p0);
-                const uint32_t b1 = q8_i8x2_bf16x2(p1);
+                for (int i = 0; i < NT; ++i) f[m][i][0] = f[m][i][1] = f[m][i][2] = f[m][i][3] = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t a[MT][2][4];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
-                    q8_mma16816(f[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+#pragma unroll
+                    for (int dk = 0; dk < 2; ++dk) {
+                        const int kt = ks * 2 + dk;
+                        const int o0 = kb + kt * 16 + 2 * t;
+                        a[m][dk][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
+                        a[m][dk][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
+                        a[m][dk][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
+                        a[m][dk][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < NT; ++i) {
+                    const uint16_t* row16 = reinterpret_cast<const uint16_t*>(sh.wsh2[i][warp][g]);
+#pragma unroll
+                    for (int dk = 0; dk < 2; ++dk) {
+                        const int kt = ks * 2 + dk;
+                        const uint32_t p0 = row16[kt * 8 + t];
+                        const uint32_t p1 = row16[kt * 8 + 4 + t];
+                        const uint32_t b0 = q8_i8x2_bf16x2(p0);
+                        const uint32_t b1 = q8_i8x2_bf16x2(p1);
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            q8_mma16816(f[m][i], a[m][dk][0], a[m][dk][1], a[m][dk][2], a[m][dk][3], b0, b1);
+                        }
+                    }
                 }
             }
             __syncwarp();
-            const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
-            const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int i = 0; i < NT; ++i) {
+                    acc[m][i][0] += f[m][i][0] * s0[i];
+                    acc[m][i][1] += f[m][i][1] * s1[i];
+                    acc[m][i][2] += f[m][i][2] * s0[i];
+                    acc[m][i][3] += f[m][i][3] * s1[i];
+                }
+        } else {
+            uint32_t a[MT][8][4];
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                acc[m][i][0] += f[m][0] * s0;
-                acc[m][i][1] += f[m][1] * s1;
-                acc[m][i][2] += f[m][2] * s0;
-                acc[m][i][3] += f[m][3] * s1;
+#pragma unroll
+                for (int kt = 0; kt < 8; ++kt) {
+                    const int o0 = kb + kt * 16 + 2 * t;
+                    a[m][kt][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
+                    a[m][kt][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
+                    a[m][kt][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
+                    a[m][kt][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                const int col = c0 + i * 8 + g;
+                const bool ok = col < J;
+                const int8_t* wp = ok ? W + static_cast<size_t>(col) * C + kb : nullptr;
+                const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
+                const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 u1 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + 64 + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
+                dst[t] = u0;
+                dst[4 + t] = u1;
+                __syncwarp();
+                const uint16_t* row16 = reinterpret_cast<const uint16_t*>(sh.wsh[warp][g]);
+                float f[MT][4];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) f[m][0] = f[m][1] = f[m][2] = f[m][3] = 0.0f;
+#pragma unroll
+                for (int kt = 0; kt < 8; ++kt) {
+                    const uint32_t p0 = row16[kt * 8 + t];
+                    const uint32_t p1 = row16[kt * 8 + 4 + t];
+                    const uint32_t b0 = q8_i8x2_bf16x2(p0);
+                    const uint32_t b1 = q8_i8x2_bf16x2(p1);
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        q8_mma16816(f[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+                    }
+                }
+                __syncwarp();
+                const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
+                const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    acc[m][i][0] += f[m][0] * s0;
+                    acc[m][i][1] += f[m][1] * s1;
+                    acc[m][i][2] += f[m][2] * s0;
+                    acc[m][i][3] += f[m][3] * s1;
+                }
             }
         }
     }
@@ -2250,71 +2323,142 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
 
     for (int grp = warp; grp < ng128; grp += WK) {
         const int kb = grp * 128;
-        uint32_t a[MT][8][4];
-        float xsum0[MT][4], xsum1[MT][4];
+        if constexpr (MT == 2) {
+            uint32_t raw_ms[NT];
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-#pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                const int o0 = kb + kt * 16 + 2 * t;
-                a[m][kt][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
-                a[m][kt][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
-                a[m][kt][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
-                a[m][kt][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
+            for (int i = 0; i < NT; ++i) {
+                const int col = c0 + i * 8 + g;
+                const bool ok = col < J;
+                const uint8_t* wp = ok ? W + static_cast<size_t>(col) * (C >> 1) + grp * 64 : nullptr;
+                const uint4 u = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                raw_ms[i] = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
+                uint4* dst = reinterpret_cast<uint4*>(sh.wsh2[i][warp][g]);
+                dst[t] = u;
             }
-#pragma unroll
-            for (int g32 = 0; g32 < 4; ++g32) {
-                float s0 = (sum2_bf16(a[m][2 * g32][0]) + sum2_bf16(a[m][2 * g32][2]))
-                         + (sum2_bf16(a[m][2 * g32 + 1][0]) + sum2_bf16(a[m][2 * g32 + 1][2]));
-                s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
-                s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
-                xsum0[m][g32] = s0;
-                float s1 = (sum2_bf16(a[m][2 * g32][1]) + sum2_bf16(a[m][2 * g32][3]))
-                         + (sum2_bf16(a[m][2 * g32 + 1][1]) + sum2_bf16(a[m][2 * g32 + 1][3]));
-                s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
-                s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
-                xsum1[m][g32] = s1;
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < NT; ++i) {
-            const int col = c0 + i * 8 + g;
-            const bool ok = col < J;
-            const uint8_t* wp = ok ? W + static_cast<size_t>(col) * (C >> 1) + grp * 64 : nullptr;
-            const uint4 u = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t raw_ms = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
-            uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
-            dst[t] = u;
             __syncwarp();
-            const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh[warp][g]);
-#pragma unroll
+#pragma unroll 1
             for (int g32 = 0; g32 < 4; ++g32) {
-                float d[MT][4];
-#pragma unroll
-                for (int m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int kt = 2 * g32 + sub;
-                    const uint32_t b0 = u4x2_raw_to_bf16x2(row8[kt * 8 + t]);
-                    const uint32_t b1 = u4x2_raw_to_bf16x2(row8[kt * 8 + 4 + t]);
-#pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        q8_mma16816(d[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
-                    }
-                }
-                const uint32_t ms0 = __shfl_sync(0xffffffffu, raw_ms, ((2 * t) << 2) | g32);
-                const uint32_t ms1 = __shfl_sync(0xffffffffu, raw_ms, ((2 * t + 1) << 2) | g32);
-                const float2 ls0 = __half22float2(*reinterpret_cast<const __half2*>(&ms0));
-                const float2 ls1 = __half22float2(*reinterpret_cast<const __half2*>(&ms1));
+                uint32_t a[MT][2][4];
+                float xsum0[MT], xsum1[MT];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
-                    acc[m][i][0] = fmaf(ls0.x, xsum0[m][g32], fmaf(ls0.y, d[m][0], acc[m][i][0]));
-                    acc[m][i][1] = fmaf(ls1.x, xsum0[m][g32], fmaf(ls1.y, d[m][1], acc[m][i][1]));
-                    acc[m][i][2] = fmaf(ls0.x, xsum1[m][g32], fmaf(ls0.y, d[m][2], acc[m][i][2]));
-                    acc[m][i][3] = fmaf(ls1.x, xsum1[m][g32], fmaf(ls1.y, d[m][3], acc[m][i][3]));
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int kt = 2 * g32 + sub;
+                        const int o0 = kb + kt * 16 + 2 * t;
+                        a[m][sub][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
+                        a[m][sub][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
+                        a[m][sub][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
+                        a[m][sub][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
+                    }
+                    float s0 = (sum2_bf16(a[m][0][0]) + sum2_bf16(a[m][0][2]))
+                             + (sum2_bf16(a[m][1][0]) + sum2_bf16(a[m][1][2]));
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+                    xsum0[m] = s0;
+                    float s1 = (sum2_bf16(a[m][0][1]) + sum2_bf16(a[m][0][3]))
+                             + (sum2_bf16(a[m][1][1]) + sum2_bf16(a[m][1][3]));
+                    s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+                    s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+                    xsum1[m] = s1;
+                }
+#pragma unroll
+                for (int i = 0; i < NT; ++i) {
+                    const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh2[i][warp][g]);
+                    float d[MT][4];
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int kt = 2 * g32 + sub;
+                        const uint32_t b0 = u4x2_raw_to_bf16x2(row8[kt * 8 + t]);
+                        const uint32_t b1 = u4x2_raw_to_bf16x2(row8[kt * 8 + 4 + t]);
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            q8_mma16816(d[m], a[m][sub][0], a[m][sub][1], a[m][sub][2], a[m][sub][3], b0, b1);
+                        }
+                    }
+                    const uint32_t ms0 = __shfl_sync(0xffffffffu, raw_ms[i], ((2 * t) << 2) | g32);
+                    const uint32_t ms1 = __shfl_sync(0xffffffffu, raw_ms[i], ((2 * t + 1) << 2) | g32);
+                    const float2 ls0 = __half22float2(*reinterpret_cast<const __half2*>(&ms0));
+                    const float2 ls1 = __half22float2(*reinterpret_cast<const __half2*>(&ms1));
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        acc[m][i][0] = fmaf(ls0.x, xsum0[m], fmaf(ls0.y, d[m][0], acc[m][i][0]));
+                        acc[m][i][1] = fmaf(ls1.x, xsum0[m], fmaf(ls1.y, d[m][1], acc[m][i][1]));
+                        acc[m][i][2] = fmaf(ls0.x, xsum1[m], fmaf(ls0.y, d[m][2], acc[m][i][2]));
+                        acc[m][i][3] = fmaf(ls1.x, xsum1[m], fmaf(ls1.y, d[m][3], acc[m][i][3]));
+                    }
                 }
             }
             __syncwarp();
+        } else {
+            uint32_t a[MT][8][4];
+            float xsum0[MT][4], xsum1[MT][4];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+#pragma unroll
+                for (int kt = 0; kt < 8; ++kt) {
+                    const int o0 = kb + kt * 16 + 2 * t;
+                    a[m][kt][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
+                    a[m][kt][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
+                    a[m][kt][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
+                    a[m][kt][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
+                }
+#pragma unroll
+                for (int g32 = 0; g32 < 4; ++g32) {
+                    float s0 = (sum2_bf16(a[m][2 * g32][0]) + sum2_bf16(a[m][2 * g32][2]))
+                             + (sum2_bf16(a[m][2 * g32 + 1][0]) + sum2_bf16(a[m][2 * g32 + 1][2]));
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+                    xsum0[m][g32] = s0;
+                    float s1 = (sum2_bf16(a[m][2 * g32][1]) + sum2_bf16(a[m][2 * g32][3]))
+                             + (sum2_bf16(a[m][2 * g32 + 1][1]) + sum2_bf16(a[m][2 * g32 + 1][3]));
+                    s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+                    s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+                    xsum1[m][g32] = s1;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                const int col = c0 + i * 8 + g;
+                const bool ok = col < J;
+                const uint8_t* wp = ok ? W + static_cast<size_t>(col) * (C >> 1) + grp * 64 : nullptr;
+                const uint4 u = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t raw_ms = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
+                uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
+                dst[t] = u;
+                __syncwarp();
+                const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh[warp][g]);
+#pragma unroll
+                for (int g32 = 0; g32 < 4; ++g32) {
+                    float d[MT][4];
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int kt = 2 * g32 + sub;
+                        const uint32_t b0 = u4x2_raw_to_bf16x2(row8[kt * 8 + t]);
+                        const uint32_t b1 = u4x2_raw_to_bf16x2(row8[kt * 8 + 4 + t]);
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            q8_mma16816(d[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+                        }
+                    }
+                    const uint32_t ms0 = __shfl_sync(0xffffffffu, raw_ms, ((2 * t) << 2) | g32);
+                    const uint32_t ms1 = __shfl_sync(0xffffffffu, raw_ms, ((2 * t + 1) << 2) | g32);
+                    const float2 ls0 = __half22float2(*reinterpret_cast<const __half2*>(&ms0));
+                    const float2 ls1 = __half22float2(*reinterpret_cast<const __half2*>(&ms1));
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        acc[m][i][0] = fmaf(ls0.x, xsum0[m][g32], fmaf(ls0.y, d[m][0], acc[m][i][0]));
+                        acc[m][i][1] = fmaf(ls1.x, xsum0[m][g32], fmaf(ls1.y, d[m][1], acc[m][i][1]));
+                        acc[m][i][2] = fmaf(ls0.x, xsum1[m][g32], fmaf(ls0.y, d[m][2], acc[m][i][2]));
+                        acc[m][i][3] = fmaf(ls1.x, xsum1[m][g32], fmaf(ls1.y, d[m][3], acc[m][i][3]));
+                    }
+                }
+                __syncwarp();
+            }
         }
     }
 
