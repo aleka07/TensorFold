@@ -1630,22 +1630,28 @@ pub const Gather = struct {
     /// Payloads larger than maxSliceBytes() loop in deterministic <= maxSliceBytes() slices (zero extra pinned RAM).
     /// Large slices (>= 512 KiB, 128B-aligned) on 4-node switchless rings take bit-exact 1.75N Direct RS+AG.
     pub fn allReduceBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
-        return g.allReduceBf16WithGrid(stream, in, out, bytes, false);
+        return g.allReduceBf16WithGrid(stream, in, out, bytes, false, false);
+    }
+
+    /// One-round BF16 all-reduce forced onto the single-round direct path (skipping 2-phase RS+AG), used for
+    /// mid-size payloads (e.g. DSpark B=8 576 KiB <= 1.5 MiB) where 1-round AG avoids RS+AG latency overhead.
+    pub fn allReduceBf16OneRound(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
+        return g.allReduceBf16WithGrid(stream, in, out, bytes, false, true);
     }
 
     /// Background-stream (Side.hi) BF16 all-reduce capped at `max_async_blocks` CTAs so concurrent main-stream compute keeps SMs.
     pub fn allReduceBf16LowCta(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
-        return g.allReduceBf16WithGrid(stream, in, out, bytes, true);
+        return g.allReduceBf16WithGrid(stream, in, out, bytes, true, false);
     }
 
-    fn allReduceBf16WithGrid(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize, low_cta: bool) !void {
+    fn allReduceBf16WithGrid(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize, low_cta: bool, force_one_round: bool) !void {
         const chunk = g.maxSliceBytes();
         if (bytes == 0 or bytes % 16 != 0 or chunk == 0) return error.Misaligned;
         var off: usize = 0;
         while (off < bytes) {
             const step = @min(bytes - off, chunk);
             const gc = if (low_cta) gridForAsync(step) else gridFor(step);
-            if (g.canUseRsag(step)) {
+            if (!force_one_round and g.canUseRsag(step)) {
                 try g.launchOp(g.f_rsag_bf16, stream, in + off, out + off, step, g.layout.rsag_flags, gc);
             } else {
                 try g.launchOp(g.f_ar_bf16, stream, in + off, out + off, step, g.layout.flags, gc);

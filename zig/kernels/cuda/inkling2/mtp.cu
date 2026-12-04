@@ -1771,20 +1771,24 @@ __device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int l
             const uint8_t* row8 = wsh[warp][g];
             const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
             const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+            float f[MT][4];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) f[m][0] = f[m][1] = f[m][2] = f[m][3] = 0.0f;
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const uint32_t b0 = i4x2_to_bf16x2(row8[kt * 8 + t]);
+                const uint32_t b1 = i4x2_to_bf16x2(row8[kt * 8 + 4 + t]);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma_bf16(f[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+                }
+            }
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-                for (int kt = 0; kt < 8; ++kt) {
-                    const uint32_t p0 = row8[kt * 8 + t];
-                    const uint32_t p1 = row8[kt * 8 + 4 + t];
-                    mma_bf16(f, a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], i4x2_to_bf16x2(p0),
-                             i4x2_to_bf16x2(p1));
-                }
-                acc[m][i][0] += f[0] * s0;
-                acc[m][i][1] += f[1] * s1;
-                acc[m][i][2] += f[2] * s0;
-                acc[m][i][3] += f[3] * s1;
+                acc[m][i][0] += f[m][0] * s0;
+                acc[m][i][1] += f[m][1] * s1;
+                acc[m][i][2] += f[m][2] * s0;
+                acc[m][i][3] += f[m][3] * s1;
             }
             __syncwarp();
         }
@@ -1811,8 +1815,9 @@ __device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int l
     }
 }
 
-// MT=4 (33..64 rows, B=5..8 DSpark hold): streams L1/L2-resident BF16 activations per m-tile against SMEM-resident
-// Q4 weights so all 64 rows read each Q4 weight byte from DRAM once with 0 B spills and <40 KiB static SMEM.
+// MT=4 (33..64 rows, B=5..8 DSpark hold): unions wsh (10.2 KiB) with 2-pass red (16.4 KiB) for >=2 CTAs/SM,
+// loops kt=0..7 outer loading a[4][4] once per kt and hoisting i4x2_to_bf16x2 once per (i, kt) with 0 B spills
+// and 0-ULP bit-exact 8-warp reduction order.
 template <bool OUT_F32 = false>
 __device__ __forceinline__ void q4_tc_body_m4(const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
                                               const float* __restrict__ scale, void* __restrict__ out, int ldo,
@@ -1821,8 +1826,11 @@ __device__ __forceinline__ void q4_tc_body_m4(const uint16_t* __restrict__ x, in
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int c0 = static_cast<int>(blockIdx.x) * 16;
     const int ng = K >> 7;
-    __shared__ __align__(16) uint8_t wsh[WK][8][80];  // 5,120 B
-    __shared__ float red[WK][MT * 16][16];             // 32,768 B (37,888 B total)
+    union Q4M4Smem {
+        __align__(16) uint8_t wsh[NT][WK][8][80];  // 10,240 B
+        float red[WK][32][16];                     // 16,384 B (2-pass epilogue)
+    };
+    __shared__ __align__(16) Q4M4Smem sh;
 
     const uint16_t* xr0[MT];
     const uint16_t* xr1[MT];
@@ -1841,6 +1849,7 @@ __device__ __forceinline__ void q4_tc_body_m4(const uint16_t* __restrict__ x, in
 
     for (int grp = warp; grp < ng; grp += WK) {
         const int k0 = grp << 7;
+        float s0[NT], s1[NT];
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
             const int col = c0 + i * 8 + g;
@@ -1848,52 +1857,78 @@ __device__ __forceinline__ void q4_tc_body_m4(const uint16_t* __restrict__ x, in
             const uint8_t* wp = W + static_cast<size_t>(ok ? col : 0) * (K >> 1) + (grp << 6);
             const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
             const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(wsh[warp][g] + t * 16) = u0;
-            __syncwarp();
-            const uint8_t* row8 = wsh[warp][g];
-            const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
-            const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+            *reinterpret_cast<uint4*>(sh.wsh[i][warp][g] + t * 16) = u0;
+            s0[i] = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
+            s1[i] = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+        }
+        __syncwarp();
+        float f[MT][NT][4];
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int i = 0; i < NT; ++i)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) f[m][i][c] = 0.0f;
+#pragma unroll 1
+        for (int kt = 0; kt < 8; ++kt) {
+            uint32_t a[MT][4];
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 const uint32_t* p0 = xr0[m] ? reinterpret_cast<const uint32_t*>(xr0[m] + k0) : nullptr;
                 const uint32_t* p1 = xr1[m] ? reinterpret_cast<const uint32_t*>(xr1[m] + k0) : nullptr;
-                float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-                for (int kt = 0; kt < 8; ++kt) {
-                    const uint32_t a0 = p0 ? __ldg(p0 + kt * 8 + t) : 0u;
-                    const uint32_t a1 = p1 ? __ldg(p1 + kt * 8 + t) : 0u;
-                    const uint32_t a2 = p0 ? __ldg(p0 + kt * 8 + 4 + t) : 0u;
-                    const uint32_t a3 = p1 ? __ldg(p1 + kt * 8 + 4 + t) : 0u;
-                    const uint32_t pw0 = row8[kt * 8 + t];
-                    const uint32_t pw1 = row8[kt * 8 + 4 + t];
-                    mma_bf16(f, a0, a1, a2, a3, i4x2_to_bf16x2(pw0), i4x2_to_bf16x2(pw1));
-                }
-                acc[m][i][0] += f[0] * s0;
-                acc[m][i][1] += f[1] * s1;
-                acc[m][i][2] += f[2] * s0;
-                acc[m][i][3] += f[3] * s1;
+                a[m][0] = p0 ? __ldg(p0 + kt * 8 + t) : 0u;
+                a[m][1] = p1 ? __ldg(p1 + kt * 8 + t) : 0u;
+                a[m][2] = p0 ? __ldg(p0 + kt * 8 + 4 + t) : 0u;
+                a[m][3] = p1 ? __ldg(p1 + kt * 8 + 4 + t) : 0u;
             }
-            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                const uint8_t* row8 = sh.wsh[i][warp][g];
+                const uint32_t b0 = i4x2_to_bf16x2(row8[kt * 8 + t]);
+                const uint32_t b1 = i4x2_to_bf16x2(row8[kt * 8 + 4 + t]);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma_bf16(f[m][i], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1);
+                }
+            }
         }
+        __syncwarp();
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                acc[m][i][0] += f[m][i][0] * s0[i];
+                acc[m][i][1] += f[m][i][1] * s1[i];
+                acc[m][i][2] += f[m][i][2] * s0[i];
+                acc[m][i][3] += f[m][i][3] * s1[i];
+            }
     }
+    __syncthreads();  // all warps finished reading sh.wsh before writing sh.red
 #pragma unroll
-    for (int m = 0; m < MT; ++m)
+    for (int half = 0; half < 2; ++half) {
+        if (half == 1) __syncthreads();  // pass 0 consumers done before pass 1 writes sh.red
 #pragma unroll
-        for (int i = 0; i < NT; ++i) {
-            red[warp][m * 16 + g][i * 8 + 2 * t] = acc[m][i][0];
-            red[warp][m * 16 + g][i * 8 + 2 * t + 1] = acc[m][i][1];
-            red[warp][m * 16 + 8 + g][i * 8 + 2 * t] = acc[m][i][2];
-            red[warp][m * 16 + 8 + g][i * 8 + 2 * t + 1] = acc[m][i][3];
+        for (int lm = 0; lm < 2; ++lm) {
+            const int m = half * 2 + lm;
+#pragma unroll
+            for (int i = 0; i < NT; ++i) {
+                sh.red[warp][lm * 16 + g][i * 8 + 2 * t] = acc[m][i][0];
+                sh.red[warp][lm * 16 + g][i * 8 + 2 * t + 1] = acc[m][i][1];
+                sh.red[warp][lm * 16 + 8 + g][i * 8 + 2 * t] = acc[m][i][2];
+                sh.red[warp][lm * 16 + 8 + g][i * 8 + 2 * t + 1] = acc[m][i][3];
+            }
         }
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < MT * 16 * 16; idx += 256) {
-        const int r = idx >> 4, cl = idx & 15, col = c0 + cl;
-        if (r < rows && col < N) {
-            float sum = red[0][r][cl];
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < 32 * 16; idx += 256) {
+            const int lr = idx >> 4, cl = idx & 15;
+            const int r = half * 32 + lr, col = c0 + cl;
+            if (r < rows && col < N) {
+                float sum = sh.red[0][lr][cl];
 #pragma unroll
-            for (int w = 1; w < WK; ++w) sum += red[w][r][cl];
-            if constexpr (OUT_F32) static_cast<float*>(out)[static_cast<size_t>(r) * ldo + col] = sum;
-            else static_cast<uint16_t*>(out)[static_cast<size_t>(r) * ldo + col] = ink2s::tobf(sum);
+                for (int w = 1; w < WK; ++w) sum += sh.red[w][lr][cl];
+                if constexpr (OUT_F32) static_cast<float*>(out)[static_cast<size_t>(r) * ldo + col] = sum;
+                else static_cast<uint16_t*>(out)[static_cast<size_t>(r) * ldo + col] = ink2s::tobf(sum);
+            }
         }
     }
 }

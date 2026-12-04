@@ -663,6 +663,9 @@ pub const Engine = struct {
         try st.syncPageTable(e.stream);
         var f = e.forward(&e.bp, e.shape_p);
         f.last_logits = true;
+        // Short prompts / warm turns (< 128 uncached rows) use exact_mode so solo prefillChunk matches
+        // batched prefillMany (0-ULP conc=1 == conc=N) while preserving prompt striping (f.decode = false).
+        f.exact_mode = (end - start) < @import("experts.zig").prompt_from;
         // a deep call's global layers attend in query stripes; only past even that does a call take fewer rows
         const heads = e.shape_p.heads;
         const sp = fw.stride(&e.c, end - 1);
@@ -737,6 +740,10 @@ pub const Engine = struct {
         }
         var f = e.forward(&e.bp, e.shape_p);
         f.logit_spans = spans[0..parts.len];
+        f.exact_mode = blk: {
+            for (parts) |p| if (p.ids.len >= @import("experts.zig").prompt_from) break :blk false;
+            break :blk true;
+        };
         if (e.taps_on) f.taps = .{ .buf = e.taps_p.?.ptr, .row0 = 0, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
         e.gen += 1;
         try f.run(st, items[0..parts.len]);

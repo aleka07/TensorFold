@@ -134,6 +134,11 @@ pub const Group = struct {
         return g.fast.?.allReduceBf16(s.handle, in, out, bf16_bytes);
     }
 
+    /// One-round BF16 RoCE all-reduce forced onto the single-round path (bypassing RS+AG), on `s`.
+    pub fn allReduceBf16OneRound(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+        return g.fast.?.allReduceBf16OneRound(s.handle, in, out, bf16_bytes);
+    }
+
     /// Background-stream BF16 RoCE all-reduce capped at low CTA count so concurrent main-stream compute retains SMs.
     pub fn allReduceBf16LowCta(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
         return g.fast.?.allReduceBf16LowCta(s.handle, in, out, bf16_bytes);

@@ -1436,10 +1436,17 @@ pub const Forward = struct {
     /// A decode call (verify windows): every projection, expert and exchange on the decode kernels at any row count,
     /// so a window's row has the bits a lone decode row of the same token would.
     decode: bool = false,
+    /// Row-invariant exact kernel path for `< 128`-row prompt passes (solo `prefillChunk` and short-prompt
+    /// `prefillMany`), keeping `f.decode = false` so `buildGlobalStripes` builds per-item global stripes cleanly.
+    exact_mode: bool = false,
     /// Number of leading items in `items` that are piggybacked decode windows (placed at rows 0..decode_rows, recorded in `hist`).
     decode_items: usize = 0,
     hist: ?Hist = null, // each conv site's input rows recorded (a window that may be cut)
     taps: ?Taps = null, // rank 0 with a drafter: the tapped layers' rows
+
+    fn isExact(f: Forward) bool {
+        return f.decode or f.exact_mode;
+    }
 
     /// Where a site's fp32 partial of `n` rows goes: this rank's slot of the gathered buffer, or `own` at one rank.
     fn slot(f: Forward, own: u64, n: usize) u64 {
@@ -1471,7 +1478,7 @@ pub const Forward = struct {
     /// Whether a single-stream prefill pass (> 2048 rows) can overlap 2048-row causal micro-slice
     /// o_proj and MoE BF16 split-phase RoCE wait_reduce on Side.hi with next-slice compute/combine.
     pub fn canAsyncRoce(f: Forward, p: Plan) bool {
-        if (f.decode or f.decode_items != 0 or !f.b.async_roce_on or f.hist != null or p.ni != 1 or p.async_slices <= 1) return false;
+        if (f.isExact() or f.decode_items != 0 or !f.b.async_roce_on or f.hist != null or p.ni != 1 or p.async_slices <= 1) return false;
         if (!f.canRoceAr(p.n) or f.m.side.hi == null) return false;
         const g = f.exchange.nccl.group orelse return false;
         const h: usize = f.w.config.hidden;
@@ -1509,7 +1516,7 @@ pub const Forward = struct {
         const h: usize = f.w.config.hidden;
         const world = f.w.share.world;
         const rank = f.w.share.rank;
-        if (!x.ordered or f.decode or n < ordered_rows or !ops.splits(h, world)) return null;
+        if (!x.ordered or f.isExact() or n < ordered_rows or !ops.splits(h, world)) return null;
         // On a switchless ring, non-adjacent ranks have no direct cable for P2P ncclSend/ncclRecv;
         // fail CLOSED for world >= 4 unless direct all-to-all P2P connectivity is positively confirmed.
         if (x.group) |g| {
@@ -1567,7 +1574,7 @@ pub const Forward = struct {
             .nccl => |x| x,
         };
         const k = &f.m.ops;
-        if (!k.row_reduce or !x.ordered or f.decode or f.w.share.world != 2 or n < ordered_rows or !ops.splits(f.w.config.hidden, 2)) return false;
+        if (!k.row_reduce or !x.ordered or f.isExact() or f.w.share.world != 2 or n < ordered_rows or !ops.splits(f.w.config.hidden, 2)) return false;
         if (k.moe_half) return n % 2 == 0;
         return k.moe_pipe and n % (pipe_chunks * 2) == 0;
     }
@@ -1659,12 +1666,12 @@ pub const Forward = struct {
     fn proj(f: Forward, s: cuda.Stream, de: *cuda.exl3.Dense, wt: weights.Linear, w8: ?ops.Fp8Linear, ex: u64, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
         switch (wt) {
             .exl3 => |ew| {
-                if (!f.decode) if (f.m.prompt) |*p| if (dt != .f16 and p.takes(ew, rows)) return p.run(s, ew, x, rows, y, dt == .f32);
+                if (!f.isExact()) if (f.m.prompt) |*p| if (dt != .f16 and p.takes(ew, rows)) return p.run(s, ew, x, rows, y, dt == .f32);
                 try de.decode(s, ew, x, .bf16, rows, y, dt);
             },
             .bf16 => |bw| {
-                if (rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
-                if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.decode)) {
+                if (rows >= 16 and !f.isExact()) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
+                if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.isExact())) {
                     // a decode call's rows in launches of at most 16: each row's sums are the same at any count
                     const ob: usize = if (dt == .bf16) 2 else 4;
                     var r0: usize = 0;
@@ -1679,7 +1686,7 @@ pub const Forward = struct {
             .q8 => |q| {
                 if (dt == .f16) return error.Inkling2Fp8Rows;
                 // prompt rows on cuBLASLt (the main stream): the layer's bf16 expansion, made a layer ahead
-                if (ex != 0 and rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
+                if (ex != 0 and rows >= 16 and !f.isExact()) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
                 // decode rows and short calls: 8-bit rows in launches of at most 32 (q8_tc) or 16 (scalar)
                 const ob: usize = if (dt == .bf16) 2 else 4;
                 const chunk_max: usize = if (f.m.ops.q8_tc) ops.q8_tc_rows_max else ops.fp8_rows_max;
@@ -1847,8 +1854,10 @@ pub const Forward = struct {
         const async_roce = f.canAsyncRoce(p);
         var prof = PrefillProf.init(f.w.gpa, f.d, s, prefillProfEnabled() and !f.decode and f.w.share.rank == 0 and n >= 1024);
         defer prof.deinit();
+        const exact = f.isExact();
+        const exact_mix_v2 = exact and k.mix_cluster and k.mix_cl_c4608_v2 != null and h == 4608;
         var rows_by: [2]kernels.Rows = undefined;
-        for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni), .no_fp8_prompt = f.decode };
+        for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni), .no_fp8_prompt = exact };
         const conv_segs = base + lay.conv;
         const streams = p.ni;
         try ops.embed(k, s, base, n, f.w.embed, f.w.embed_norm, b.x, h, c.eps);
@@ -1857,7 +1866,7 @@ pub const Forward = struct {
         const hd: usize = c.head_dim;
         const kvw = f.shape.kv * hd;
         // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
-        const qp: ?*const Q8Prompt = if (!f.decode and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
+        const qp: ?*const Q8Prompt = if (!exact and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
         const mxfp8_qg = qp != null and n >= 128 and f.m.bf16_gemm.?.mxfp8_on;
         const mxfp8_o = mxfp8_qg and f.canRoceAr(n);
         if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, mxfp8_qg, mxfp8_o);
@@ -1879,9 +1888,9 @@ pub const Forward = struct {
             var mix: ops.MixArgs = .{ .partial = b.x, .query = l.attn_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = @intCast(l.nq), .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
             for (0..nb) |j| mix.blocks[j] = b.blocks + j * n * h * 2;
             mix.norm = l.norms;
-            const pre: ?MixPlan = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
+            const pre: ?MixPlan = if (!exact_mix_v2 and b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
             try prof.mark(.mix_conv);
-            try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, f.decode);
+            try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, exact);
             const xq = b.normed;
             const xk = if (global) b.normed + n * h * 2 else xq;
             const xv = if (global) b.normed + 2 * n * h * 2 else xq;
@@ -1894,9 +1903,9 @@ pub const Forward = struct {
             lay_i.ring = @intCast(st.ring[@intFromBool(global)]);
             const rows = rows_by[@intFromBool(global)];
             const prep: kernels.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = c.log_floor, .alpha = c.log_alpha, .eps = c.eps };
-            const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
+            const rp: ?[2]u64 = if (!exact and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
             const preexp_need: usize = @as(usize, f.shape.kv) * lay_i.chunk * 256;
-            const preexp_slab: u64 = if (!f.decode and global) blk: {
+            const preexp_slab: u64 = if (!exact and global) blk: {
                 if (b.exs_body_bytes >= preexp_need) break :blk b.exs.body;
                 if (b.preexp_slab_on and b.moe_modelopt_scratch != 0 and b.moe_modelopt_scratch_bytes >= preexp_need) break :blk b.moe_modelopt_scratch;
                 break :blk 0;
@@ -1993,12 +2002,12 @@ pub const Forward = struct {
             } else {
                 // prompt rows run the narrow projections on the main stream: one GEMM scratch, and they fill the GPU alone
                 try prof.mark(.qkv_dense);
-                const ss = if (!f.decode and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
+                const ss = if (!exact and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
                 // TF_INKLING2_Q8_TC / TF_INKLING2_Q8_MERGE: decode rows' five 8-bit projections in one grid on main stream
                 const all_q8 = a.q == .q8 and a.gate == .q8 and a.r == .q8 and a.k == .q8 and a.v == .q8;
                 const any_q4 = all_q8 and (a.q.q8.q4 or a.gate.q8.q4 or a.r.q8.q4 or a.k.q8.q4 or a.v.q8.q4);
-                const merged_tc = f.decode and n >= 1 and n <= ops.q8_tc_rows_max and k.q8_tc and a.fp8 == null and all_q8;
-                const merged = merged_tc or (!any_q4 and f.decode and n == 1 and k.q8_merge and a.fp8 == null and all_q8);
+                const merged_tc = exact and n >= 1 and n <= ops.q8_tc_rows_max and k.q8_tc and a.fp8 == null and all_q8;
+                const merged = merged_tc or (!any_q4 and exact and n == 1 and k.q8_merge and a.fp8 == null and all_q8);
                 try sd.fork.record(s);
                 try ss.wait(sd.fork);
                 if (!merged) {
@@ -2166,11 +2175,17 @@ pub const Forward = struct {
             var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
             for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
             mm.norm[0] = l.mlp_norm;
-            try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, f.decode);
+            try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, exact);
             try prof.mark(.router);
-            if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+            if (exact and ops.routes(k, @min(n, ops.q8_tc_rows_max), c.experts, h, c.topk) and @min(n, ops.q8_tc_rows_max) * 4 <= stage_tail) {
+                var r0: usize = 0;
+                while (r0 < n) : (r0 += ops.q8_tc_rows_max) {
+                    const m = @min(ops.q8_tc_rows_max, n - r0);
+                    try ops.route(k, s, b.normed + r0 * h * 2, l.router, b.scores + r0 * c.experts * 4, l.bias, b.pick + r0 * c.topk * 4, b.wts + r0 * c.topk * 4, b.route_done, m, c.experts, h, c.topk, c.route_scale);
+                }
+            } else if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
-            } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+            } else if (!exact and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
                 try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
                 try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
             } else {
@@ -2180,18 +2195,18 @@ pub const Forward = struct {
             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
             var pending: ?experts.Combine = null;
             const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
-            // Decode/verify passes (including wide 128/256-row copy-bursts and conc=4/8) stay on grouped EXL3 decode
-            // kernels (`w <= b.exs.grouped_rows`, `< prompt_from`) for 0-ULP bit-exactness vs rows=1 decode.
-            const ex_step: usize = if (f.decode and l.experts == .exl3 and b.exs.grouped_rows > 0) @min(b.expert_rows, b.exs.grouped_rows) else b.expert_rows;
+            // Decode/verify and exact_mode short-prompt passes stay on grouped EXL3 decode kernels
+            // (`w <= b.exs.grouped_rows`, `< prompt_from`) for 0-ULP bit-exactness vs rows=1 / solo prefill.
+            const ex_step: usize = if (exact and l.experts == .exl3 and b.exs.grouped_rows > 0) @min(b.expert_rows, b.exs.grouped_rows) else b.expert_rows;
             const want_moe_bf16 = !piped and f.canRoceAr(n) and (l.experts == .exl3 or l.experts == .modelopt) and
-                (b.expert_rows >= n or (f.decode and l.experts == .exl3 and f.m.experts.hasCombineBf16()));
-            const async_exl3 = async_roce and want_moe_bf16 and l.experts == .exl3 and experts.canMxfp8AsyncCombine(&f.m.experts, l.experts.exl3.layer, n, c.topk, !f.decode);
+                (b.expert_rows >= n or (exact and l.experts == .exl3 and f.m.experts.hasCombineBf16()));
+            const async_exl3 = async_roce and want_moe_bf16 and l.experts == .exl3 and experts.canMxfp8AsyncCombine(&f.m.experts, l.experts.exl3.layer, n, c.topk, !exact);
             const moe_direct_bf16 = switch (l.experts) {
                 .exl3 => |ex| want_moe_bf16 and (async_exl3 or blk: {
                     var check_r0: usize = 0;
                     while (check_r0 < n) : (check_r0 += ex_step) {
                         const cw = @min(ex_step, n - check_r0);
-                        if (!experts.willWriteBf16(&f.m.experts, ex.layer, cw, c.topk, true, !f.decode)) break :blk false;
+                        if (!experts.willWriteBf16(&f.m.experts, ex.layer, cw, c.topk, true, !exact)) break :blk false;
                     }
                     break :blk true;
                 }),
@@ -2260,18 +2275,18 @@ pub const Forward = struct {
                     const sel = r0 * c.topk * 4;
                     switch (l.experts) {
                         .exl3 => |ex| {
-                            if (!b.exs.has_xu and w >= experts.prompt_from and (piped or !experts.usesCompactMxfp8(&f.m.experts, ex.layer, w, c.topk, true, !f.decode))) {
+                            if (!b.exs.has_xu and w >= experts.prompt_from and (piped or !experts.usesCompactMxfp8(&f.m.experts, ex.layer, w, c.topk, true, !exact))) {
                                 try b.ensureExsFull(f.d, s);
                             }
                             if (piped) {
                                 pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
                             } else if (moe_direct_bf16) {
-                                moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * out_elem_bytes, b.exs, true, !f.decode);
+                                moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * out_elem_bytes, b.exs, true, !exact);
                             } else {
-                                _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
+                                _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !exact);
                             }
                         },
-                        .modelopt => |ml| if (f.decode) {
+                        .modelopt => |ml| if (exact) {
                             if (moe_direct_bf16) {
                                 moe_is_bf16 = try modelopt.runMaybeBf16Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 2, b.moe_modelopt_scratch, true);
                             } else {
@@ -2314,8 +2329,8 @@ pub const Forward = struct {
         var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
         for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
         fm.norm[0] = f.w.norm;
-        const fpre: u64 = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
-        try ops.mixWithExact(k, s, fm, fpre, f.decode);
+        const fpre: u64 = if (!exact_mix_v2 and b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
+        try ops.mixWithExact(k, s, fm, fpre, exact);
         if (f.taps) |t| if (!t.prenorm48) try f.tap(t, b.normed, n, tap_layers.len - 1);
         if (f.skip_logits or f.defer_head) return; // taps only, or caller runs `runHead` in stripes
         var head_in: u64 = undefined;
