@@ -140,7 +140,11 @@ const Mxfp8 = struct {
     dn_nofuse_k4: cuda.Function,
     dn_nofuse_k6: cuda.Function,
     dn_nofuse_k8: cuda.Function,
+    dn_band_k4: cuda.Function,
+    dn_band_k6: cuda.Function,
+    dn_band_k8: cuda.Function,
     combine_slice_bf16: cuda.Function,
+    combine_band_sp_direct: cuda.Function,
 };
 
 /// Core's experts module and the plan kernels of the shared experts image.
@@ -176,7 +180,11 @@ pub const Kernels = struct {
                 .dn_nofuse_k4 = try mm.function("tf_exl3_prompt_down_mxfp8_k4_nofuse"),
                 .dn_nofuse_k6 = try mm.function("tf_exl3_prompt_down_mxfp8_k6_nofuse"),
                 .dn_nofuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_nofuse"),
+                .dn_band_k4 = try mm.function("tf_exl3_prompt_down_band_k4_compact"),
+                .dn_band_k6 = try mm.function("tf_exl3_prompt_down_band_k6_compact"),
+                .dn_band_k8 = try mm.function("tf_exl3_prompt_down_band_k8_compact"),
                 .combine_slice_bf16 = try mm.function("tf_exl3_slots_combine_bf16"),
+                .combine_band_sp_direct = try mm.function("tf_exl3_combine_band_bf16_sp_direct"),
             };
         } else null;
         return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8 };
@@ -223,6 +231,7 @@ pub const Scratch = struct {
     slots: usize, // slots a row, at most 32
     grouped_rows: usize, // the most rows a call takes on the grouped kernels (z holds those partials)
     has_xu: bool = true, // false when compact MXFP8 scratch omits xu (lazy upgrade via Buffers.ensureExsFull on fallback)
+    y_cbs: usize = 0, // 0 = full dims/256; > 0 = band-compact y_band (e.g. 6 cbs = 192 MiB @ 8K, freeing 384 MiB VRAM)
 };
 
 /// The grouped kernels' K-split partials of one pair, in fp32 elements (core's z).
@@ -246,6 +255,18 @@ fn bodyBytesCompact(l: ex.Layer, pairs: usize) usize {
     var n = align256(pairs * l.dims * 2) + align256(pairs * l.width * 2);
     if (fuseFromEnv() catch false) n += fuseBytes(l, pairs);
     return n;
+}
+
+/// Band-compact y_band span (must hold both `pairs * y_cbs * 256 * 2` BF16 slot outputs AND pre-quantized `(xq, xsc)`).
+fn yBandBytes(l: ex.Layer, rows: usize, slots: usize, y_cbs: usize) usize {
+    const p = rows * slots;
+    return @max(align256(p * (y_cbs * 256) * 2), align256(rows * l.dims) + align256(rows));
+}
+
+/// Band-pipelined MXFP8 tiled body bytes (Wave 3B Leap #2): holds `y_band` (`y_cbs * 256` cols, e.g. 6 cbs = 192 MiB @ 8K,
+/// freeing 384 MiB vs full 18-cb `y` + 4.5 MiB fuse counters) plus `xd`.
+fn bodyBytesBand(l: ex.Layer, rows: usize, slots: usize, y_cbs: usize) usize {
+    return yBandBytes(l, rows, slots, y_cbs) + align256(rows * slots * l.width * 2);
 }
 
 /// TF_INKLING2_DOWN_FUSE (opt-in): a tiled call's down sums each row's slots in its epilogue (completion counters a
@@ -308,7 +329,21 @@ pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: 
 pub fn scratchCompact(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
     if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
     _ = try zPair(l); // the tiles exist
-    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false };
+    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false, .y_cbs = 0 };
+}
+
+/// Band-compact scratch bytes for Wave 3B 6-cb band-pipelined SP prefill (`y_cbs` in 1..dims/256, saving 384 MiB+ @ 8K).
+pub fn scratchBytesBand(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize, y_cbs: usize) !usize {
+    if (grouped_rows > rows or y_cbs == 0 or y_cbs * 256 > l.dims) return error.BadExperts;
+    const tiled = if (grouped_rows < rows) bodyBytesBand(l, rows, slots, y_cbs) else 0;
+    return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
+}
+
+/// Band-compact scratch over one allocation of scratchBytesBand() at `base`.
+pub fn scratchBand(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize, y_cbs: usize) !Scratch {
+    if (grouped_rows > rows or slots < 1 or slots > 32 or y_cbs == 0 or y_cbs * 256 > l.dims) return error.BadExperts;
+    _ = try zPair(l);
+    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false, .y_cbs = y_cbs };
 }
 
 /// Whether `runPromptWith` for this layer/call uses the compact MXFP8 path (`fused_rot_q && use_mx_dn`),
@@ -349,7 +384,8 @@ fn carve(l: ex.Layer, sc: Scratch, rows: usize, with_z: bool) !ex.Scratch {
     const p = rows * sc.slots;
     const xg = sc.body;
     if (!with_z and !sc.has_xu) {
-        const xd = xg + align256(p * l.dims * 2);
+        const y_span = if (sc.y_cbs > 0) yBandBytes(l, rows, sc.slots, sc.y_cbs) else align256(p * l.dims * 2);
+        const xd = xg + y_span;
         return .{ .xg = xg, .xu = 0, .xd = xd, .z = 0, .y = xg, .ids = 0, .count = 0, .members = 0, .rows = sc.rows, .slots = sc.slots };
     }
     const xu = xg + align256(p * l.dims * 2);
@@ -379,6 +415,7 @@ pub const Combine = struct {
 pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !?Combine {
     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
     if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0 and l.experts >= 1 and l.experts <= 512 and l.codebook == .mcg and l.gu_stride == 0 and bits.lo >= 2 and bits.hi <= 16 and bits.lo <= bits.hi) {
+        if (sc.y_cbs != 0) return error.BadExperts;
         var c = l;
         c.act_mode = 3;
         c.caps = .{ caps.gate, caps.up };
@@ -432,7 +469,7 @@ pub fn runMxfp8NoCombinePreQuant(e: *const Kernels, s: cuda.Stream, l: ex.Layer,
 }
 
 fn runMxfp8NoCombineImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, pick: u64, rows: usize, sc: Scratch, pre_quant: bool) !void {
-    if (rows < 1 or rows > sc.rows or sc.slots != 8) return error.BadExperts;
+    if (rows < 1 or rows > sc.rows or sc.slots != 8 or sc.y_cbs != 0) return error.BadExperts;
     if (!canMxfp8AsyncCombine(e, l, rows, sc.slots, true)) return error.BadExperts;
     if (l.experts < 1 or l.experts > 512 or bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExperts;
     const mx = e.mxfp8.?;
@@ -472,6 +509,91 @@ pub fn combineSliceBf16(e: *const Kernels, s: cuda.Stream, sc: Scratch, wts: u64
     try go(mx.combine_slice_bf16, s, .{ n_rows, 1, 1 }, 256, .{ sc.body, wts, out, int(dims), int(r0), int(n_rows) });
 }
 
+/// Shared routing + scratch state returned by `runMxfp8GuPreQuant` for subsequent `runMxfp8DownBandCompact` calls.
+pub const BandPlan = struct {
+    items: usize,
+    c_sc: ex.Scratch,
+    p: grouped.Plan,
+};
+
+/// Wave 3B Leap #2 Step 1: route items + run persistent MXFP8 `gu_q` on pre-quantized global `(xq, xsc)` at `sc.body`,
+/// producing `(xd_q, xd_sc)` at `c_sc.xd` for subsequent `band_cbs`-wide `runMxfp8DownBandCompact` calls.
+pub fn runMxfp8GuPreQuant(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, pick: u64, rows: usize, sc: Scratch) !BandPlan {
+    if (rows < 1 or rows > sc.rows or sc.slots != 8) return error.BadExperts;
+    if (!canMxfp8AsyncCombine(e, l, rows, sc.slots, true)) return error.BadExperts;
+    if (l.experts < 1 or l.experts > 512 or bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExperts;
+    const mx = e.mxfp8.?;
+    const c_sc = try carve(l, sc, rows, false);
+    const p = planAt(l, sc);
+    const pairs = rows * sc.slots;
+    const count = l.experts + 1;
+    const tile: usize = persistTile(l.width);
+    const items = grouped.maxItems(pairs, count, tile);
+    if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts;
+    try e.router.route(s, pick, pairs, count, tile, p);
+    const kg = promptWidth(l.uniform_k2_gu).?;
+    const xq = c_sc.xg;
+    const xsc = xq + align256(rows * l.dims);
+    const xd_q = c_sc.xd;
+    const xd_sc = c_sc.xd + align256(pairs * l.width);
+    const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
+    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
+    return .{ .items = items, .c_sc = c_sc, .p = p };
+}
+
+/// Wave 3B Leap #2 Step 2: compute one `band_cbs`-wide column band (`[cb_start, cb_start + band_cbs)`) of EXL3 down
+/// into compact `bp.c_sc.y` (`y_stride = band_cbs * 256`), fitting in 192 MiB @ 8K for `band_cbs = 6`.
+pub fn runMxfp8DownBandCompact(e: *const Kernels, s: cuda.Stream, l: ex.Layer, rows: usize, sc: Scratch, bp: BandPlan, cb_start: usize, band_cbs: usize) !void {
+    const mx = e.mxfp8 orelse return error.BadExperts;
+    if (band_cbs == 0 or (cb_start + band_cbs) * 256 > l.dims) return error.BadExperts;
+    if (sc.y_cbs != 0 and band_cbs > sc.y_cbs) return error.BadExperts;
+    const kd = promptWidth(l.uniform_k2_d) orelse return error.BadExperts;
+    const pairs = rows * sc.slots;
+    const xd_q = bp.c_sc.xd;
+    const xd_sc = bp.c_sc.xd + align256(pairs * l.width);
+    const mx_dn = switch (kd) {
+        0 => mx.dn_band_k4,
+        1 => mx.dn_band_k6,
+        else => mx.dn_band_k8,
+    };
+    try go(mx_dn, s, .{ band_cbs * bp.items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, bp.p.items, bp.p.counts, bp.p.members, l.svh_d, bp.c_sc.y, int(l.width), int(l.dims), int(l.experts), int(cb_start), int(band_cbs) });
+}
+
+/// Wave 3B Leap #2 Step 3: uint4 BF16 band slot combine reading compact `sc.body` (`y_stride = band_cbs * 256`) at
+/// `y_col0 = sub_cb0 * 256` and writing DIRECTLY into `roce_send[next_slot]` in 4-rank per-slice +3-row halo layout.
+pub fn combineBandDirectToSend(
+    e: *const Kernels,
+    s: cuda.Stream,
+    sc: Scratch,
+    wts: u64,
+    roce_send: u64,
+    slot_bytes: usize,
+    counters: u64,
+    band_cbs: usize,
+    sub_cb0: usize,
+    sub_cbs: usize,
+    n_rows: usize,
+    q_tot_ext: usize,
+) !void {
+    const mx = e.mxfp8 orelse return error.BadExperts;
+    if (sub_cbs == 0 or sub_cb0 + sub_cbs > band_cbs or n_rows == 0 or n_rows % 128 != 0) return error.BadExperts;
+    const nwarps: usize = 6;
+    const rows_per_cta: usize = if (sub_cbs <= nwarps) nwarps / sub_cbs else 1;
+    const grid_x = (n_rows + rows_per_cta - 1) / rows_per_cta;
+    try go(mx.combine_band_sp_direct, s, .{ grid_x, 1, 1 }, 192, .{
+        sc.body,
+        wts,
+        roce_send,
+        @as(i64, @intCast(slot_bytes)),
+        counters,
+        int(band_cbs * 256),
+        int(sub_cb0 * 256),
+        int(sub_cbs),
+        int(n_rows),
+        int(q_tot_ext),
+    });
+}
+
 /// Like `runMaybeBf16`, with `allow_mxfp8` controlling whether lossy MXFP8 prompt kernels may run at `rows >= prompt_from`.
 /// Wide decode/verify calls pass `allow_mxfp8 = false` to stay on exact FP16/BF16-activation tiled prompt kernels.
 pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, want_bf16: bool, allow_mxfp8: bool) !bool {
@@ -482,7 +604,10 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
     c.act_mode = 3;
     c.caps = .{ caps.gate, caps.up };
     const p = planAt(l, sc);
-    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16, allow_mxfp8);
+    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) {
+        if (sc.y_cbs != 0) return error.BadExperts;
+        return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16, allow_mxfp8);
+    };
     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
     var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
     var out_bf16 = false;
@@ -819,4 +944,49 @@ test "experts: safe compact MXFP8 scratch omits xu (576 MiB saved @ 8K), aliases
             try std.testing.expect(xd_end <= compact_8k);
         }
     }
+}
+
+test "experts: Wave 3B 6-cb band-compact scratch frees 384 MiB+ @ 8K (768 MiB+ @ 16K) with zero overlap and fail-closed non-band guard" {
+    var l = std.mem.zeroes(ex.Layer);
+    l.experts = 384;
+    l.dims = 4608;
+    l.width = 640;
+    l.codebook = .mcg;
+    l.shared_gu_in = true;
+    l.uniform_k2_gu = 4;
+    l.uniform_k2_d = 6;
+    const compact_8k = try scratchBytesCompact(l, 8192, 8, prompt_from - 1);
+    const band_8k = try scratchBytesBand(l, 8192, 8, prompt_from - 1, 6);
+    // Exact savings: 12/18 of y (8192 * 8 * 3072 * 2 = 384 MiB) + fuse counters (4.5 MiB when fuse on).
+    try std.testing.expect(compact_8k - band_8k >= 8192 * 8 * 3072 * 2);
+    const compact_16k = try scratchBytesCompact(l, 16384, 8, prompt_from - 1);
+    const band_16k = try scratchBytesBand(l, 16384, 8, prompt_from - 1, 6);
+    try std.testing.expect(compact_16k - band_16k >= 16384 * 8 * 3072 * 2);
+
+    const sc = try scratchBand(0, l, 8192, 8, prompt_from - 1, 6);
+    try std.testing.expect(!sc.has_xu);
+    try std.testing.expectEqual(@as(usize, 6), sc.y_cbs);
+    for ([_]usize{ 1, 64, 127, 128, 2048, 4096, 8192 }) |rows| {
+        const z = rows < prompt_from;
+        const c = try carve(l, sc, rows, z);
+        const p = rows * 8;
+        try std.testing.expectEqual(c.xg, c.y);
+        if (z) {
+            try std.testing.expect(c.xu >= c.xg + p * l.dims * 2);
+            try std.testing.expect(c.xd >= c.xu + p * l.dims * 2);
+            try std.testing.expect(c.z + (try zPair(l)) * p * 4 <= band_8k);
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), c.xu);
+            const xq_end = c.xg + align256(rows * l.dims) + align256(rows);
+            try std.testing.expect(xq_end <= c.xd);
+            try std.testing.expect(c.y + p * 6 * 256 * 2 <= c.xd);
+            const xd_end = c.xd + align256(p * l.width * 2);
+            try std.testing.expect(xd_end <= band_8k);
+        }
+    }
+    // Fail-closed: runMxfp8NoCombine / runMxfp8NoCombinePreQuant reject y_cbs != 0 before any launch.
+    const caps: Caps = .{ .gate = 0, .up = 0 };
+    const bits: Bits = .{ .lo = 4, .hi = 6 };
+    try std.testing.expectError(error.BadExperts, runMxfp8NoCombine(undefined, undefined, l, caps, bits, 0, 4608, 0, 8192, sc));
+    try std.testing.expectError(error.BadExperts, runMxfp8NoCombinePreQuant(undefined, undefined, l, caps, bits, 0, 8192, sc));
 }

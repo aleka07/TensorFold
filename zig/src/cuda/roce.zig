@@ -211,6 +211,8 @@ pub const Gather = struct {
     f_ag_bytes_wait_gather: Function,
     f_ag_xq_stage: Function,
     f_ag_xq_wait_unpack: Function,
+    f_rs_direct_doorbell: Function,
+    f_rs_band_wait_reduce: Function,
     rsag_enabled: bool = false,
     max_bytes: usize,
     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
@@ -392,7 +394,7 @@ pub const Gather = struct {
 
     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
         const rsag_want = platform.environment.read(bool, "TF_ROCE_RSAG", true) catch true;
-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .f_rs_halo_stage = undefined, .f_rs_halo_wait_reduce = undefined, .f_ag_bytes = undefined, .f_ag_bytes_stage = undefined, .f_ag_bytes_wait_gather = undefined, .f_ag_xq_stage = undefined, .f_ag_xq_wait_unpack = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
+        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .f_rs_halo_stage = undefined, .f_rs_halo_wait_reduce = undefined, .f_ag_bytes = undefined, .f_ag_bytes_stage = undefined, .f_ag_bytes_wait_gather = undefined, .f_ag_xq_stage = undefined, .f_ag_xq_wait_unpack = undefined, .f_rs_direct_doorbell = undefined, .f_rs_band_wait_reduce = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
         errdefer g.lib.close();
         const info = @typeInfo(verbs.Api).@"struct";
@@ -432,6 +434,8 @@ pub const Gather = struct {
         g.f_ag_bytes_wait_gather = try g.module.function("roce_ag_bytes_wait_gather");
         g.f_ag_xq_stage = try g.module.function("roce_ag_xq_stage");
         g.f_ag_xq_wait_unpack = try g.module.function("roce_ag_xq_wait_unpack");
+        g.f_rs_direct_doorbell = try g.module.function("roce_rs_direct_doorbell");
+        g.f_rs_band_wait_reduce = try g.module.function("roce_rs_band_wait_reduce");
         errdefer g.closeHcas();
         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
     }
@@ -2118,6 +2122,78 @@ pub const Gather = struct {
         g.gathers += 1;
     }
 
+    /// GPU device pointer to the RoCE pinned `send` ring base (used by direct-to-send `combine_band_bf16_sp_direct`).
+    pub fn sendBasePtr(g: *const Gather) u64 {
+        return g.region_dev + g.layout.send;
+    }
+
+    /// Stride in bytes between consecutive `send[slot]` slots.
+    pub fn slotBytes(g: *const Gather) usize {
+        return g.layout.slot_bytes;
+    }
+
+    /// GPU device pointer to `counters` (`K_EPOCH = 0`, `K_POISON = 1`) for slot/poison lookup by direct-to-send producers.
+    pub fn countersPtr(g: *const Gather) u64 {
+        return g.counters.ptr;
+    }
+
+    /// Direct-to-send RS-only Phase 1 doorbell: flushes GPU stores written directly into `send[slot]` and rings P1(0)+P1(1).
+    pub fn rsDirectDoorbell(g: *Gather, stream: abi.Stream, total_bytes: usize) !void {
+        if (!g.canDecoupledRsAg() or total_bytes < 256 or total_bytes % 128 != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(@as(i32, @intCast(total_bytes)));
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_direct_doorbell, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Direct-to-send band-pipelined RS-only Phase 2: waits RDMA flags, canonically reduces `send[slot][rank]` + 3 peers
+    /// in `recv[slot]`, scatters multi-slice +3-row causal halo rows into `out[:, col0_packs .. col0_packs + sub_row_packs)`,
+    /// and advances `K_RSAG_GEN` + `K_EPOCH`.
+    pub fn rsBandWaitReduce(
+        g: *Gather,
+        stream: abi.Stream,
+        out: abi.DevicePtr,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        sub_row_packs: usize,
+        q_tot_ext: usize,
+        q_last: usize,
+        num_slices: usize,
+        low_cta: bool,
+    ) !void {
+        if (!g.canDecoupledRsAg() or out % 16 != 0 or sub_row_packs == 0 or col0_packs + sub_row_packs > out_row_stride_packs) return error.Misaligned;
+        const q_packs = q_tot_ext * sub_row_packs;
+        const total_bytes = 4 * q_packs * 16;
+        if (q_packs < 4 or (q_packs & 1) != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(total_bytes) else gridFor(total_bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(out);
+        a.add(@as(i32, @intCast(out_row_stride_packs)));
+        a.add(@as(i32, @intCast(col0_packs)));
+        a.add(@as(i32, @intCast(sub_row_packs)));
+        a.add(@as(i32, @intCast(q_tot_ext)));
+        a.add(@as(i32, @intCast(q_last)));
+        a.add(@as(i32, @intCast(num_slices)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.rsag_flags);
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_band_wait_reduce, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
     fn launchOp(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize, flags_off: usize, gc: GridClass) !void {
         if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
         const packs = bytes / 16;
@@ -2470,6 +2546,8 @@ const FakeRing4 = struct {
                 .f_ag_bytes_wait_gather = undefined,
                 .f_ag_xq_stage = undefined,
                 .f_ag_xq_wait_unpack = undefined,
+                .f_rs_direct_doorbell = undefined,
+                .f_rs_band_wait_reduce = undefined,
                 .rsag_enabled = true,
                 .max_bytes = max_bytes,
                 .plan = topo.plan,
@@ -4140,10 +4218,13 @@ test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC
             for (0..4) |r| proxies[r].join();
         }
 
-        const Kind = enum { rs_only, ag_only, rsag, stock };
+        const Kind = enum { rs_only, rs_direct, ag_only, rsag, stock };
         const pattern = [_]struct { kind: Kind, bytes: usize }{
             .{ .kind = .rs_only, .bytes = 128 * 131 }, // odd-K RS-only
             .{ .kind = .ag_only, .bytes = 4096 + 32 }, // odd-K AG-only
+            .{ .kind = .rs_direct, .bytes = 128 * 99 }, // Band 0 direct-to-send RS-only (C_SEQ + C_RSAG_P1_1 back-to-back)
+            .{ .kind = .rs_direct, .bytes = 128 * 99 }, // Band 1 direct-to-send RS-only
+            .{ .kind = .rs_direct, .bytes = 128 * 99 }, // Band 2 direct-to-send RS-only
             .{ .kind = .stock, .bytes = 9216 }, // 1-row decode
             .{ .kind = .rsag, .bytes = 16384 }, // full RS+AG
             .{ .kind = .ag_only, .bytes = 9216 }, // AG-only
@@ -4209,7 +4290,7 @@ test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC
                                 return;
                             }
                         },
-                        .rs_only => {
+                        .rs_only, .rs_direct => {
                             const ne = step.bytes / 2;
                             const q_bytes = step.bytes / 4;
                             const qe = q_bytes / 2;
@@ -4218,16 +4299,26 @@ test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC
                             }
                             const send_s = g.region.bytes[g.layout.send + slot * g.layout.slot_bytes ..][0..step.bytes];
                             const in_b = std.mem.sliceAsBytes(in_u16[0..ne]);
-                            const c0 = layout.contigChunk(q_bytes, 0);
-                            const c1 = layout.contigChunk(q_bytes, 1);
-                            for (0..4) |q| if (q != r) @memcpy(send_s[q * q_bytes + c0.off ..][0..c0.len], in_b[q * q_bytes + c0.off ..][0..c0.len]);
                             const cp = g.ctrl();
-                            @atomicStore(u32, &cp[layout.c_nbytes + slot], @as(u32, @intCast(step.bytes)) | layout.rsag_mode_rs_only, .release);
-                            @atomicStore(u32, &cp[layout.c_rsag_seq + slot], seq, .release);
-                            @atomicStore(u32, &cp[layout.c_rsag_gen + slot], rgen, .release);
-                            @atomicStore(u32, &cp[layout.c_seq], seq, .release);
-                            for (0..4) |q| if (q != r) @memcpy(send_s[q * q_bytes + c1.off ..][0..c1.len], in_b[q * q_bytes + c1.off ..][0..c1.len]);
-                            @atomicStore(u32, &cp[layout.c_rsag_p1_1 + slot], rtag, .release);
+                            if (step.kind == .rs_direct) {
+                                // Direct-to-send pattern: write ALL 4 quarters (incl. own) into send[slot], then ring C_SEQ + C_RSAG_P1_1 back-to-back.
+                                @memcpy(send_s, in_b);
+                                @atomicStore(u32, &cp[layout.c_nbytes + slot], @as(u32, @intCast(step.bytes)) | layout.rsag_mode_rs_only, .release);
+                                @atomicStore(u32, &cp[layout.c_rsag_seq + slot], seq, .release);
+                                @atomicStore(u32, &cp[layout.c_rsag_gen + slot], rgen, .release);
+                                @atomicStore(u32, &cp[layout.c_seq], seq, .release);
+                                @atomicStore(u32, &cp[layout.c_rsag_p1_1 + slot], rtag, .release);
+                            } else {
+                                const c0 = layout.contigChunk(q_bytes, 0);
+                                const c1 = layout.contigChunk(q_bytes, 1);
+                                for (0..4) |q| if (q != r) @memcpy(send_s[q * q_bytes + c0.off ..][0..c0.len], in_b[q * q_bytes + c0.off ..][0..c0.len]);
+                                @atomicStore(u32, &cp[layout.c_nbytes + slot], @as(u32, @intCast(step.bytes)) | layout.rsag_mode_rs_only, .release);
+                                @atomicStore(u32, &cp[layout.c_rsag_seq + slot], seq, .release);
+                                @atomicStore(u32, &cp[layout.c_rsag_gen + slot], rgen, .release);
+                                @atomicStore(u32, &cp[layout.c_seq], seq, .release);
+                                for (0..4) |q| if (q != r) @memcpy(send_s[q * q_bytes + c1.off ..][0..c1.len], in_b[q * q_bytes + c1.off ..][0..c1.len]);
+                                @atomicStore(u32, &cp[layout.c_rsag_p1_1 + slot], rtag, .release);
+                            }
                             wait4(g, slot, 0, 0, seq) catch {
                                 _ = self.fail.fetchAdd(1, .acq_rel);
                                 return;
@@ -4236,6 +4327,7 @@ test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC
                                 _ = self.fail.fetchAdd(1, .acq_rel);
                                 return;
                             };
+                            const own_from_send: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, send_s[r * q_bytes ..][0..q_bytes]));
                             var ps: [3][]const u16 = undefined;
                             for (0..3) |p| ps[p] = @alignCast(std.mem.bytesAsSlice(u16, g.region.bytes[g.layout.recvAt(slot, p)..][0..q_bytes]));
                             for (0..qe) |i| {
@@ -4243,7 +4335,7 @@ test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC
                                 var acc: f32 = 0.0;
                                 var ref_acc: f32 = 0.0;
                                 for (0..4) |rk| {
-                                    const v = if (rk == r) in_u16[gi] else ps[peerIndex(r, rk)][i];
+                                    const v = if (rk == r) (if (step.kind == .rs_direct) own_from_send[i] else in_u16[gi]) else ps[peerIndex(r, rk)][i];
                                     const rv = if (gi % 32 == 0) ([4]u16{ 0x4e80, 0x3f80, 0xce80, 0x3f80 })[rk] else testF32ToBf16Rn(@as(f32, @floatFromInt(@as(i32, @intCast((rk * 19 +% iter * 13 +% gi) % 97)) - 48)) * 0.25);
                                     acc += testBf16ToF32(v);
                                     ref_acc += testBf16ToF32(rv);

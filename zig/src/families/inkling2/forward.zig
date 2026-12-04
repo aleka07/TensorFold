@@ -832,7 +832,8 @@ pub const Buffers = struct {
     gathered_bytes: usize = 0,
     exs: experts.Scratch = undefined,
     exs_body_bytes: usize = 0,
-    exs_buf_idx: ?usize = null, // index in `bufs` when `exs` omits `xu` (lazily upgraded via ensureExsFull on non-MXFP8 fallback)
+    exs_buf_idx: ?usize = null, // index in `bufs` when `exs` is band-compact or omits `xu` (lazily upgraded on fallback)
+    exs_compact_bytes: usize = 0,
     exs_full_bytes: usize = 0,
     exs_layer: ?cuda.exl3_experts.Layer = null,
     moe_modelopt_scratch: u64 = 0,
@@ -915,6 +916,9 @@ pub const Buffers = struct {
                 b.gathered = try A(&b, d, w.share.world * n * h * 4);
             }
         }
+        b.preexp_slab_on = try @import("sys").environment.read(bool, "TF_INKLING2_PREEXP_SLAB", true);
+        b.async_roce_on = try @import("sys").environment.read(bool, "TF_INKLING2_ASYNC_ROCE", true);
+        b.sp_prefill_on = try @import("sys").environment.read(bool, "TF_INKLING2_SP_PREFILL", true);
         switch (w.layers[0].experts) {
             .exl3 => |ex| {
                 var ls: std.ArrayList(cuda.exl3_experts.Layer) = .empty;
@@ -940,9 +944,21 @@ pub const Buffers = struct {
                     }
                     break :blk true;
                 };
-                if (can_compact) {
+                const can_band = can_compact and b.sp_prefill_on and b.async_roce_on and w.share.world == 4 and h == 4608 and n > async_slice_rows;
+                if (can_band) {
+                    const exs_compact = try experts.scratchBytesCompact(ex.layer, er, c.topk, gr);
+                    const exs_band = try experts.scratchBytesBand(ex.layer, er, c.topk, gr, 6);
+                    b.exs_buf_idx = b.bufs.items.len;
+                    b.exs_compact_bytes = exs_compact;
+                    b.exs_full_bytes = exs_full;
+                    b.exs_layer = ex.layer;
+                    const exs_base = try A(&b, d, exs_band);
+                    b.exs = try experts.scratchBand(exs_base, ex.layer, er, c.topk, gr, 6);
+                    b.exs_body_bytes = exs_band - (b.exs.body - exs_base);
+                } else if (can_compact) {
                     const exs_compact = try experts.scratchBytesCompact(ex.layer, er, c.topk, gr);
                     b.exs_buf_idx = b.bufs.items.len;
+                    b.exs_compact_bytes = exs_compact;
                     b.exs_full_bytes = exs_full;
                     b.exs_layer = ex.layer;
                     const exs_base = try A(&b, d, exs_compact);
@@ -962,9 +978,6 @@ pub const Buffers = struct {
                 b.moe_modelopt_scratch_bytes = mbytes;
             },
         }
-        b.preexp_slab_on = try @import("sys").environment.read(bool, "TF_INKLING2_PREEXP_SLAB", true);
-        b.async_roce_on = try @import("sys").environment.read(bool, "TF_INKLING2_ASYNC_ROCE", true);
-        b.sp_prefill_on = try @import("sys").environment.read(bool, "TF_INKLING2_SP_PREFILL", true);
         if (f_pre: {
             const k = @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true) catch false;
             break :f_pre k;
@@ -1007,10 +1020,26 @@ pub const Buffers = struct {
         }
     }
 
-    /// Lazily grow compact MXFP8 expert scratch (`!exs.has_xu`) to full size (with `xu`) when a tiled call falls back
-    /// off `fused_rot_q && use_mx_dn` (e.g. TF_INKLING2_EXL3_PROMPT_MXFP8=0 or runSplit). Never called inside a graph.
+    /// Lazily grow 6-cb band-compact expert scratch (`exs.y_cbs != 0`) to full 18-cb compact MXFP8 size (still omitting
+    /// `xu`) when a non-SP tiled MXFP8 fallback runs (e.g. uneven tail `n = 2049`, `ni > 1`, or `TF_ROCE=0`).
+    pub fn ensureExsCompact(b: *Buffers, d: *const cuda.Driver, s: cuda.Stream) !void {
+        if (b.exs.y_cbs == 0) return;
+        const idx = b.exs_buf_idx orelse return;
+        const ly = b.exs_layer orelse return;
+        try s.synchronize();
+        var nb = try Buf.alloc(d, @max(b.exs_compact_bytes, 256));
+        errdefer nb.free();
+        try nb.fill8(0, null);
+        b.bufs.items[idx].free();
+        b.bufs.items[idx] = nb;
+        b.exs = try experts.scratchCompact(nb.ptr, ly, b.exs.rows, b.exs.slots, b.exs.grouped_rows);
+        b.exs_body_bytes = b.exs_compact_bytes - (b.exs.body - nb.ptr);
+    }
+
+    /// Lazily grow compact MXFP8 expert scratch (`!exs.has_xu` or `exs.y_cbs != 0`) to full size (with `xu`) when a
+    /// tiled call falls back off `fused_rot_q && use_mx_dn` (e.g. TF_INKLING2_EXL3_PROMPT_MXFP8=0 or runSplit).
     pub fn ensureExsFull(b: *Buffers, d: *const cuda.Driver, s: cuda.Stream) !void {
-        if (b.exs.has_xu) return;
+        if (b.exs.has_xu and b.exs.y_cbs == 0) return;
         const idx = b.exs_buf_idx orelse return;
         const ly = b.exs_layer orelse return;
         try s.synchronize();
@@ -1496,8 +1525,19 @@ pub const Forward = struct {
         return true;
     }
 
+    /// Largest divisor of `band_cbs` (6) whose full-pass RS-only payload (`4 * (n/4 + 3*S) * sub_cbs * 512 B`) fits `max_roce`.
+    pub fn spBandSubCbs(n: usize, max_roce: usize) usize {
+        if (n < async_slice_rows or n % 128 != 0) return 0;
+        const S = maxAsyncSlices(n);
+        const q_tot_ext = n / 4 + 3 * S;
+        for ([_]usize{ 6, 3, 2, 1 }) |sub| {
+            if (4 * q_tot_ext * sub * 512 <= max_roce) return sub;
+        }
+        return 0;
+    }
+
     /// Fail-closed gate for Wave 3B TP4 Sequence-Parallel prefill (slice-interleaved 1/4 SP conv/mix/router/rot_quant
-    /// + decoupled RS-only/AG-only RoCE + 0-RTT +3-row causal halo + Half-BW AG(Xq)).
+    /// + decoupled RS-only/AG-only RoCE + 0-RTT +3-row causal halo + Half-BW AG(Xq) + 6-cb band-pipelined EXL3 down).
     /// Every non-eligible path (ni > 1, decode, exact_mode, hist, images, uneven tails, TF_ROCE=0, ModelOpt,
     /// TF_INKLING2_SP_PREFILL=0) routes cleanly through the unmodified replicated path.
     pub fn canSpPrefill(f: Forward, p: Plan) bool {
@@ -1509,6 +1549,7 @@ pub const Forward = struct {
         const group = f.exchange.nccl.group orelse return false;
         if (!group.canDecoupledRsAg()) return false;
         const max_roce = group.maxRoceSliceBytes();
+        if (spBandSubCbs(p.n, max_roce) == 0) return false;
         const h: usize = f.w.config.hidden;
         const max_rs_bytes = 4 * (async_slice_rows / 4 + 3) * h * 2;
         const cv_bytes = f.w.layers.len * 2 * 3 * h * 4;
@@ -2320,6 +2361,7 @@ pub const Forward = struct {
                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
                 const hi = sd.hi.?;
                 const group = f.exchange.nccl.group.?;
+                if (b.exs.y_cbs != 0) try b.ensureExsCompact(f.d, s);
                 try prof.mark(.moe_exl3_gu_dn);
                 try experts.runMxfp8NoCombine(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed, h, b.pick, n, b.exs);
                 try prof.mark(.moe_combine_roce);
@@ -2347,8 +2389,12 @@ pub const Forward = struct {
                     const sel = r0 * c.topk * 4;
                     switch (l.experts) {
                         .exl3 => |ex| {
-                            if (!b.exs.has_xu and w >= experts.prompt_from and (piped or !experts.usesCompactMxfp8(&f.m.experts, ex.layer, w, c.topk, true, !exact))) {
-                                try b.ensureExsFull(f.d, s);
+                            if (w >= experts.prompt_from) {
+                                if (!b.exs.has_xu and (piped or !experts.usesCompactMxfp8(&f.m.experts, ex.layer, w, c.topk, true, !exact))) {
+                                    try b.ensureExsFull(f.d, s);
+                                } else if (b.exs.y_cbs != 0) {
+                                    try b.ensureExsCompact(f.d, s);
+                                }
                             }
                             if (piped) {
                                 pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
@@ -2926,32 +2972,59 @@ pub const Forward = struct {
                 try sd.roce_done.record(hi);
             }
 
-            // 2.5 EXL3 MoE gu+dn (skipping rot_quant!) + 4-slice combineSliceBf16 + decoupled RS-only (+3 halo).
+            // 2.5 Wave 3B Leap #2: 6-cb Band-Pipelined EXL3 down (3 bands x 6 cb = 192 MiB sc.y_band) -> direct-to-send
+            //     combine_band_bf16_sp_direct (eliminating b.moe + RoCE stage copy) -> overlapped band RS on Side.hi!
             const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+            const q_tot_ext = m_sp + 3 * S;
+            const band_cbs: usize = 6;
+            const sub_cbs = spBandSubCbs(n, max_roce);
+            const sub_row_packs = sub_cbs * 32;
+            const total_rs_bytes = 4 * q_tot_ext * sub_row_packs * 16;
+            const roce_send = group.roceSendBase();
+            const roce_slot_bytes = group.roceSlotBytes();
+            const roce_counters = group.roceCountersPtr();
             try prof.mark(.moe_exl3_gu_dn);
-            try experts.runMxfp8NoCombinePreQuant(&f.m.experts, s, ex.layer, caps, ex.bits, b.pick, n, b.exs);
+            const bp = try experts.runMxfp8GuPreQuant(&f.m.experts, s, ex.layer, caps, ex.bits, b.pick, n, b.exs);
 
-            try prof.mark(.moe_combine_roce);
-            var sl_m: usize = 0;
-            while (sl_m < S) : (sl_m += 1) {
-                const r0_m = sl_m * async_slice_rows;
-                const m_m = sliceLen(sl_m, n);
-                const q_m = m_m / 4;
-                const sp_m = r0_m / 4;
-                const halo_m = sp_m + 3 * sl_m;
-                const moe_cur = b.moe + (sl_m & 1) * m_0 * h * 2;
-                try experts.combineSliceBf16(&f.m.experts, s, b.exs, b.wts, moe_cur, h, r0_m, m_m);
-                if (sl_m > 0 or tap_j != null) try s.wait(sd.roce_done);
-                try group.rsBf16HaloStage(s, moe_cur, row_packs_bf16, q_m, 3);
-                try sd.roce_stage.record(s);
-                try hi.wait(sd.roce_stage);
-                try group.rsBf16HaloWaitReduce(hi, moe_cur, sp_recv + halo_m * h * 2, row_packs_bf16, row_packs_bf16, q_m, 3, true);
-                try sd.roce_done.record(hi);
+            var band: usize = 0;
+            while (band < 3) : (band += 1) {
+                const cb_start = band * band_cbs;
+                try prof.mark(.moe_exl3_gu_dn);
+                try experts.runMxfp8DownBandCompact(&f.m.experts, s, ex.layer, n, b.exs, bp, cb_start, band_cbs);
+                try prof.mark(.moe_combine_roce);
+                var sub_off: usize = 0;
+                while (sub_off < band_cbs) : (sub_off += sub_cbs) {
+                    if (band > 0 or sub_off > 0 or tap_j != null) try s.wait(sd.roce_done);
+                    try experts.combineBandDirectToSend(
+                        &f.m.experts,
+                        s,
+                        b.exs,
+                        b.wts,
+                        roce_send,
+                        roce_slot_bytes,
+                        roce_counters,
+                        band_cbs,
+                        sub_off,
+                        sub_cbs,
+                        n,
+                        q_tot_ext,
+                    );
+                    try group.rsDirectDoorbell(s, total_rs_bytes);
+                    try sd.roce_stage.record(s);
+                    try hi.wait(sd.roce_stage);
+                    try group.rsBandWaitReduce(hi, sp_recv, row_packs_bf16, (cb_start + sub_off) * 32, sub_row_packs, q_tot_ext, q_last, S, true);
+                    try sd.roce_done.record(hi);
+                }
             }
 
-            // 2.6 Overlap MoE RS(S-1) behind SP(mlp_conv, sl=0..S-2), then finish sl=S-1!
+            // 2.6 Partial-column SP(mlp_conv) overlap: run already-reduced cols [0, h - sub_cbs*256) (3072 @ 8K, 3840 @ 16K)
+            //     behind the final band's RS on Side.hi, then join and finish cols [h - sub_cbs*256, h)!
+            const last_cols = sub_cbs * 256;
+            const first_cols = h - last_cols;
             try prof.mark(.mix_conv);
-            for (0..S - 1) |sl_c| {
+            for (0..S) |sl_c| {
+                const m_c = sliceLen(sl_c, n);
+                const q_c = m_c / 4;
                 const sp_r0 = sl_c * q_0;
                 const halo_r0 = sp_r0 + 3 * sl_c;
                 try ops.convVec8Sp(k, s, .{
@@ -2961,29 +3034,37 @@ pub const Forward = struct {
                     .resid = b.resid + sp_r0 * h * 4,
                     .out = b.x + sp_r0 * h * 2,
                     .c = @intCast(h),
-                    .rows = @intCast(q_0),
-                    .cols = @intCast(h),
+                    .rows = @intCast(q_c),
+                    .col0 = 0,
+                    .cols = @intCast(first_cols),
                     .mode = 2,
                     .read_state = @intFromBool(rank == 0 and sl_c == 0),
-                    .write_state = 0,
+                    .write_state = @intFromBool(rank == 3 and sl_c == S - 1),
                 });
             }
             try prof.mark(.moe_combine_roce);
             try s.wait(sd.roce_done);
             try prof.mark(.mix_conv);
-            try ops.convVec8Sp(k, s, .{
-                .x = sp_recv + halo_last * h * 2,
-                .state = cv3_slot,
-                .w = l.mlp_conv,
-                .resid = b.resid + m_head_sp * h * 4,
-                .out = b.x + m_head_sp * h * 2,
-                .c = @intCast(h),
-                .rows = @intCast(q_last),
-                .cols = @intCast(h),
-                .mode = 2,
-                .read_state = 0,
-                .write_state = @intFromBool(rank == 3),
-            });
+            for (0..S) |sl_c| {
+                const m_c = sliceLen(sl_c, n);
+                const q_c = m_c / 4;
+                const sp_r0 = sl_c * q_0;
+                const halo_r0 = sp_r0 + 3 * sl_c;
+                try ops.convVec8Sp(k, s, .{
+                    .x = sp_recv + halo_r0 * h * 2,
+                    .state = cv3_slot,
+                    .w = l.mlp_conv,
+                    .resid = b.resid + sp_r0 * h * 4,
+                    .out = b.x + sp_r0 * h * 2,
+                    .c = @intCast(h),
+                    .rows = @intCast(q_c),
+                    .col0 = @intCast(first_cols),
+                    .cols = @intCast(last_cols),
+                    .mode = 2,
+                    .read_state = @intFromBool(rank == 0 and sl_c == 0),
+                    .write_state = @intFromBool(rank == 3 and sl_c == S - 1),
+                });
+            }
         }
         try prof.mark(.other);
         try prof.end48L();

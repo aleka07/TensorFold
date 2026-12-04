@@ -227,6 +227,42 @@ pub const Group = struct {
         return g.fast.?.agXqWaitUnpack(s.handle, args, low_cta);
     }
 
+    /// GPU device pointer to the RoCE pinned `send` ring base (for direct-to-send band combine).
+    pub fn roceSendBase(g: *const Group) u64 {
+        return g.fast.?.sendBasePtr();
+    }
+
+    /// Byte stride between RoCE `send[slot]` slots.
+    pub fn roceSlotBytes(g: *const Group) usize {
+        return g.fast.?.slotBytes();
+    }
+
+    /// GPU device pointer to RoCE `counters` (`K_EPOCH = 0`, `K_POISON = 1`).
+    pub fn roceCountersPtr(g: *const Group) u64 {
+        return g.fast.?.countersPtr();
+    }
+
+    /// Direct-to-send RS-only Phase 1 doorbell: flushes GPU writes to `send[slot]` and rings P1(0)+P1(1).
+    pub fn rsDirectDoorbell(g: *const Group, s: Stream, total_bytes: usize) !void {
+        return g.fast.?.rsDirectDoorbell(s.handle, total_bytes);
+    }
+
+    /// Direct-to-send band-pipelined RS-only Phase 2 (wait + canonical reduce + multi-slice halo scatter + advance epoch).
+    pub fn rsBandWaitReduce(
+        g: *const Group,
+        s: Stream,
+        out: u64,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        sub_row_packs: usize,
+        q_tot_ext: usize,
+        q_last: usize,
+        num_slices: usize,
+        low_cta: bool,
+    ) !void {
+        return g.fast.?.rsBandWaitReduce(s.handle, out, out_row_stride_packs, col0_packs, sub_row_packs, q_tot_ext, q_last, num_slices, low_cta);
+    }
+
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
     fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
         if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;

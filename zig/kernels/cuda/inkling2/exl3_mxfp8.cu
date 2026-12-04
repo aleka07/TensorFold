@@ -477,8 +477,8 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const __nv_b
 template <int K2, int NBF_STEP>
 __device__ __forceinline__ void dn_tile(const uint8_t* __restrict__ Xq, const uint32_t* __restrict__ T0,
                                         const int* rows_sh, int tile_cnt, int e, int K, int D, int cb,
-                                        const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, uint8_t* smem,
-                                        const uint8_t (*sc_sh)[16]) {
+                                        const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y,
+                                        int y_stride, int y_cb, uint8_t* smem, const uint8_t (*sc_sh)[16]) {
     constexpr int TNW = 8, TMT = 2, TNB = 2 * NBF_STEP, TPH = 16, TBK = 32, TSTAGES = 3;
     constexpr int TW = tile_words<K2>(), PIECES = TW / 4;
     constexpr int TXS = TBK + 16;
@@ -599,6 +599,7 @@ __device__ __forceinline__ void dn_tile(const uint8_t* __restrict__ Xq, const ui
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk) {
                 const int n = cb * 256 + blk * 128 + 4 * lane;
+                const int yn = y_cb * 256 + blk * 128 + 4 * lane;
                 float v[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] = Ed[static_cast<size_t>(i) * 260 + blk * 128 + 4 * lane + j];
@@ -612,7 +613,7 @@ __device__ __forceinline__ void dn_tile(const uint8_t* __restrict__ Xq, const ui
                 uint2 packed;
                 packed.x = *reinterpret_cast<const uint32_t*>(&b0);
                 packed.y = *reinterpret_cast<const uint32_t*>(&b1);
-                *reinterpret_cast<uint2*>(y + static_cast<size_t>(p) * D + n) = packed;
+                *reinterpret_cast<uint2*>(y + static_cast<size_t>(p) * y_stride + yn) = packed;
             }
         }
     }
@@ -651,17 +652,64 @@ __device__ __forceinline__ void dn_dispatch(const uint8_t* __restrict__ Xq, cons
             __syncthreads();
             const int nblocks = (tile_cnt + 15) >> 4;
             switch (nblocks) {
-                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, smem, sc_sh); break;
-                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, smem, sc_sh); break;
-                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, smem, sc_sh); break;
-                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, smem, sc_sh); break;
-                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, smem, sc_sh); break;
+                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
             }
         }
         if constexpr (DO_FUSE) {
             for (int base_j = 0; base_j < tile_cnt; base_j += 64) {
                 const int sub_cnt = (tile_cnt - base_j) < 64 ? (tile_cnt - base_j) : 64;
                 down_fuse_arrive(f, y, D, rows_sh + base_j, sub_cnt, cb, threadIdx.x >> 5, threadIdx.x & 31);
+            }
+        }
+    }
+}
+
+// Band-major persistent M-loop EXL3 down dispatch (Wave 3B Leap #2): computes `band_cbs` consecutive 256-col
+// blocks starting at `cb_start` into compact `y_band[pair, local_cb * 256]` (stride = band_cbs * 256),
+// shrinking sc.y by 3x (192 MiB vs 576 MiB @ 8K) and pipelining band combine+RS behind the next band's down.
+template <int K2>
+__device__ __forceinline__ void dn_band_dispatch(const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc,
+                                                 const uint64_t* __restrict__ Td, const int* __restrict__ items,
+                                                 const int* __restrict__ counts, const int* __restrict__ members,
+                                                 const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y,
+                                                 int K, int D, int skip, int cb_start, int band_cbs) {
+    __shared__ __align__(16) uint8_t smem[down_smem_bytes<K2, PERSIST_NBF>()];
+    __shared__ int rows_sh[PERSIST_BM_STEP];
+    __shared__ uint8_t sc_sh[PERSIST_BM_STEP][16];
+    const int local_cb = static_cast<int>(blockIdx.x) % band_cbs;
+    const int item = static_cast<int>(blockIdx.x) / band_cbs;
+    if (item >= counts[0]) return;
+    const int cb = cb_start + local_cb;
+    const int y_stride = band_cbs * 256;
+    const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
+    const int ng = K >> 7;
+    const uint32_t* T0 = e != skip ? reinterpret_cast<const uint32_t*>(Td[e]) : nullptr;
+    for (int m_base = 0; m_base < cnt; m_base += PERSIST_BM_STEP) {
+        if (m_base > 0) __syncthreads();
+        const int rem = cnt - m_base;
+        const int tile_cnt = rem < PERSIST_BM_STEP ? rem : PERSIST_BM_STEP;
+        if (threadIdx.x < PERSIST_BM_STEP) {
+            rows_sh[threadIdx.x] = static_cast<int>(threadIdx.x) < tile_cnt ? members[first + m_base + threadIdx.x] : -1;
+        }
+        __syncthreads();
+        if (e != skip) {
+            for (int idx = threadIdx.x; idx < PERSIST_BM_STEP * ng; idx += 256) {
+                const int i = idx / ng, g = idx % ng;
+                const int r = rows_sh[i];
+                sc_sh[i][g] = r >= 0 ? Xsc[static_cast<size_t>(r) * ng + g] : 127u;
+            }
+            __syncthreads();
+            const int nblocks = (tile_cnt + 15) >> 4;
+            switch (nblocks) {
+                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
             }
         }
     }
@@ -815,6 +863,94 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_slots_combine_bf16(
     }
 }
 
+// Band-wise uint4 BF16 slot combine (FUSE_SLOTS=8, 0-ULP identical to tf_exl3_slots_combine_bf16) writing DIRECTLY
+// into RoCE send[slot] in 4-rank per-slice +3-row causal halo quarter layout (`[4][q_tot_ext][sub_cbs * 256]`),
+// eliminating intermediate b.moe write + RoCE stage copy (-28.8 ms/48L @ 8K).
+// Launch with blockDim.x = 192 (6 warps = exact multiple of sub_cbs in {1, 2, 3, 6}, zero idle warps).
+extern "C" __global__ void __launch_bounds__(192) tf_exl3_combine_band_bf16_sp_direct(
+    const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts, char* __restrict__ roce_send,
+    long long slot_bytes, const uint32_t* __restrict__ counters, int y_stride, int y_col0, int sub_cbs,
+    int n_rows, int q_tot_ext) {
+    uint32_t poison;
+    asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(poison) : "l"(counters + 1));
+    if (poison != 0u) return;
+    uint32_t prev_seq;
+    asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(prev_seq) : "l"(counters + 0));
+    const uint32_t seq = (prev_seq + 1u == 0u) ? 1u : (prev_seq + 1u);
+    const uint32_t slot = seq & 3u;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nwarps = blockDim.x >> 5;
+    const int rows_per_cta = sub_cbs <= nwarps ? (nwarps / sub_cbs) : 1;
+    const int r_in_cta = sub_cbs <= nwarps ? (warp / sub_cbs) : 0;
+    if (r_in_cta >= rows_per_cta) return;
+    const int r = static_cast<int>(blockIdx.x) * rows_per_cta + r_in_cta;
+    if (r >= n_rows) return;
+    const int w_in_row = sub_cbs <= nwarps ? (warp % sub_cbs) : warp;
+    const int w_stride = sub_cbs <= nwarps ? sub_cbs : nwarps;
+
+    const int D_sub = sub_cbs * 256;
+    const int sl = r >> 11;
+    const int r0_sl = sl << 11;
+    const int rem = n_rows - r0_sl;
+    const int m_sl = rem < 2048 ? rem : 2048;
+    const int q_sl = m_sl >> 2;
+    const int loc = r - r0_sl;
+    const int own_r = loc / q_sl;
+    const int off_in_q = loc - own_r * q_sl;
+    const int sl_q_base = sl * 515;
+    const size_t q_elems = static_cast<size_t>(q_tot_ext) * D_sub;
+
+    __nv_bfloat16* send_slot = reinterpret_cast<__nv_bfloat16*>(roce_send + static_cast<long long>(slot) * slot_bytes);
+    __nv_bfloat16* own_dst = send_slot + static_cast<size_t>(own_r) * q_elems +
+                             static_cast<size_t>(sl_q_base + 3 + off_in_q) * D_sub;
+    const bool is_halo = (off_in_q >= q_sl - 3);
+    const int next_r = (own_r + 1) & 3;
+    const int halo_row = sl_q_base + (off_in_q - (q_sl - 3));
+    __nv_bfloat16* halo_dst = is_halo
+        ? (send_slot + static_cast<size_t>(next_r) * q_elems + static_cast<size_t>(halo_row) * D_sub)
+        : nullptr;
+
+    const __nv_bfloat16* yr = y + static_cast<size_t>(r) * tf_exl3_mxfp8::FUSE_SLOTS * y_stride + y_col0;
+    const float* w = wts + static_cast<size_t>(r) * tf_exl3_mxfp8::FUSE_SLOTS;
+    float wf[tf_exl3_mxfp8::FUSE_SLOTS];
+#pragma unroll
+    for (int q = 0; q < tf_exl3_mxfp8::FUSE_SLOTS; ++q) wf[q] = w[q];
+
+    for (int cb_i = w_in_row; cb_i < sub_cbs; cb_i += w_stride) {
+        const int col = cb_i * 256 + lane * 8;
+        float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int q = 0; q < tf_exl3_mxfp8::FUSE_SLOTS; ++q) {
+            const uint4 u = *reinterpret_cast<const uint4*>(yr + static_cast<size_t>(q) * y_stride + col);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+            a[0] = fmaf(wf[q], f0.x, a[0]);
+            a[1] = fmaf(wf[q], f0.y, a[1]);
+            a[2] = fmaf(wf[q], f1.x, a[2]);
+            a[3] = fmaf(wf[q], f1.y, a[3]);
+            a[4] = fmaf(wf[q], f2.x, a[4]);
+            a[5] = fmaf(wf[q], f2.y, a[5]);
+            a[6] = fmaf(wf[q], f3.x, a[6]);
+            a[7] = fmaf(wf[q], f3.y, a[7]);
+        }
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a[0], a[1]);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(a[2], a[3]);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(a[4], a[5]);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(a[6], a[7]);
+        uint4 packed;
+        packed.x = *reinterpret_cast<const uint32_t*>(&b0);
+        packed.y = *reinterpret_cast<const uint32_t*>(&b1);
+        packed.z = *reinterpret_cast<const uint32_t*>(&b2);
+        packed.w = *reinterpret_cast<const uint32_t*>(&b3);
+        *reinterpret_cast<uint4*>(own_dst + col) = packed;
+        if (is_halo) *reinterpret_cast<uint4*>(halo_dst + col) = packed;
+    }
+}
+
 #define TF_EXL3_MXFP8_DN(K2_)                                                                                      \
     extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_mxfp8_k##K2_##_fuse(                  \
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
@@ -829,6 +965,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_slots_combine_bf16(
         const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int skip,                     \
         const tf_exl3_mxfp8::DownFuse f) {                                                                         \
         tf_exl3_mxfp8::dn_dispatch<K2_, false>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f);      \
+    }                                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_band_k##K2_##_compact(                \
+        const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,            \
+        const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int skip,                     \
+        int cb_start, int band_cbs) {                                                                              \
+        tf_exl3_mxfp8::dn_band_dispatch<K2_>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip,            \
+                                             cb_start, band_cbs);                                                  \
     }
 
 #define TF_EXL3_MXFP8_GU(K2_, MIN_CTA_)                                                                            \
