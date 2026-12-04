@@ -347,13 +347,15 @@ test "GLM FP8 KV: the glue resolves the paged symbols and opts their chunks into
     d.api.cuModuleGetFunction = Res.function;
     d.api.cuFuncSetAttribute = Res.attr;
     const ks = try glue.Kernels.load(.{ .d = &d, .handle = null });
-    inline for (.{ .{ "tf_glm_lat_write_fp8_paged", 0 }, .{ "tf_glm_chunks_16_fp8_paged", glue.chunksSmem(16) }, .{ "tf_glm_chunks_32_fp8_paged", glue.chunksSmem(32) } }) |e| {
+    inline for (.{ .{ "tf_glm_lat_write_fp8_paged", 0 }, .{ "tf_glm_chunks_16_fp8_paged", glue.chunksSmem(16) }, .{ "tf_glm_chunks_32_fp8_paged", glue.chunksSmem(32) }, .{ "tf_glm_mla_prefill_exact_fp8_paged", glue.mla_prefill_fp8_smem } }) |e| {
         const h = Res.handleOf(e[0]) orelse return error.SymbolNotResolved;
         if (e[1] == 0) try t.expect(Res.bytesOn(h) == null) else try t.expectEqual(@as(?c_int, @intCast(e[1])), Res.bytesOn(h));
     }
     try t.expectEqual(Res.handleOf("tf_glm_lat_write_fp8_paged").?, kid(ks.lat_write_fp8_paged));
     try t.expectEqual(Res.handleOf("tf_glm_chunks_16_fp8_paged").?, kid(ks.chunks_16_fp8_paged));
     try t.expectEqual(Res.handleOf("tf_glm_chunks_32_fp8_paged").?, kid(ks.chunks_32_fp8_paged));
+    try t.expectEqual(Res.handleOf("tf_glm_mla_prefill_exact_fp8_paged").?, kid(ks.mla_prefill_exact_fp8_paged));
+    try t.expectEqual(@as(u32, 84992), glue.mla_prefill_fp8_smem);
     try t.expectEqual(Res.bytesOn(kid(ks.chunks_16_fp8)), Res.bytesOn(kid(ks.chunks_16_fp8_paged)));
     try t.expectEqual(Res.bytesOn(kid(ks.chunks_32_fp8)), Res.bytesOn(kid(ks.chunks_32_fp8_paged)));
 }
@@ -562,4 +564,56 @@ test "GLM shared window: its KDA projection rows have their own room, even when 
     var window = try state.Buffers.init(&d, &w, rows, false, 8256);
     defer window.deinit();
     try t.expect(window.kda.ka - window.kproj < rows * row_bytes); // a lone window's rows stay in the state
+}
+
+test "GLM FP8 KV: prompt fused EXACT-512 MLA dispatches strictly on prompt flag and respects TF_GLM_MLA_FUSED=0" {
+    const glue = @import("cuda_glue.zig");
+    const latent = @import("cuda_latent.zig");
+    var d: cuda.Driver = undefined;
+    var ks: glue.Kernels = undefined;
+    recording(&d, &ks);
+    Rec.arity[kid(ks.mla_prefill_exact_fp8_paged)] = 15;
+    Rec.arity[kid(ks.chunks_16_fp8_paged)] = 16;
+    Rec.arity[kid(ks.chunks_32_fp8_paged)] = 16;
+    Rec.arity[kid(ks.merge)] = 9;
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    const ps: u64 = 11 * 296_960;
+    const paged: latent.Table = .{ .pt = 900, .ps = ps, .page_rows = ps / 1024, .logical = true };
+    const p: latent.Partials = .{ .po = 1000, .pm = 2000, .pl = 3000 };
+    const scale: f32 = 0.0625;
+
+    // Prompt + mla_fused=true: single launch of mla_prefill_exact_fp8_paged (no merge), invariant across row counts (3 and 64)!
+    const prompt_on: glue.Set = .{ .glue = &ks, .prompt = true, .mla_fused = true };
+    for ([_]usize{ 3, 64, 512 }) |rows| {
+        Rec.n = 0;
+        try latent.sparseAttentionFormat(prompt_on, stream, 100, 200, 200 + 262_144, paged, 500, 600, 2051, p, 700, rows, 32, 512, scale);
+        try t.expectEqual(@as(usize, 1), Rec.n);
+        try t.expectEqual(kid(ks.mla_prefill_exact_fp8_paged), Rec.ids[0]);
+        try t.expectEqual([3]u32{ @intCast(rows), 1, 1 }, Rec.grid[0]);
+        try t.expectEqual(@as(u32, 256), Rec.blocks[0]);
+        try t.expectEqual(@as(u32, 84992), Rec.shared[0]);
+        try t.expectEqualSlices(u64, &.{ 100, 200, 200 + 262_144, 0, 500, 600, 1000, 700, rows, 32, 2051 }, Rec.args[0][0..11]);
+        try t.expectEqual(@as(u32, @bitCast(scale)), Rec.word(0, 11));
+        try t.expectEqual(@as(u32, 1), Rec.word(0, 12));
+        try t.expectEqualSlices(u64, &.{ 900, ps }, Rec.args[0][13..15]);
+
+        Rec.n = 0;
+        try latent.attentionFormat(prompt_on, stream, 100, 200, 200 + 262_144, .{ .pt = 900, .ps = ps }, 300, p, 700, 600, rows, 32, 512, 5, scale, 32);
+        try t.expectEqual(@as(usize, 1), Rec.n);
+        try t.expectEqual(kid(ks.mla_prefill_exact_fp8_paged), Rec.ids[0]);
+        try t.expectEqual(@as(u32, 0), Rec.word(0, 12));
+    }
+
+    // TokenUnits check still triggers before any launch on mismatched logical flag
+    Rec.n = 0;
+    try t.expectError(error.TokenUnits, latent.sparseAttentionFormat(prompt_on, stream, 100, 200, 400, .{ .pt = 900, .ps = ps }, 500, 600, 2051, p, 700, 64, 32, 512, scale));
+    try t.expectEqual(@as(usize, 0), Rec.n);
+
+    // Prompt + mla_fused=false (TF_GLM_MLA_FUSED=0): exact fallback to chunks_32_fp8_paged + merge
+    const prompt_off: glue.Set = .{ .glue = &ks, .prompt = true, .mla_fused = false };
+    Rec.n = 0;
+    try latent.sparseAttentionFormat(prompt_off, stream, 100, 200, 200 + 262_144, paged, 500, 600, 2051, p, 700, 64, 32, 512, scale);
+    try t.expectEqual(@as(usize, 2), Rec.n);
+    try t.expectEqual(kid(ks.chunks_32_fp8_paged), Rec.ids[0]);
+    try t.expectEqual(kid(ks.merge), Rec.ids[1]);
 }

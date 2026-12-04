@@ -90,8 +90,20 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
 }
 
 pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+    if (set.prompt and set.mla_fused and scales != 0 and t.pt != 0) {
+        return mlaPrefillExactFp8Paged(set, stream, qa, cache, scales, t, pos, 0, 0, p, out, rows, heads, lw, 0, scale, false);
+    }
     try chunks(set, stream, qa, cache, scales, t, pos, 0, 0, p, rows, heads, lw, nch, 0, scale, hb, false);
     try merge(set, stream, p, out, dummy, rows, heads, lw, nch, false);
+}
+
+/// Bit-exact pipelined non-split-K FP8 paged MLA prefill (reuses slice 0 of p.po for 512-key chunk fold).
+fn mlaPrefillExactFp8Paged(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, out: u64, rows: usize, heads: usize, lw: usize, w: usize, scale: f32, sparse: bool) !void {
+    if (lw != 512) return error.LatentShape;
+    if (sparse and t.pt != 0 and !t.logical) return error.TokenUnits;
+    var a: cuda.Args = .{};
+    inline for (.{ qa, cache, scales, pos, tokens, counts, p.po, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.mla_prefill_exact_fp8_paged, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, heads_tile_wide) }, .block = .{ .x = 256 }, .shared = glue.mla_prefill_fp8_smem }, stream, &a);
 }
 
 /// latent._dense_chunks (sparse false: keys through pos + r) and _sparse_chunks (row r's `counts` tokens of `tokens`).
@@ -126,6 +138,9 @@ pub fn sparseAttention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, 
 }
 
 pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, tokens: u64, counts: u64, w: usize, p: Partials, out: u64, rows: usize, heads: usize, lw: usize, scale: f32) !void {
+    if (set.prompt and set.mla_fused and scales != 0 and t.pt != 0) {
+        return mlaPrefillExactFp8Paged(set, stream, qa, cache, scales, t, 0, tokens, counts, p, out, rows, heads, lw, w, scale, true);
+    }
     const nch = chunksFor(w);
     try chunks(set, stream, qa, cache, scales, t, 0, tokens, counts, p, rows, heads, lw, nch, w, scale, headBlock(rows), true);
     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);

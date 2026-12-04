@@ -13,6 +13,7 @@ pub const Set = struct {
     mm: ?*const mm_mod.Kernels = null,
     packs: ?*const mm_mod.Packed = null,
     prompt: bool = false,
+    mla_fused: bool = true,
     linear: cuda.qlinear.Linear = .{},
     copy_rows: ?cuda.Function = null,
     /// A decode window's DSA select on many CTAs (cuda_sparse.decodeSelect; TF_GLM_DSEL, default on).
@@ -73,6 +74,7 @@ pub const Kernels = struct {
     chunks_32_fp8: cuda.Function,
     chunks_16_fp8_paged: cuda.Function,
     chunks_32_fp8_paged: cuda.Function,
+    mla_prefill_exact_fp8_paged: cuda.Function,
     merge: cuda.Function,
     scores: cuda.Function,
 
@@ -87,6 +89,7 @@ pub const Kernels = struct {
         try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
         try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmem(16));
         try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmem(32));
+        try k.mla_prefill_exact_fp8_paged.allowDynamicShared(mla_prefill_fp8_smem);
         return k;
     }
 };
@@ -175,6 +178,8 @@ pub const bmm_tile1_smem = [2]u32{ 3 * (128 + 128) * 32 * 2, 128 * (128 + 4) * 4
 pub fn chunksSmem(comptime hb: u32) u32 {
     return (hb * 512 + 2 * 32 * 512 + hb * 32) * 2 + (hb * 4 + 2 * hb) * 4;
 }
+/// glm_glue_attn.cuh's prefill_fp8_smem<32>(): 84,992 B (16,384 B below GB10's 101,376 B opt-in cap).
+pub const mla_prefill_fp8_smem: u32 = (32 * 512 + 32 * 512 + 32 * 32) * 2 + (32 * 512) + (32 * 4 + 2 * 32 + 2 * 32) * 4;
 
 /// K slices of the router's dot (glue.ROUTER_KS): fixed by the shape, as the sliced and the single pass differ in bits.
 pub const router_ks = 8;
