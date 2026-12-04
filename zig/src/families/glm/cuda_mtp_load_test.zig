@@ -95,7 +95,7 @@ test "MTP widened head and quantizer scratch drain before free on launch, wait, 
         var d = Fake.driver();
         const f: cuda.Function = .{ .d = &d, .handle = null };
         const qk: quant.Kernels = .{ .amax = f, .nvfp4 = f, .q4 = f };
-        const tk: q4.Kernels = .{ .group = f, .pack_dense = f, .transpose = f, .gb10 = false };
+        const tk: q4.Kernels = .{ .group = @splat(f), .group_f32 = @splat(f), .pack_dense = f, .transpose = f, .gb10 = false };
         var fail = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
         const allocator = if (phase == 3) fail.allocator() else gpa;
         var share: @import("cuda_shard.zig").Share = undefined;

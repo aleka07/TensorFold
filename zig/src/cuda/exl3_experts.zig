@@ -106,12 +106,59 @@ pub fn scratch(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
     return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = y, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
 }
 
+/// Whether the grouped decode path rotates each BF16 token row once into `xg` and indexes `r / slots` in gate/up.
+pub fn sharedRotate(l: Layer, x_dtype: DType) bool {
+    return l.shared_input and x_dtype == .bf16 and l.codebook == .mcg;
+}
+
+/// The byte size of scratch buffers for `runSlotsInto` (BF16 input, caller owns `out_y`, `shx` rotates once a row).
+pub fn scratchSlotsBytes(l: Layer, rows: usize, slots: usize) !usize {
+    const g_sk = try plan(l.dims, l.width, true);
+    const d_sk = try plan(l.width, l.dims, false);
+    const p = rows * slots;
+    const maxu = @min(p, l.experts);
+    const shx = sharedRotate(l, .bf16);
+    const rot = align256((if (shx) rows else p) * l.dims * 2);
+    return rot + (if (shx) 0 else rot) + align256(p * l.width * 2) +
+        align256(@max(2 * g_sk * l.width, d_sk * l.dims) * p * 4) +
+        align256(maxu * 4) + 256 + align256(maxu * rows * 4);
+}
+
+/// The pointers into one allocation of `scratchSlotsBytes()` for `runSlotsInto` (`y` is caller-owned).
+pub fn scratchSlots(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
+    const p = rows * slots;
+    const g_sk = try plan(l.dims, l.width, true);
+    const d_sk = try plan(l.width, l.dims, false);
+    const maxu = @min(p, l.experts);
+    const shx = sharedRotate(l, .bf16);
+    const rot = (if (shx) rows else p) * l.dims * 2;
+    var at = base;
+    const take = struct {
+        fn f(a: *u64, bytes: usize) u64 {
+            const r = a.*;
+            a.* = r + align256(bytes);
+            return r;
+        }
+    }.f;
+    const xg = take(&at, rot);
+    const xu = if (shx) xg else take(&at, rot);
+    const xd = take(&at, p * l.width * 2);
+    const z = take(&at, @max(2 * g_sk * l.width, d_sk * l.dims) * p * 4);
+    const ids = take(&at, maxu * 4);
+    const count = take(&at, 4);
+    const members = take(&at, maxu * rows * 4);
+    return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = 0, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
+}
+
 /// The loaded kernels.
 pub const Experts = struct {
     mod: Module,
     group: Function,
     rot_in: Function,
     grouped: [3]Function, // one per codebook
+    grouped_mcg_k8: Function = undefined, // mcg, uniform 4-bit (k2 = 8)
+    grouped_mcg_shx: Function = undefined, // mcg, any width, shared rotated x
+    grouped_mcg_k8_shx: Function = undefined, // mcg, uniform 4-bit, shared rotated x
     gateup: Function,
     down_combine: Function,
     prompt: prompt.Kernels = undefined,
@@ -142,6 +189,9 @@ pub const Experts = struct {
             try e.mod.function("tf_exl3_grouped_1"),
             try e.mod.function("tf_exl3_grouped_2"),
         };
+        e.grouped_mcg_k8 = try e.mod.function("tf_exl3_grouped_1_k8");
+        e.grouped_mcg_shx = try e.mod.function("tf_exl3_grouped_1_shx");
+        e.grouped_mcg_k8_shx = try e.mod.function("tf_exl3_grouped_1_k8_shx");
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
         return e;
@@ -151,13 +201,22 @@ pub const Experts = struct {
         e.mod.unload();
     }
 
-    /// Per-slot FP32 outputs after the same BF16-up contract; the caller owns its routing-weight reduction.
+    /// Per-slot FP32 outputs into `sc.y` after the same BF16-up contract; the caller owns its routing-weight reduction.
     pub fn runSlots(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, dtype: DType, pick: u64, rows: usize, sc: Scratch) !void {
-        try e.run(s, l, x, stride, dtype, pick, 0, rows, 0, sc);
+        try e.runImpl(s, l, x, stride, dtype, pick, 0, rows, 0, sc, sc.y);
+    }
+
+    /// Zero-copy per-slot FP32 outputs directly into caller-owned `out_y` (`[rows, slots, dims]`), skipping slots >= experts.
+    pub fn runSlotsInto(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, dtype: DType, pick: u64, rows: usize, sc: Scratch, out_y: u64) !void {
+        try e.runImpl(s, l, x, stride, dtype, pick, 0, rows, 0, sc, out_y);
     }
 
     /// The routed experts of `rows` rows: group, rotate in, grouped gate/up, SwiGLU, grouped down, wts-weighted sum.
     pub fn run(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !void {
+        try e.runImpl(s, l, x, x_stride, x_dtype, pick, wts, rows, out, sc, sc.y);
+    }
+
+    fn runImpl(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, out_y: u64) !void {
         const d = l.dims;
         const w = l.width;
         const slots = sc.slots;
@@ -170,6 +229,8 @@ pub const Experts = struct {
         const p = rows * slots;
         const maxu = @min(p, l.experts);
         const mt = (rows + 15) / 16;
+        const use_shx = sharedRotate(l, x_dtype);
+        const wk = prompt.widths(l);
         const i32d = struct {
             fn f(v: usize) i32 {
                 return @intCast(v);
@@ -187,23 +248,40 @@ pub const Experts = struct {
         a.add(i32d(rows));
         try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
 
-        var r: launch_.Args = .{};
-        r.add(x);
-        r.add(i32d(x_stride));
-        r.add(@as(i32, @backingInt(x_dtype)));
-        r.add(pick);
-        r.add(l.suh_g);
-        r.add(l.suh_u);
-        r.add(sc.xg);
-        r.add(sc.xu);
-        r.add(i32d(d));
-        r.add(i32d(slots));
-        r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        if (use_shx) {
+            var r: launch_.Args = .{};
+            r.add(x);
+            r.add(i32d(x_stride));
+            r.add(l.suh_g);
+            r.add(sc.xg);
+            r.add(i32d(d));
+            try launch_.launch(e.prompt.rotate, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        } else {
+            var r: launch_.Args = .{};
+            r.add(x);
+            r.add(i32d(x_stride));
+            r.add(@as(i32, @backingInt(x_dtype)));
+            r.add(pick);
+            r.add(l.suh_g);
+            r.add(l.suh_u);
+            r.add(sc.xg);
+            r.add(sc.xu);
+            r.add(i32d(d));
+            r.add(i32d(slots));
+            r.add(i32d(l.experts));
+            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        }
+
+        const gu_fn = if (use_shx)
+            (if (wk.gu == 8) e.grouped_mcg_k8_shx else e.grouped_mcg_shx)
+        else if (l.codebook == .mcg and wk.gu == 8)
+            e.grouped_mcg_k8
+        else
+            e.grouped[@backingInt(l.codebook)];
 
         var g: launch_.Args = .{};
         g.add(sc.xg);
-        g.add(sc.xu);
+        g.add(if (use_shx) sc.xg else sc.xu);
         g.add(l.gate);
         g.add(l.up);
         g.add(l.gate_k2);
@@ -223,7 +301,7 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(@as(i32, 0));
         g.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        try launch_.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -240,6 +318,7 @@ pub const Experts = struct {
         ep.add(l.act_mode);
         try launch_.launch(e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
+        const dn_fn = if (l.codebook == .mcg and wk.d == 8) e.grouped_mcg_k8 else e.grouped[@backingInt(l.codebook)];
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
         dn.add(sc.xd);
@@ -262,13 +341,13 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(@as(i32, 0));
         dn.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        try launch_.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
         cb.add(pick);
         cb.add(l.svh_d);
-        cb.add(sc.y);
+        cb.add(out_y);
         cb.add(wts);
         cb.add(out);
         cb.add(i32d(p));
@@ -320,4 +399,12 @@ test "the scratch layout is 256-aligned and covered by scratchBytes" {
     try std.testing.expectEqual(@as(u64, 0), sc.count % 256);
     try std.testing.expectEqual(@as(u64, 0), sc.members % 256);
     try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + bytes), sc.members + @as(usize, 9) * 64 * 4);
+    var shx_l = l;
+    shx_l.codebook = .mcg;
+    shx_l.shared_input = true;
+    const sb = try scratchSlotsBytes(shx_l, 32, 9);
+    const scs = try scratchSlots(@intFromPtr(&buf), shx_l, 32, 9);
+    try std.testing.expectEqual(scs.xg, scs.xu);
+    try std.testing.expectEqual(@as(u64, 0), scs.y);
+    try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + sb), scs.members + align256(@as(usize, 9) * 32 * 4));
 }

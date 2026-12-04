@@ -343,13 +343,13 @@ test "GLM EXL3: scratch covers the path each layer takes: the prompt kernels' wh
         for ([_]x3.Experts{ four, mixed, any }) |w| for ([_]bool{ false, true }) |prefill| {
             const l = x3.layer(w, cuda.grouped.max_experts, dims, width, 0);
             const prompt = prefill and common.prompt.eligible(l);
-            const need = if (prompt) try common.prompt.bytes(l, @min(rows, x3.prompt_rows), x3.top_k + 1) else x3.picksBytes(rows) + try common.scratchBytes(l, n, x3.top_k);
+            const need = if (prompt) try common.prompt.bytes(l, @min(rows, x3.prompt_rows), x3.top_k + 1) else try common.scratchSlotsBytes(l, n, x3.top_k + 1);
             try testing.expectEqual(need, x3.scratchFor(rows, dims, width, prefill, w)[0]);
         };
-        // a 4-bit layer's scratch is upstream's: the prompt kernels' (one rotation a row), or picks + the grouped path's
+        // a 4-bit layer's scratch covers prompt (one rotation a row) or zero-copy slots=9 grouped decode
         const upstream: common.Layer = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = cuda.grouped.max_experts, .dims = dims, .width = width, .codebook = .mcg, .act_mode = 0, .uniform_k2 = 8, .shared_input = true };
         try testing.expectEqual(try common.prompt.bytes(upstream, @min(rows, x3.prompt_rows), x3.top_k + 1), x3.scratchFor(rows, dims, width, true, four)[0]);
-        try testing.expectEqual(x3.picksBytes(rows) + try common.scratchBytes(upstream, n, x3.top_k), x3.scratchFor(rows, dims, width, false, four)[0]);
+        try testing.expectEqual(try common.scratchSlotsBytes(upstream, n, x3.top_k + 1), x3.scratchFor(rows, dims, width, false, four)[0]);
         for ([_]bool{ false, true }) |prefill| try testing.expectEqual(x3.scratchFor(rows, dims, width, prefill, four), x3.scratchBytes(rows, dims, width, prefill, true));
         // buffers for every layer take the largest: a 4-bit layer's prompt arena grows to the mixed layer's grouped one
         var most: [4]usize = @splat(4);

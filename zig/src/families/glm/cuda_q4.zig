@@ -3,9 +3,21 @@
 const std = @import("std");
 const cuda = @import("cuda");
 
-/// qmm_group.cu's tile-2 instantiation (LaneTile<64, 16, 64, 1, 4, 8>, bf16 out), as zig/kernels/cuda exports it.
-const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
-const group_smem: u32 = 35328; // LaneTile<64, 16, 64, 1, 4, 8>::SMEM
+/// qmm_group.cu's affine 4-bit instantiations (LaneTile<64, BM, 64, 1, 4, STAGES>, bf16 / fp32 out).
+const group_symbols = [4][:0]const u8{
+    "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+    "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+    "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+    "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+};
+const group_f32_symbols = [4][:0]const u8{
+    "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+    "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+    "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+    "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
+};
+pub const row_tiles = [4]usize{ 16, 32, 64, 128 };
+pub const group_smems = [4]u32{ 35328, 32640, 43008, 57600 }; // LaneTile<64, BM, 64, 1, 4, STAGES>::SMEM
 
 /// qmm_group.cu's Part and Parts, passed by value: four projections at most, one used here.
 const Part = extern struct { w: u64, scales: u64, biases: u64, out: u64, n: c_int, npad: c_int, sk: c_int, tiles: c_int, first: c_int };
@@ -19,23 +31,38 @@ comptime {
 pub const Q4 = struct { w: u64, s: u64, b: u64, n: usize, k: usize, npad: usize };
 
 pub const Kernels = struct {
-    group: cuda.Function,
+    group: [4]cuda.Function,
+    group_f32: [4]cuda.Function,
     pack_dense: cuda.Function,
     transpose: cuda.Function,
     gb10: bool, // qmm_group_cuda's programmatic dependent launch: on for GB10 (sm_121)
 
     /// From the qmm_group and affine4_pack modules.
     pub fn load(group: cuda.Module, ops: cuda.Module, ctx: *const cuda.Context) !Kernels {
-        const k: Kernels = .{
-            .group = try group.function(group_symbol),
+        var k: Kernels = .{
+            .group = undefined,
+            .group_f32 = undefined,
             .pack_dense = try ops.function("tf_pack_dense"),
             .transpose = try ops.function("tf_transpose_pad16"),
             .gb10 = try ctx.attribute(.compute_capability_major) == 12 and try ctx.attribute(.compute_capability_minor) == 1,
         };
-        try k.group.allowDynamicShared(group_smem);
+        for (group_symbols, group_f32_symbols, group_smems, 0..) |sym, f32_sym, smem, i| {
+            k.group[i] = try group.function(sym);
+            try k.group[i].allowDynamicShared(smem);
+            k.group_f32[i] = try group.function(f32_sym);
+            try k.group_f32[i].allowDynamicShared(smem);
+        }
         return k;
     }
 };
+
+/// Row-tile index in `row_tiles` (`16, 32, 64, 128`) for `rows`: single pass up to 128, 128-row tiles above.
+pub fn rowBucket(rows: usize) usize {
+    if (rows <= 16) return 0;
+    if (rows <= 32) return 1;
+    if (rows <= 64) return 2;
+    return 3;
+}
 
 pub fn npadOf(n: usize) usize {
     return (n + 127) / 128 * 128;
@@ -76,15 +103,22 @@ pub fn pack(ks: *const Kernels, stream: cuda.Stream, words: u64, scales: u64, bi
     }
 }
 
-/// qmm.matmul of a Q4 (tile 2, up to 16 rows): x bf16 (`ldx` apart), group sums xs fp32 [rows][k/64] -> out bf16.
+/// qmm.matmul of a Q4 (bf16 out): x bf16 (`ldx` apart), group sums xs fp32 [rows][k/64] -> out bf16.
 pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u64, q: Q4, out: u64, rows: usize) !void {
-    if (rows == 0 or rows > 16) return error.WindowTooWide;
+    return matmulWide(ks, stream, x, ldx, xs, q, out, rows, false);
+}
+
+/// Multi-row single-pass affine 4-bit matmul (`BM` 16/32/64/128, `wide`: fp32 out else bf16) in the same K/slice order.
+pub fn matmulWide(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u64, q: Q4, out: u64, rows: usize, wide: bool) !void {
+    if (rows == 0) return error.WindowTooWide;
     const sk = splitK(q.n, q.k);
     const tiles = (q.n + 63) / 64;
+    const b = rowBucket(rows);
+    const bm = row_tiles[b];
     var parts: Parts = std.mem.zeroes(Parts);
     parts.count = 1;
     parts.p[0] = .{ .w = q.w, .scales = q.s, .biases = q.b, .out = out, .n = @intCast(q.n), .npad = @intCast(q.npad), .sk = @intCast(sk), .tiles = @intCast(tiles), .first = 0 };
-    const rows_t = (rows + 15) / 16;
+    const rows_t = (rows + bm - 1) / bm;
     const clusters = rows_t * tiles; // one part: a cluster is the sk K slices of one column tile
     var a: cuda.Args = .{};
     a.add(x);
@@ -94,15 +128,25 @@ pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u
     const cfg: cuda.Config = .{
         .grid = .{ .x = @intCast(clusters * sk) },
         .block = .{ .x = 128 },
-        .shared = group_smem,
+        .shared = group_smems[b],
         .cluster = if (sk > 1) .{ .x = @intCast(sk) } else null,
         .pdl = ks.gb10,
     };
-    try cuda.launch.launch(ks.group, cfg, stream, &a);
+    try cuda.launch.launch(if (wide) ks.group_f32[b] else ks.group[b], cfg, stream, &a);
 }
 
-test "the draft head's shape takes one K slice; npad rounds to 128s" {
+test "the draft head's shape takes one K slice; npad rounds to 128s; row buckets pick BM 16..128" {
     try std.testing.expectEqual(@as(usize, 1), splitK(77440, 4096));
     try std.testing.expectEqual(@as(usize, 77440), npadOf(77440));
     try std.testing.expectEqual(@as(usize, 51712), npadOf(51627));
+    try std.testing.expectEqual(@as(usize, 0), rowBucket(1));
+    try std.testing.expectEqual(@as(usize, 0), rowBucket(8));
+    try std.testing.expectEqual(@as(usize, 0), rowBucket(16));
+    try std.testing.expectEqual(@as(usize, 1), rowBucket(17));
+    try std.testing.expectEqual(@as(usize, 1), rowBucket(32));
+    try std.testing.expectEqual(@as(usize, 2), rowBucket(33));
+    try std.testing.expectEqual(@as(usize, 2), rowBucket(64));
+    try std.testing.expectEqual(@as(usize, 3), rowBucket(65));
+    try std.testing.expectEqual(@as(usize, 3), rowBucket(128));
+    try std.testing.expectEqual(@as(usize, 3), rowBucket(2048));
 }

@@ -29,6 +29,18 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
+extern "C" __global__ void tf_exl3_grouped_1_k8(tf_exl3::GroupedArgs a) {  // mcg, uniform 4-bit (k2 = 8)
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, false>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+extern "C" __global__ void tf_exl3_grouped_1_shx(tf_exl3::GroupedArgs a) {  // mcg, any width, shared rotated x
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 0, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+extern "C" __global__ void tf_exl3_grouped_1_k8_shx(tf_exl3::GroupedArgs a) {  // mcg, uniform 4-bit, shared rotated x
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
 namespace tf_exl3 {
 
 // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
@@ -220,17 +232,24 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
             a.y[(size_t)p * a.d + n + j] = o[j];
         }
+        if (!a.wts) return; // runSlots writes per-slot FP32 outputs directly without reducing them
     } else {
+        if (!a.wts) return; // skip shared/pruned slots without reading or overwriting caller-owned y[p]
+        if (a.wts[r * a.slots + k] == 0.f) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
+            for (int j = 0; j < 4; ++j) o[j] = 0.f;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
+        }
     }
-    if (!a.wts) return; // runSlots reads the same post-rotation per-slot FP32 outputs without reducing them.
     part[k][lane] = make_float4(o[0], o[1], o[2], o[3]);
     __syncthreads();
     if (k != 0) return;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int q = 0; q < a.slots; ++q) {
         const float w = a.wts[r * a.slots + q];
+        if (w == 0.f) continue;
         const float4 u = part[q][lane];
         acc[0] = fmaf(w, u.x, acc[0]);
         acc[1] = fmaf(w, u.y, acc[1]);

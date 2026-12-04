@@ -100,10 +100,7 @@ fn sources(l: weights.Layer, site: Site) Sources {
             },
         },
         .f => switch (l.ffn) {
-            .moe => |m| {
-                s.add(m.router);
-                s.proj(m.shared_gu); // read after the routed experts, which no table holds (the router picks them)
-            },
+            .moe => |m| s.add(m.router),
             .dense => |m| switch (m.w) {
                 .nvfp4 => |x| {
                     s.lane(x.gate);
@@ -339,9 +336,7 @@ test "the table: each site's sources in its matmuls' order, site n from the next
         .{ 0x1000_0000, 1 * MiB }, // layer 0's n: layer 1's qkv scales whole, then its codes' head
         .{ 0x2000_0000, 11 * MiB },
         .{ 0x9000_0000, 12 * MiB }, // layer 0's f: its gate and up's head
-        .{ 0x5000_0000, 2 * MiB }, // layer 1's f: its router, then its shared gate-up's scales and its codes' head
-        .{ 0x8000_0000, 1 * MiB },
-        .{ 0xb000_0000, 9 * MiB },
+        .{ 0x5000_0000, 2 * MiB }, // layer 1's f: its router only (routed experts evict shared_gu before it runs)
         .{ 0x4000_0000, 12 * MiB }, // layer 1's o, KDA's o; its n would be the head's
     };
     try t.expectEqualSlices([2]i64, &want, rows.items);
@@ -350,8 +345,8 @@ test "the table: each site's sources in its matmuls' order, site n from the next
         .{ .at = 2, .rows = 1, .bytes = 12 * MiB },
         .{ .at = 3 }, // DSA: no site o
         .{ .at = 3 },
-        .{ .at = 3, .rows = 3, .bytes = 12 * MiB },
-        .{ .at = 6, .rows = 1, .bytes = 12 * MiB },
+        .{ .at = 3, .rows = 1, .bytes = 2 * MiB },
+        .{ .at = 4, .rows = 1, .bytes = 12 * MiB },
     }, &spans);
     rows.clearRetainingCapacity();
     try t.expect(!try table(t.allocator, bufs[1..], &.{ d, e }, 12 * MiB, &rows, &spans));

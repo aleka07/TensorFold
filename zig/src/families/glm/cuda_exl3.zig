@@ -257,12 +257,12 @@ pub fn picksBytes(rows: usize) usize {
     return std.mem.alignForward(usize, cap * top_k * 4, 256);
 }
 /// The scratch `run` takes on `w`'s experts: the prompt kernels' when `prefill` and they take this layer, else the
-/// grouped path's (a layer the prompt kernels refuse runs its prompt chunks there, in the same arena).
+/// zero-copy `slots = top_k + 1` grouped path's (caller owns `ey`, `shx` rotates each row once).
 pub fn scratchFor(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) [4]usize {
     const l = layer(w, cuda.grouped.max_experts, dims, width, 0);
     if (prefill and common.prompt.eligible(l)) return .{ common.prompt.bytes(l, @min(rows, prompt_rows), top_k + 1) catch unreachable, 4, 4, 4 };
     const n: usize = @min(rows, chunk_rows);
-    return .{ picksBytes(rows) + (common.scratchBytes(l, n, top_k) catch unreachable), 4, 4, 4 };
+    return .{ common.scratchSlotsBytes(l, n, top_k + 1) catch unreachable, 4, 4, 4 };
 }
 /// `scratchFor` a 4-bit layer (every projection 8 half-bits), `shx` its shared rotation.
 pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx: bool) [4]usize {
@@ -271,11 +271,6 @@ pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx: 
 /// `most` raised to `w`'s scratch, entry by entry: buffers every layer's experts run in take the largest.
 pub fn mostScratch(most: *[4]usize, rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) void {
     for (most, scratchFor(rows, dims, width, prefill, w)) |*m, v| m.* = @max(m.*, v);
-}
-/// `height` rows of `width` bytes, `spitch` apart at `src`, to `dpitch` apart at `dst`, in one call.
-fn copyRows(stream: cuda.Stream, dst: u64, dpitch: usize, src: u64, spitch: usize, width: usize, height: usize, what: []const u8) !void {
-    const m: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = spitch, .dst = dst, .dst_pitch = dpitch, .width = width, .height = height };
-    try stream.d.check(stream.d.api.cuMemcpy2DAsync_v2(&m, stream.handle), what);
 }
 pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
     _ = xd;
@@ -291,22 +286,17 @@ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w
         }
         return;
     }
-    return compact(k, stream, w, sc, x, x_stride, picks, slots, rows, count, dims, width, limit, ey);
+    return groupedDirect(k, stream, l, sc, x, x_stride, picks, slots, rows, dims, ey);
 }
 
-/// Compact routed picks and output for decode or prompt layers without the whole-pass kernel.
-fn compact(k: *const Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, ey: u64) !void {
-    const l = layer(w, count, dims, width, limit);
+/// Zero-copy grouped decode (or non-prompt fallback): runs directly on `slots = top_k + 1` picks and writes straight to `ey`.
+fn groupedDirect(k: *const Kernels, stream: cuda.Stream, l: common.Layer, sc: Scratch, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, dims: usize, ey: u64) !void {
     const cap: usize = @min(rows, chunk_rows);
-    const arena = sc.picks + picksBytes(rows);
+    const scratch = try common.scratchSlots(sc.picks, l, cap, slots);
     var at: usize = 0;
     while (at < rows) : (at += chunk_rows) {
         const n: usize = @min(chunk_rows, rows - at);
-        try copyRows(stream, sc.picks, top_k * 4, picks + at * slots * 4, slots * 4, top_k * 4, n, "EXL3 compact route rows");
-        const scratch = try common.scratch(arena, l, cap, top_k);
-        try k.runSlots(stream, l, x + at * x_stride * 2, x_stride, .bf16, sc.picks, n, scratch);
-        const output = scratch.y;
-        try copyRows(stream, ey + at * slots * dims * 4, slots * dims * 4, output, top_k * dims * 4, top_k * dims * 4, n, "EXL3 routed output slots");
+        try k.runSlotsInto(stream, l, x + at * x_stride * 2, x_stride, .bf16, picks + at * slots * 4, n, scratch, ey + at * slots * dims * 4);
     }
 }
 

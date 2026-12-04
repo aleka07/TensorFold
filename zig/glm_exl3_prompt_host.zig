@@ -10,6 +10,13 @@ const Record = struct {
     var up: usize = 0;
     var down: usize = 0;
     var decode: usize = 0;
+    var rot_shared: usize = 0;
+    var rot_full: usize = 0;
+    var grouped_k8: usize = 0;
+    var grouped_k8_shx: usize = 0;
+    var decode_outputs: [16]u64 = undefined;
+    var decode_slots: [16]i32 = undefined;
+    var decode_combines: usize = 0;
     var pairs: [16]i32 = undefined;
     var experts: [16]i32 = undefined;
     var divisor: [16]i32 = undefined;
@@ -22,6 +29,11 @@ const Record = struct {
         up = 0;
         down = 0;
         decode = 0;
+        rot_shared = 0;
+        rot_full = 0;
+        grouped_k8 = 0;
+        grouped_k8_shx = 0;
+        decode_combines = 0;
         routes = 0;
     }
     fn arg(comptime T: type, args: ?[*]?*anyopaque, index: usize) T {
@@ -38,6 +50,8 @@ const Record = struct {
                 experts[routes] = arg(i32, args, 2);
                 routes += 1;
             },
+            5 => rot_full += 1,
+            6 => rot_shared += 1,
             7 => {
                 divisor[up] = arg(i32, args, 13);
                 up += 1;
@@ -48,6 +62,13 @@ const Record = struct {
                 down += 1;
             },
             9 => decode += 1,
+            14 => {
+                decode_outputs[decode_combines] = arg(u64, args, 3);
+                decode_slots[decode_combines] = arg(i32, args, 10);
+                decode_combines += 1;
+            },
+            23 => grouped_k8 += 1,
+            25 => grouped_k8_shx += 1,
             else => {},
         }
         return 0;
@@ -65,6 +86,9 @@ fn run(rows: usize, prompt: bool, shared: bool, count: usize) !void {
     var k: glm.exl3.Kernels = undefined;
     inline for (.{ "group", "rot_in", "gateup", "down_combine" }, .{ 9, 5, 13, 14 }) |field, id| @field(k, field) = Record.function(&d, id);
     k.grouped = .{ Record.function(&d, 10), Record.function(&d, 11), Record.function(&d, 12) };
+    k.grouped_mcg_k8 = Record.function(&d, 23);
+    k.grouped_mcg_shx = Record.function(&d, 24);
+    k.grouped_mcg_k8_shx = Record.function(&d, 25);
     k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22) };
     var ek: glm.experts.Kernels = undefined;
     inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
@@ -94,12 +118,28 @@ test "GLM EXL3 prompt: a whole pass makes one expert call and no 2D copies" {
     };
 }
 
-test "GLM EXL3 prompt: decode retains compact 1024-row calls" {
-    try run(2048, false, false, 288);
-    try t.expectEqual(@as(usize, 4), Record.copies);
+test "GLM EXL3 prompt: decode runs zero-copy slots=9 directly into ey with specialized k8 and shx kernels" {
+    try run(2048, false, true, 288);
+    try t.expectEqual(@as(usize, 0), Record.copies);
     try t.expectEqual(@as(usize, 2), Record.decode);
+    try t.expectEqual(@as(usize, 2), Record.rot_shared);
+    try t.expectEqual(@as(usize, 0), Record.rot_full);
+    try t.expectEqual(@as(usize, 2), Record.grouped_k8_shx);
+    try t.expectEqual(@as(usize, 2), Record.grouped_k8);
+    try t.expectEqual(@as(usize, 2), Record.decode_combines);
+    try t.expectEqual(@as(i32, 9), Record.decode_slots[0]);
+    try t.expectEqual(@as(u64, 0x400000000), Record.decode_outputs[0]);
+    try t.expectEqual(@as(u64, 0x400000000 + 1024 * 9 * 512 * 4), Record.decode_outputs[1]);
     try t.expectEqual(@as(usize, 0), Record.up);
     try t.expectEqual(@as(usize, 0), Record.down);
+
+    try run(2048, false, false, 288);
+    try t.expectEqual(@as(usize, 0), Record.copies);
+    try t.expectEqual(@as(usize, 2), Record.decode);
+    try t.expectEqual(@as(usize, 0), Record.rot_shared);
+    try t.expectEqual(@as(usize, 2), Record.rot_full);
+    try t.expectEqual(@as(usize, 0), Record.grouped_k8_shx);
+    try t.expectEqual(@as(usize, 4), Record.grouped_k8);
 }
 
 test "GLM EXL3 prompt: the direct shared-id route refuses an overflowing expert table before launch" {
