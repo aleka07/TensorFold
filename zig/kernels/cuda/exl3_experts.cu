@@ -372,9 +372,12 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
                 fwht128(v, lane);
-                float* o = y + (size_t)p * D + n;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+                const half* sh = svh_d + (size_t)e * D + n;
+                *reinterpret_cast<float4*>(y + (size_t)p * D + n) = make_float4(
+                    v[0] * HAD_SCALE * __half2float(sh[0]),
+                    v[1] * HAD_SCALE * __half2float(sh[1]),
+                    v[2] * HAD_SCALE * __half2float(sh[2]),
+                    v[3] * HAD_SCALE * __half2float(sh[3]));
             }
         }
     }

@@ -38,6 +38,7 @@ pub const Kernels = struct {
     hc_post: cuda.Function,
     combine: cuda.Function,
     combine_bf16_shared: cuda.Function,
+    combine_f32_shared: cuda.Function,
     slice_sum: cuda.Function,
     top1: cuda.Function,
     top1_sums: cuda.Function,
@@ -230,6 +231,16 @@ pub fn combineBf16Shared(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u6
     var a: cuda.Args = .{};
     inline for (.{ y, sy, wts, out, i64of(d), cint(slots), cint(top_k) }) |v| a.add(v);
     try rows8Launch(set.glue.combine_bf16_shared, stream, &a, rows, d, .{ y, sy, out });
+}
+
+/// W3-2 (L3a-Exact) bit-exact FP32 combine: sums routed FP32 slots 0..(top_k-1) from `y` (streaming `__ldcs`) with
+/// FP32 shared `sy` directly, eliminating `tf_glm_put_slot` while preserving exact ascending FP32 FMA order.
+pub fn combineF32Shared(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize, top_k: usize) !void {
+    if (d % 4 != 0) return error.WidthNotEights;
+    inline for (.{ y, sy, out }) |p| if (p % 16 != 0) return error.RowsUnaligned;
+    var a: cuda.Args = .{};
+    inline for (.{ y, sy, wts, out, i64of(d), cint(slots), cint(top_k) }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.combine_f32_shared, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(d, 1024) }, .block = .{ .x = 256 } }, stream, &a);
 }
 
 /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.

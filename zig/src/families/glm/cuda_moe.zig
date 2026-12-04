@@ -104,6 +104,9 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     if (exl3_bf16) {
         return glue.combineBf16Shared(k.set, stream, s.ey + lo * slots * d * 2, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots, l.top_k);
     }
+    if (!bf16_slots) {
+        return glue.combineF32Shared(k.set, stream, s.ey + lo * slots * d * 4, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots, l.top_k);
+    }
     var a: cuda.Args = .{};
     a.add(s.sy + lo * d * 4);
     a.add(s.ey + lo * slots * d * eb);

@@ -173,6 +173,36 @@ extern "C" __global__ void tf_glm_combine_bf16_shared(
   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
 }
 
+// W3-2 (L3a-Exact): bit-exact FP32 combine reading routed FP32 slots 0..(top_k-1) from y via __ldcs (streaming so
+// hot-L2 shared_down output `sy` stays pinned in L2) and adding FP32 `sy` directly (eliminates tf_glm_put_slot).
+// Preserves exact ascending 0..(top_k-1) then top_k FP32 FMA order (memcmp == 0) and `w == 0` guard before loads.
+extern "C" __global__ void tf_glm_combine_f32_shared(
+        const float* y, const float* sy, const float* wts, float* out, int64_t d, int slots, int top_k) {
+  glm_pdl::enter();
+  const int64_t c = ((int64_t)blockIdx.y * blockDim.x + threadIdx.x) * 4;
+  if (c >= d) return;
+  const int64_t r = blockIdx.x;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const float w = wts[r * slots + k];
+    if (w == 0.0f) continue;
+    const float4 u = __ldcs(reinterpret_cast<const float4*>(y + (r * slots + k) * d + c));
+    a0 = __fmaf_rn(u.x, w, a0);
+    a1 = __fmaf_rn(u.y, w, a1);
+    a2 = __fmaf_rn(u.z, w, a2);
+    a3 = __fmaf_rn(u.w, w, a3);
+  }
+  const float ws = wts[r * slots + top_k];
+  if (ws != 0.0f) {
+    const float4 u = *reinterpret_cast<const float4*>(sy + r * d + c);
+    a0 = __fmaf_rn(u.x, ws, a0);
+    a1 = __fmaf_rn(u.y, ws, a1);
+    a2 = __fmaf_rn(u.z, ws, a2);
+    a3 = __fmaf_rn(u.w, ws, a3);
+  }
+  *reinterpret_cast<float4*>(out + r * d + c) = make_float4(a0, a1, a2, a3);
+}
+
 // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
 extern "C" __global__ void tf_glm_slice_sum(const float* part, void* out, int64_t total, int ks, int f32) {
   glm_pdl::enter();

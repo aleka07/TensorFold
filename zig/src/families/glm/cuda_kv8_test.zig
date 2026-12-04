@@ -725,6 +725,7 @@ test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is pr
     var ks: glue.Kernels = undefined;
     recording(&ld, &ks);
     Rec.arity[kid(ks.combine_bf16_shared)] = 7;
+    Rec.arity[kid(ks.combine_f32_shared)] = 7;
     Rec.arity[kid(ks.combine)] = 6;
     const put_slot: cuda.Function = .{ .d = &ld, .handle = @ptrFromInt(99) };
     const stream: cuda.Stream = .{ .d = &ld, .handle = null };
@@ -759,21 +760,44 @@ test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is pr
     try t.expectEqual(@as(usize, 0), saw_put_slot);
     try t.expectEqual(@as(usize, 1), saw_cb_sh);
 
-    // Mixed/ineligible layer falls back cleanly to put_slot + FP32 combine
+    // Mixed/ineligible EXL3 layer falls back cleanly to bit-exact FP32 combine_f32_shared (skips put_slot!)
     Rec.n = 0;
     try moe.fill(mk, stream, layers[1].ffn.moe, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
     var saw_put_fb: usize = 0;
-    var saw_cb_fb: usize = 0;
+    var saw_cb_f32: usize = 0;
     for (0..Rec.n) |i| {
         if (Rec.ids[i] == 99) saw_put_fb += 1;
-        if (Rec.ids[i] == kid(ks.combine)) {
-            saw_cb_fb += 1;
+        if (Rec.ids[i] == kid(ks.combine_f32_shared)) {
+            saw_cb_f32 += 1;
             try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 4), Rec.args[i][0]);
-            try t.expectEqual(@as(u32, 1), Rec.word(i, 1)); // y_f32 == 1
+            try t.expectEqual(@as(u64, sc.sy + lo * 4096 * 4), Rec.args[i][1]);
+            try t.expectEqual(@as(u64, sc.wts + lo * 9 * 4), Rec.args[i][2]);
+            try t.expectEqual(@as(u64, 0xD0000), Rec.args[i][3]);
+            try t.expectEqual(@as(u64, 4096), Rec.args[i][4]);
+            try t.expectEqual(@as(u32, 9), Rec.word(i, 5));
+            try t.expectEqual(@as(u32, 8), Rec.word(i, 6));
         }
     }
-    try t.expectEqual(@as(usize, 1), saw_put_fb);
-    try t.expectEqual(@as(usize, 1), saw_cb_fb);
+    try t.expectEqual(@as(usize, 0), saw_put_fb);
+    try t.expectEqual(@as(usize, 1), saw_cb_f32);
+
+    // NVFP4 prompt (exl3 == null, bf16_slots == true) keeps stock put_slot + BF16 combine
+    var nvfp4_layer = layers[0].ffn.moe;
+    nvfp4_layer.exl3 = null;
+    Rec.n = 0;
+    try moe.fill(mk, stream, nvfp4_layer, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
+    var saw_put_nv: usize = 0;
+    var saw_cb_nv: usize = 0;
+    for (0..Rec.n) |i| {
+        if (Rec.ids[i] == 99) saw_put_nv += 1;
+        if (Rec.ids[i] == kid(ks.combine)) {
+            saw_cb_nv += 1;
+            try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 2), Rec.args[i][0]);
+            try t.expectEqual(@as(u32, 0), Rec.word(i, 1)); // y_f32 == 0
+        }
+    }
+    try t.expectEqual(@as(usize, 1), saw_put_nv);
+    try t.expectEqual(@as(usize, 1), saw_cb_nv);
 }
 
 test "GLM FP8 KV: W8A8 scratch allocates xq, xa, exceptional only on prefill when enabled and shares across twin" {
