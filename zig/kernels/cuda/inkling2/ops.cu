@@ -3082,11 +3082,11 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4_head_select(
     int rows, int J, int real, float cap) {
     tf_pdl::enter();
     const int r = static_cast<int>(blockIdx.y);
-    if (r >= rows || overflow[r] != 0u) return;
+    if (r >= rows || atomicAdd(&overflow[r], 0u) != 0u) return;
     const float max_lb = head_q4_screen::ordToFloat(max_lb_ord[r]);
     const float max_lb_cap = (cap > 0.0f) ? tanhf(max_lb / cap) * cap : max_lb;
     const float thresh_pre = (cap > 0.0f) ? (max_lb - 0.01f * cap) : max_lb;
-    const bool near_sat = (cap > 0.0f) && (max_lb >= 4.0f * cap);
+    const bool near_sat = (cap > 0.0f) && (fabsf(max_lb) >= 4.0f * cap);
     const float* ubr = ub_out + static_cast<size_t>(r) * J;
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int stride = static_cast<int>(gridDim.x) * 256;
