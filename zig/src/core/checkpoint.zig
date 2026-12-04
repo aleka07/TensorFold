@@ -187,6 +187,30 @@ pub const Checkpoint = struct {
         @import("sys").working_set.release();
     }
 
+    /// Release only shard files whose indexed tensors are non-empty and all start with `short` (with `scope`).
+    /// Leaves shared multi-prefix shards (dense, next-layer prefetch, embed/head) untouched in page cache.
+    pub fn releasePrefix(self: *const Checkpoint, short: []const u8) usize {
+        var buf: [320]u8 = undefined;
+        const prefix = self.scoped(&buf, short) catch return 0;
+        var released: usize = 0;
+        for (self.files.items) |*f| {
+            if (f.names.count() == 0) continue;
+            var all_match = true;
+            for (f.names.keys()) |k| {
+                if (!std.mem.startsWith(u8, k, prefix)) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if (all_match) {
+                f.release(self.gpa);
+                released += 1;
+            }
+        }
+        if (released > 0) @import("sys").working_set.release();
+        return released;
+    }
+
     /// Every tensor named `short`... read into the page cache by `readers` threads of their own until `join`.
     pub fn prefetch(self: *const Checkpoint, short: []const u8, readers: usize) Ahead {
         var buf: [320]u8 = undefined;
@@ -503,4 +527,31 @@ test "a checkpoint whose index names shards in a folder opens and reads them" {
     defer ck.close();
     _ = try ck.get("a");
     try std.testing.expectEqual(@as(usize, 0), ck.unused());
+}
+
+test "releasePrefix releases only shards exclusively matching the prefix and leaves shared shards alone" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fix = @import("checkpoint_fixture.zig");
+    const data: [4096]u8 = @splat(0x5a);
+    try fix.write(gpa, io, tmp.dir, "model-00001-of-00003.safetensors", &.{
+        .{ .name = "model.llm.layers.0.mlp.experts.0.gate_proj.trellis", .shape = &.{4096}, .bytes = &data },
+        .{ .name = "model.llm.layers.0.mlp.experts.1.gate_proj.trellis", .shape = &.{4096}, .bytes = &data },
+    });
+    try fix.write(gpa, io, tmp.dir, "model-00002-of-00003.safetensors", &.{
+        .{ .name = "model.llm.layers.0.attn.wq_du.weight", .shape = &.{4096}, .bytes = &data },
+        .{ .name = "model.llm.layers.1.attn.wq_du.weight", .shape = &.{4096}, .bytes = &data },
+    });
+    try fix.write(gpa, io, tmp.dir, "model-00003-of-00003.safetensors", &.{
+        .{ .name = "model.llm.layers.1.mlp.experts.0.gate_proj.trellis", .shape = &.{4096}, .bytes = &data },
+    });
+    var buf: [64]u8 = undefined;
+    var ck = try Checkpoint.openModel(gpa, io, try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    defer ck.close();
+    try std.testing.expectEqual(@as(usize, 1), ck.releasePrefix("model.llm.layers.0.mlp.experts."));
+    try std.testing.expectEqual(@as(usize, 0), ck.releasePrefix("model.llm.layers.0.attn."));
+    try std.testing.expectEqual(@as(usize, 1), ck.releasePrefix("model.llm.layers.1.mlp.experts."));
+    try std.testing.expectEqualSlices(u8, &data, (try ck.get("model.llm.layers.0.mlp.experts.0.gate_proj.trellis")).bytes);
 }

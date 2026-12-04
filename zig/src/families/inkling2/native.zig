@@ -128,7 +128,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
 }
 
 fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, o: Options, p: admission.Place) !Loaded {
-    var load_cache = core.checkpoint.cache.Load.begin(io, true);
+    const env = @import("sys").environment;
+    const rank_local = try env.read(bool, "TF_INKLING2_RANK_LOCAL", false);
+    const want_split = (try env.read(?bool, "TF_INKLING2_LOAD_SPLIT", null)) orelse rank_local;
+    const drop_immediate = (try env.read(?bool, "TF_INKLING2_DROP_IMMEDIATE", null)) orelse (rank_local or want_split);
+    var load_cache = core.checkpoint.cache.Load.begin(io, !drop_immediate);
     defer load_cache.deinit();
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
@@ -151,7 +155,19 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var content: ?*core.checkpoint_identity.Content = try startIdentity(gpa, io, dir);
     errdefer if (content) |x| x.abandon();
     const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
-    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim, .sms = sms, .kv8 = o.kv8, .kv4 = o.kv4 });
+    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{
+        .capacity = cap,
+        .vision = lim,
+        .sms = sms,
+        .kv8 = o.kv8,
+        .kv4 = o.kv4,
+        .load = .{
+            .drop_immediate = drop_immediate,
+            .want_split = want_split,
+            .nccl = .{ .lib = &own.lib.?, .comm = own.comm },
+            .identity = content,
+        },
+    });
     errdefer own.e.deinit();
     own.link = try follow.Link.init(gpa, ctx.d, &own.lib.?, own.comm, own.e.stream, @max(cap, own.e.pass_rows) + follow.batch_meta_max);
     errdefer own.link.?.deinit();
@@ -161,9 +177,17 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (own.group.?.fast) |f| f.deinit();
     own.link.?.fast = own.group.?.fast;
     own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.?, .ordered = try @import("forward.zig").orderedFromEnv() } };
+    const identity_done_during_load = content.?.isDone();
     const hashing = content.?;
     content = null;
     own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o));
+    if (drop_immediate and !identity_done_during_load) {
+        var sweep_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer sweep_arena.deinit();
+        if (core.checkpoint_identity.shardNames(sweep_arena.allocator(), io, dir)) |names| {
+            core.checkpoint.cache.files(io, dir, names);
+        } else |_| {}
+    }
     try load_cache.finishAfter(.{ io, own.e.checkpoint_digest }, cuda.tp_watch.ready);
     // rank 0 admits by the smallest room of the ranks
     var peer: ?Peer = null;

@@ -198,7 +198,14 @@ pub const Part = struct { slot: u32, ids: []const u32, out: []u32, lp_out: []lan
 /// A slot's request state: its sampling (null: greedy) and optional HTTP logprobs top-k count (null: off).
 const Seq = struct { sampling: ?sampler.Sampling = null, logprobs: ?u8 = null };
 
-pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, sms: usize = 0, kv8: bool = false, kv4: bool = false };
+pub const Options = struct {
+    capacity: usize,
+    vision: ?pictures.Limits = null,
+    sms: usize = 0,
+    kv8: bool = false,
+    kv4: bool = false,
+    load: weights.LoadOptions = .{},
+};
 
 /// A graph's key: a decode call's rows, streams, attention tiles, partial stride and head output mode.
 const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false };
@@ -290,7 +297,7 @@ pub const Engine = struct {
         const env = @import("sys").environment;
         e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
         const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .dense_q4 = try env.read(bool, "TF_INKLING2_DENSE_Q4", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
-        e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+        e.w = try weights.loadWith(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8, o.load);
         errdefer e.w.deinit();
         const lp = e.m.launches;
         const mib = 1 << 20;

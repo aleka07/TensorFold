@@ -35,6 +35,15 @@ pub const Fp8Load = struct {
     head: bool = false,
 };
 
+pub const LoadNccl = exl3.LoadNccl;
+
+pub const LoadOptions = struct {
+    drop_immediate: bool = false,
+    want_split: bool = false,
+    nccl: ?LoadNccl = null,
+    identity: ?*const core.checkpoint_identity.Content = null,
+};
+
 pub const LayerExperts = union(enum) {
     exl3: struct {
         layer: cuda.exl3_experts.Layer,
@@ -143,8 +152,10 @@ pub const Weights = struct {
         try s.synchronize();
     }
 
-    /// A bf16 Linear as int8 codes and group scales on `s`; its bf16 buffer is freed once the stream drains.
-    fn toQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !Linear {
+    const QuantQueued = struct { out: Linear, old: u64 };
+
+    /// Queue bf16 -> int8 quantization on `s` without syncing or dropping the bf16 source yet.
+    fn toQ8Queued(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !QuantQueued {
         const b = switch (lin) {
             .bf16 => |x| x,
             else => return error.Inkling2Fp8Weights,
@@ -152,13 +163,22 @@ pub const Weights = struct {
         if (b.k % ops.q8_group != 0) return error.Inkling2Fp8Rows;
         const codes: usize = (@as(usize, b.n) * b.k + 255) / 256 * 256;
         var buf = try cuda.DeviceBuffer.alloc(w.d, codes + @as(usize, b.n) * (b.k / ops.q8_group) * 4);
-        errdefer buf.free();
+        errdefer {
+            s.synchronize() catch {};
+            buf.free();
+        }
         try ops.q8Rows(k, s, b.ptr, buf.ptr, buf.ptr + codes, b.n, b.k);
-        try s.synchronize();
         try w.buffers.append(w.gpa, buf);
         w.bytes += buf.len;
-        w.drop(b.ptr);
-        return .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k } };
+        return .{ .out = .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k } }, .old = b.ptr };
+    }
+
+    /// A bf16 Linear as int8 codes and group scales on `s`; its bf16 buffer is freed once the stream drains.
+    fn toQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !Linear {
+        const res = try w.toQ8Queued(k, s, lin);
+        try s.synchronize();
+        w.drop(res.old);
+        return res.out;
     }
 
     /// Free the buffer `put` made at `ptr` (a weight now held another way).
@@ -175,7 +195,8 @@ pub const Weights = struct {
         unreachable; // every Linear's bf16 rows came from put
     }
 
-    fn toQ4(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !Linear {
+    /// Queue bf16 -> asymmetric group-32 INT4 quantization on `s` without syncing or dropping the bf16 source yet.
+    fn toQ4Queued(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !QuantQueued {
         const b = switch (lin) {
             .bf16 => |x| x,
             else => return error.Inkling2Fp8Weights,
@@ -183,35 +204,62 @@ pub const Weights = struct {
         if (b.k % ops.q8_group != 0) return error.Inkling2Fp8Rows;
         const codes: usize = (@as(usize, b.n) * (b.k / 2) + 255) / 256 * 256;
         var buf = try cuda.DeviceBuffer.alloc(w.d, codes + @as(usize, b.n) * (b.k / ops.q4_group) * 4);
-        errdefer buf.free();
+        errdefer {
+            s.synchronize() catch {};
+            buf.free();
+        }
         try ops.q4a32Rows(k, s, b.ptr, buf.ptr, buf.ptr + codes, b.n, b.k);
-        try s.synchronize();
         try w.buffers.append(w.gpa, buf);
         w.bytes += buf.len;
-        w.drop(b.ptr);
-        return .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k, .q4 = true } };
+        return .{ .out = .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k, .q4 = true } }, .old = b.ptr };
     }
 
-    /// The layer's projections as 8-bit weights (TF_INKLING2_DENSE_FP8; q/gate/o as group-32 INT4 when TF_INKLING2_DENSE_Q4=1), their bf16 rows freed.
+    /// The layer's projections as 8-bit/4-bit weights: queues all 6 kernels, syncs `s` once, then frees the 6 bf16 buffers.
     fn layerToQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, l: *Layer) !void {
         const a = &l.attn;
+        var old_ptrs: [q8_order.len]u64 = @splat(0);
+        var n_old: usize = 0;
+        errdefer {
+            s.synchronize() catch {};
+            for (old_ptrs[0..n_old]) |p| w.drop(p);
+        }
         inline for (q8_order) |name| {
             const use_q4 = w.dense_q4 and (comptime (std.mem.eql(u8, name, "q") or std.mem.eql(u8, name, "gate") or std.mem.eql(u8, name, "o")));
-            @field(a, name) = if (use_q4) try w.toQ4(k, s, @field(a, name)) else try w.toQ8(k, s, @field(a, name));
+            const res = if (use_q4) try w.toQ4Queued(k, s, @field(a, name)) else try w.toQ8Queued(k, s, @field(a, name));
+            @field(a, name) = res.out;
+            old_ptrs[n_old] = res.old;
+            n_old += 1;
         }
+        try s.synchronize();
+        for (old_ptrs[0..n_old]) |p| w.drop(p);
+        n_old = 0;
     }
 
-    fn put(ctx: *anyopaque, bytes: []const u8) anyerror!u64 {
+    fn allocTracked(ctx: *anyopaque, len: usize) anyerror!u64 {
         const w: *Weights = @ptrCast(@alignCast(ctx));
-        const b = try cuda.DeviceBuffer.fromHost(w.d, bytes);
-        errdefer {
-            var owned = b;
-            owned.free();
-        }
+        var b = try cuda.DeviceBuffer.alloc(w.d, len);
+        errdefer b.free();
         try w.buffers.append(w.gpa, b);
         w.bytes += b.len;
         return b.ptr;
     }
+
+    const RingPutCtx = struct {
+        w: *Weights,
+        ring: *exl3.UploadRing,
+
+        fn put(ctx: *anyopaque, bytes: []const u8) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var b = try self.ring.allocAndUpload(bytes);
+            errdefer {
+                self.ring.stream.synchronize() catch {};
+                b.free();
+            }
+            try self.w.buffers.append(self.w.gpa, b);
+            self.w.bytes += b.len;
+            return b.ptr;
+        }
+    };
 };
 
 fn isModeloptConfig(gpa: std.mem.Allocator, bytes: []const u8) bool {
@@ -396,7 +444,8 @@ const Loader = struct {
         return L.put((try L.expect(fmt, args, dtype, &.{n})).bytes);
     }
 
-    fn layer(L: *Loader, i: u32) !Layer {
+    /// Load layer `i`'s dense tensors (norms, queries, convs, attention, router, bias); caller populates `l.experts`.
+    fn layerDense(L: *Loader, i: u32) !Layer {
         const c = &L.w.config;
         const h: usize = c.hidden;
         const global = c.layer[i] == .global;
@@ -420,12 +469,6 @@ const Loader = struct {
         l.attn = try L.attention(i);
         l.router = try L.put((try L.expect("layers.{d}.mlp.gate.weight", .{i}, .bf16, &.{ c.experts, h })).bytes);
         l.bias = try L.vector("layers.{d}.mlp.gate.bias", .{i}, .f32, c.experts);
-        if (L.w.is_modelopt) {
-            l.experts = .{ .modelopt = try L.loadModeloptExperts(i) };
-        } else {
-            const ex = try exl3.experts(L.gpa, L.ck, L.sink, prefix, i, c.experts, h, c.intermediate, L.w.share.inter);
-            l.experts = .{ .exl3 = .{ .layer = ex.layer, .bits = ex.bits } };
-        }
         return l;
     }
 };
@@ -436,6 +479,122 @@ fn beginLayerPrefetch(ck: *const core.Checkpoint, i: usize, count: usize) !core.
     return core.checkpoint_read_ahead.checkpoint(ck, try std.fmt.bufPrint(&buf, prefix ++ "layers.{d}.", .{i}), count);
 }
 
+fn beginLayerExpertsPrefetch(ck: *const core.Checkpoint, i: usize, count: usize) !core.checkpoint_read_ahead.Scope {
+    if (count == 0) return .{};
+    var buf: [160]u8 = undefined;
+    return core.checkpoint_read_ahead.checkpoint(ck, try std.fmt.bufPrint(&buf, prefix ++ "layers.{d}.mlp.experts.", .{i}), count);
+}
+
+fn lowerRange(_: void, x: [2]u64, y: [2]u64) bool {
+    return x[0] < y[0];
+}
+
+fn appendMergedSpans(gpa: std.mem.Allocator, out: *std.ArrayList(core.checkpoint_read_ahead.Span), path: [*:0]const u8, ranges: [][2]u64) !void {
+    const chunk = core.checkpoint_read_ahead.chunk;
+    std.mem.sort([2]u64, ranges, {}, lowerRange);
+    var k: usize = 0;
+    while (k < ranges.len) {
+        var lo, var hi = ranges[k];
+        k += 1;
+        while (k < ranges.len and ranges[k][0] <= hi) : (k += 1) hi = @max(hi, ranges[k][1]);
+        while (lo < hi) : (lo = @min(lo + chunk, hi)) try out.append(gpa, .{ .path = path, .lo = lo, .hi = @min(lo + chunk, hi) });
+    }
+}
+
+/// Prefetch layer `i`'s non-expert tensors only (used in Phase A of TP=2 split-load so unread expert shards stay untouched).
+fn beginLayerDensePrefetch(ck: *const core.Checkpoint, i: usize, count: usize) !core.checkpoint_read_ahead.Scope {
+    if (count == 0) return .{};
+    var lp_buf: [160]u8 = undefined;
+    var ex_buf: [160]u8 = undefined;
+    const layer_pfx = try std.fmt.bufPrint(&lp_buf, prefix ++ "layers.{d}.", .{i});
+    const expert_pfx = try std.fmt.bufPrint(&ex_buf, prefix ++ "layers.{d}.mlp.experts.", .{i});
+    var out: std.ArrayList(core.checkpoint_read_ahead.Span) = .empty;
+    errdefer out.deinit(ck.gpa);
+    var ranges: std.ArrayList([2]u64) = .empty;
+    defer ranges.deinit(ck.gpa);
+    for (ck.files.items) |*f| {
+        if (f.map.section == null) continue;
+        ranges.clearRetainingCapacity();
+        var it = f.names.iterator();
+        while (it.next()) |e| {
+            const name = e.key_ptr.*;
+            if (std.mem.startsWith(u8, name, layer_pfx) and !std.mem.startsWith(u8, name, expert_pfx)) {
+                try ranges.append(ck.gpa, .{ f.data + e.value_ptr.begin, f.data + e.value_ptr.end });
+            }
+        }
+        try appendMergedSpans(ck.gpa, &out, f.path, ranges.items);
+    }
+    const owned = try out.toOwnedSlice(ck.gpa);
+    return .{ .reader = try core.checkpoint_read_ahead.start(ck.gpa, ck.io, owned, count) };
+}
+
+/// Prefetch tail tensors (`embed`, `unembed`, `norm`, `output_query`) and optional `mtp.safetensors` alongside the last layer.
+fn beginTailPrefetch(gpa: std.mem.Allocator, io: std.Io, ck: *const core.Checkpoint, dir: []const u8, count: usize) !core.checkpoint_read_ahead.Scope {
+    if (count == 0) return .{};
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    var out: std.ArrayList(core.checkpoint_read_ahead.Span) = .empty;
+    errdefer out.deinit(gpa);
+    var ranges: std.ArrayList([2]u64) = .empty;
+    defer ranges.deinit(gpa);
+    const tail_prefixes = [_][]const u8{
+        prefix ++ "embed",
+        prefix ++ "unembed",
+        prefix ++ "norm.",
+        prefix ++ "attn_res.output_query",
+    };
+    for (ck.files.items) |*f| {
+        if (f.map.section == null) continue;
+        ranges.clearRetainingCapacity();
+        var it = f.names.iterator();
+        while (it.next()) |e| {
+            const name = e.key_ptr.*;
+            for (tail_prefixes) |tp| if (std.mem.startsWith(u8, name, tp)) {
+                try ranges.append(gpa, .{ f.data + e.value_ptr.begin, f.data + e.value_ptr.end });
+                break;
+            };
+        }
+        try appendMergedSpans(gpa, &out, f.path, ranges.items);
+    }
+    // Pre-warm sibling mtp.safetensors if present so DSpark opens immediately from page cache.
+    const mtp_path = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/mtp.safetensors", .{dir}, 0);
+    if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |st| {
+        const chunk = core.checkpoint_read_ahead.chunk;
+        var lo: u64 = 0;
+        while (lo < st.size) : (lo = @min(lo + chunk, st.size)) {
+            try out.append(gpa, .{ .path = mtp_path.ptr, .lo = lo, .hi = @min(lo + chunk, st.size) });
+        }
+    } else |_| {}
+    const owned = try out.toOwnedSlice(gpa);
+    const reader = try core.checkpoint_read_ahead.start(gpa, io, owned, count);
+    return .{ .reader = reader, .arena = arena };
+}
+
+fn flushExpertDrops(ck: *const core.Checkpoint, pending: []bool, identity: ?*const core.checkpoint_identity.Content) usize {
+    if (identity) |id| if (!id.isDone()) return 0;
+    var buf: [160]u8 = undefined;
+    var released: usize = 0;
+    for (pending, 0..) |*p, idx| {
+        if (!p.*) continue;
+        const pfx = std.fmt.bufPrint(&buf, prefix ++ "layers.{d}.mlp.experts.", .{idx}) catch continue;
+        released += ck.releasePrefix(pfx);
+        p.* = false;
+    }
+    return released;
+}
+
+fn voteLoadSplit(d: *const cuda.Driver, stream: cuda.Stream, nccl: LoadNccl, local_want: bool) !bool {
+    var dev = try cuda.DeviceBuffer.alloc(d, 4);
+    defer dev.free();
+    const val: u32 = @intFromBool(local_want);
+    try dev.upload(0, std.mem.asBytes(&val));
+    try nccl.lib.check(nccl.lib.api.ncclAllReduce(dev.ptr, dev.ptr, 1, .u32, .min, nccl.comm, stream.handle), "ncclAllReduce(load_split)");
+    try stream.synchronize();
+    var agreed: u32 = 0;
+    try dev.download(0, std.mem.asBytes(&agreed));
+    return agreed != 0;
+}
+
 fn loadPrefetchReaders() !usize {
     if (std.c.getenv("TF_LOAD_PREFETCH") != null) return core.checkpoint_read_ahead.readers();
     if (try @import("sys").environment.read(?u32, "TF_INKLING2_LOAD_PREFETCH", null)) |n| return @intCast(n);
@@ -444,6 +603,10 @@ fn loadPrefetchReaders() !usize {
 
 /// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
+    return loadWith(gpa, io, d, dense, stream, dir, c, rank, world, f8, .{});
+}
+
+pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load, opts: LoadOptions) !Weights {
     const readers = try loadPrefetchReaders();
     const book: ?exl3.Codebook = blk: {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
@@ -455,7 +618,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
     };
     const is_modelopt = book == null;
     var ck = try core.Checkpoint.openModel(gpa, io, dir);
-    defer core.checkpoint.cache.close(&ck);
+    defer {
+        const can_release = !opts.drop_immediate or (opts.identity == null) or opts.identity.?.isDone();
+        if (can_release) core.checkpoint.cache.close(&ck) else ck.close();
+    }
     // An EXL3 checkpoint whose attention is stored as BF16 .weight tensors quantized its routed experts alone
     const bf16_dense = is_modelopt or ck.has(prefix ++ "layers.0.attn.wq_du.weight");
     if (book == .mcg and !bf16_dense) {
@@ -483,29 +649,130 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
     const u = w.units();
     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
     errdefer w.deinit();
-    // Hold page-cache DONTNEED advice only across the pipelined layer loop (where layer i+1 read-ahead overlaps
-    // layer i's ck.release()). On TP (world > 1), native.zig already holds the outer all-rank barrier Load until
-    // tp_watch.ready; finishing here drops single-rank layer page cache before embed/head allocate without ever
-    // prematurely advising shared TP shards.
-    var prefetch_hold = core.checkpoint.cache.Load.begin(io, readers > 0);
+
+    // Unanimous cross-rank vote on TP=2 split-read so a single-rank toggle mismatch never deadlocks NCCL.
+    const can_split = world == 2 and !is_modelopt and opts.nccl != null and c.layers >= 2 and (c.layers % 2 == 0);
+    const load_split = if (world == 2 and opts.nccl != null)
+        try voteLoadSplit(d, stream, opts.nccl.?, can_split and opts.want_split)
+    else
+        false;
+
+    // Hold page-cache DONTNEED advice only when immediate per-layer expert drop is disabled.
+    var prefetch_hold = core.checkpoint.cache.Load.begin(io, !opts.drop_immediate and readers > 0);
     defer prefetch_hold.deinit();
-    var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
+
+    // Single-owner 2-slot 64 MiB pinned host ring for zero-bounce async HtoD uploads.
+    var ring = try exl3.UploadRing.init(d, stream);
+    defer ring.deinit();
+    var put_ctx: Weights.RingPutCtx = .{ .w = &w, .ring = &ring };
+    const alloc_sink: exl3.AllocSink = .{ .ctx = &w, .alloc = Weights.allocTracked };
+    var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &put_ctx, .put = Weights.RingPutCtx.put, .dense = dense, .stream = stream } };
+
     w.layers = try gpa.alloc(Layer, c.layers);
+    const pending_drops = try gpa.alloc(bool, c.layers);
+    defer gpa.free(pending_drops);
+    @memset(pending_drops, false);
+
     var ahead: u64 = 0;
-    var cur: core.checkpoint_read_ahead.Scope = if (w.layers.len > 0) try beginLayerPrefetch(&ck, 0, readers) else .{};
-    defer cur.deinit();
-    for (w.layers, 0..) |*l, i| {
+    var dropped_files: usize = 0;
+    if (load_split) {
+        const half = w.layers.len / 2;
+        const peer_rank: usize = 1 - rank;
+        const peer_share = try shard.Share.ofUnits(&c, padded, u[0], u[1], peer_rank, world);
+        std.log.info("inkling2: TF_INKLING2_LOAD_SPLIT=1: TP=2 streamed split-read ({d} layers/rank + NCCL swap, drop_immediate={})", .{ half, opts.drop_immediate });
+
+        // Phase A: load dense/norms/router across all layers (quantizing per layer with 1 sync/layer).
+        var cur_d = try beginLayerDensePrefetch(&ck, 0, readers);
+        defer cur_d.deinit();
+        for (w.layers, 0..) |*l, i| {
+            ahead += try cur_d.check();
+            cur_d.deinit();
+            var next_d: core.checkpoint_read_ahead.Scope = if (i + 1 < w.layers.len) try beginLayerDensePrefetch(&ck, i + 1, readers) else .{};
+            errdefer next_d.deinit();
+            l.* = try L.layerDense(@intCast(i));
+            if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+            cur_d = next_d;
+        }
+        cur_d.deinit();
+
+        // Phase B: streamed per-layer-pair (k, k + half) EXL3 dual-cut + NCCL swap directly into final buffers.
+        var scratch: exl3.PeerScratch = .{};
+        defer scratch.deinit(stream);
+        const first_my: usize = if (rank == 0) 0 else half;
+        var cur_ex = try beginLayerExpertsPrefetch(&ck, first_my, readers);
+        defer cur_ex.deinit();
+        for (0..half) |k| {
+            const my_layer: usize = if (rank == 0) k else k + half;
+            const peer_layer: usize = if (rank == 0) k + half else k;
+            ahead += try cur_ex.check();
+            cur_ex.deinit();
+            var next_ex = if (k + 1 < half)
+                try beginLayerExpertsPrefetch(&ck, if (rank == 0) k + 1 else k + 1 + half, readers)
+            else
+                try beginTailPrefetch(gpa, io, &ck, dir, readers);
+            errdefer next_ex.deinit();
+            const pair = try exl3.expertsSplitSwap(
+                gpa,
+                &ck,
+                alloc_sink,
+                &ring,
+                opts.nccl.?,
+                &scratch,
+                prefix,
+                @intCast(my_layer),
+                @intCast(peer_layer),
+                @intCast(peer_rank),
+                c.experts,
+                c.hidden,
+                c.intermediate,
+                w.share.inter,
+                peer_share.inter,
+            );
+            w.layers[my_layer].experts = .{ .exl3 = .{ .layer = pair.mine.layer, .bits = pair.mine.bits } };
+            w.layers[peer_layer].experts = .{ .exl3 = .{ .layer = pair.peer.layer, .bits = pair.peer.bits } };
+            if (opts.drop_immediate) {
+                pending_drops[my_layer] = true;
+                dropped_files += flushExpertDrops(&ck, pending_drops, opts.identity);
+            }
+            cur_ex = next_ex;
+        }
+        // Free reusable <= 1.05 GiB peer staging buffer BEFORE embed/head allocate.
+        scratch.deinit(stream);
+        ahead += try cur_ex.check();
+        cur_ex.deinit();
+    } else {
+        var cur: core.checkpoint_read_ahead.Scope = if (w.layers.len > 0) try beginLayerPrefetch(&ck, 0, readers) else .{};
+        defer cur.deinit();
+        for (w.layers, 0..) |*l, i| {
+            ahead += try cur.check();
+            cur.deinit();
+            var next: core.checkpoint_read_ahead.Scope = if (i + 1 < w.layers.len)
+                try beginLayerPrefetch(&ck, i + 1, readers)
+            else
+                try beginTailPrefetch(gpa, io, &ck, dir, readers);
+            errdefer next.deinit();
+            l.* = try L.layerDense(@intCast(i));
+            if (w.is_modelopt) {
+                l.experts = .{ .modelopt = try L.loadModeloptExperts(@intCast(i)) };
+            } else {
+                const ex = try exl3.expertsStreamed(gpa, &ck, alloc_sink, &ring, prefix, @intCast(i), c.experts, c.hidden, c.intermediate, w.share.inter);
+                l.experts = .{ .exl3 = .{ .layer = ex.layer, .bits = ex.bits } };
+            }
+            if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+            if (opts.drop_immediate) {
+                pending_drops[i] = true;
+                dropped_files += flushExpertDrops(&ck, pending_drops, opts.identity);
+            } else {
+                ck.release(); // the pages read so far, before they crowd the device's allocations
+            }
+            cur = next;
+        }
         ahead += try cur.check();
         cur.deinit();
-        var next: core.checkpoint_read_ahead.Scope = if (i + 1 < w.layers.len) try beginLayerPrefetch(&ck, i + 1, readers) else .{};
-        errdefer next.deinit();
-        l.* = try L.layer(@intCast(i));
-        if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
-        ck.release(); // the pages read so far, before they crowd the device's allocations
-        cur = next;
     }
-    cur.deinit();
+    if (opts.drop_immediate) dropped_files += flushExpertDrops(&ck, pending_drops, opts.identity);
     prefetch_hold.finish();
+    if (opts.drop_immediate) std.log.info("inkling2: TF_INKLING2_DROP_IMMEDIATE=1: immediately advised {d} completed expert shards", .{dropped_files});
     if (readers > 0) std.log.info("inkling2: {d} readers read {d:.1} GiB ahead of the loader", .{ readers, @as(f64, @floatFromInt(ahead)) / (1 << 30) });
     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
     w.embed_norm = try L.vector("embed_norm.weight", .{}, .bf16, c.hidden);
@@ -530,4 +797,46 @@ test "pack_weights: beginLayerPrefetch returns empty scope at count 0 and TF_LOA
     try std.testing.expectEqual(@as(usize, 16), try core.checkpoint_read_ahead.readerCount(null));
     try std.testing.expectEqual(@as(usize, 0), try core.checkpoint_read_ahead.readerCount("0"));
     try std.testing.expectEqual(@as(usize, 8), try core.checkpoint_read_ahead.readerCount("8"));
+}
+
+test "pack_weights: beginLayerDensePrefetch skips experts and beginTailPrefetch covers embed, unembed and mtp" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dense_bytes: [256]u8 = @splat(1);
+    const exp_bytes: [512]u8 = @splat(2);
+    const embed_bytes: [384]u8 = @splat(3);
+    const head_bytes: [192]u8 = @splat(4);
+    const mtp_bytes: [128]u8 = @splat(5);
+    // Write a model shard with dense + expert + tail tensors and a sibling mtp.safetensors.
+    const hdr =
+        "{\"model.llm.layers.0.attn.wq_du.weight\":{\"dtype\":\"U8\",\"shape\":[256],\"data_offsets\":[0,256]}," ++
+        "\"model.llm.layers.0.mlp.experts.0.gate_proj.trellis\":{\"dtype\":\"U8\",\"shape\":[512],\"data_offsets\":[256,768]}," ++
+        "\"model.llm.embed.weight\":{\"dtype\":\"U8\",\"shape\":[384],\"data_offsets\":[768,1152]}," ++
+        "\"model.llm.unembed.weight\":{\"dtype\":\"U8\",\"shape\":[192],\"data_offsets\":[1152,1344]}}";
+    const img = try gpa.alloc(u8, 8 + hdr.len + 1344);
+    defer gpa.free(img);
+    std.mem.writeInt(u64, img[0..8], hdr.len, .little);
+    @memcpy(img[8..][0..hdr.len], hdr);
+    @memcpy(img[8 + hdr.len ..][0..256], &dense_bytes);
+    @memcpy(img[8 + hdr.len + 256 ..][0..512], &exp_bytes);
+    @memcpy(img[8 + hdr.len + 768 ..][0..384], &embed_bytes);
+    @memcpy(img[8 + hdr.len + 1152 ..][0..192], &head_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = img });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp.safetensors", .data = &mtp_bytes });
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var ck = try core.Checkpoint.openModel(gpa, io, dir);
+    defer ck.close();
+    var sd = try beginLayerDensePrefetch(&ck, 0, 2);
+    defer sd.deinit();
+    try std.testing.expectEqual(@as(u64, 256), try sd.check());
+    var se = try beginLayerExpertsPrefetch(&ck, 0, 2);
+    defer se.deinit();
+    try std.testing.expectEqual(@as(u64, 512), try se.check());
+    var st = try beginTailPrefetch(gpa, io, &ck, dir, 2);
+    defer st.deinit();
+    try std.testing.expectEqual(@as(u64, 384 + 192 + 128), try st.check());
 }

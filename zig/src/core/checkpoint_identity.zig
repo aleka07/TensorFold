@@ -127,6 +127,7 @@ pub const Content = struct {
     files: [][32]u8, // each file's sha256, every byte
     plain: [][32]u8, // each file's non-expert tensor bytes (a split's shared part)
     next: std.atomic.Value(usize) = .init(0),
+    done: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     stop: std.atomic.Value(bool) = .init(false),
     bytes: std.atomic.Value(u64) = .init(0),
@@ -177,6 +178,12 @@ pub const Content = struct {
         return c;
     }
 
+    /// True once every shard file has finished hashing (or hashing stopped on failure).
+    /// Loaders check this before advising completed shards out of page cache so cold misses never re-read.
+    pub fn isDone(c: *const Content) bool {
+        return c.done.load(.acquire) >= c.names.len or c.stop.load(.acquire);
+    }
+
     fn work(c: *Content) void {
         const buf = std.heap.page_allocator.alloc(u8, block) catch return c.fail(c.names.len, error.OutOfMemory);
         defer std.heap.page_allocator.free(buf);
@@ -184,6 +191,7 @@ pub const Content = struct {
             const i = c.next.fetchAdd(1, .monotonic);
             if (i >= c.names.len) return;
             c.file(i, buf) catch |err| return c.fail(i, err);
+            _ = c.done.fetchAdd(1, .release);
         }
     }
 
