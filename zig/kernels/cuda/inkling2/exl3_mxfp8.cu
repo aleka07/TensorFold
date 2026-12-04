@@ -313,9 +313,9 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
                                             const half* __restrict__ svh_u, const half* __restrict__ suh_d,
                                             void* __restrict__ xd, uint8_t* __restrict__ xd_sc, int K, int N, int xdiv,
                                             int skip, float gate_cap, float up_cap) {
-    constexpr int NBF_MAX = (K2 == 4) ? PERSIST_NBF : 4;
+    constexpr int NBF_MAX = (K2 == 4) ? PERSIST_NBF : 8;
     constexpr int BM_STEP = NBF_MAX * 16;
-    constexpr bool HOIST_AB = (K2 == 4);
+    constexpr bool HOIST_AB = true;
     __shared__ __align__(16) uint8_t smem[smem_bytes<K2, NBF_MAX>()];
     __shared__ int rows_sh[BM_STEP];
     __shared__ uint8_t sc_sh[BM_STEP];
@@ -329,7 +329,7 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
     }
     __syncthreads();
     if (meta_sh[0] == skip) return;
-    // Persistent M-loop across arbitrary item cnt in BM_STEP sub-tiles (80 for K2=4, 64 for K2=6; 0-ULP vs TPM=64).
+    // Persistent M-loop across arbitrary item cnt in BM_STEP sub-tiles (80 for K2=4, 128 for K2=6; 0-ULP vs TPM=64).
     for (int m_base = 0; m_base < meta_sh[2]; m_base += BM_STEP) {
         if (m_base > 0) __syncthreads();
         if (threadIdx.x == 0) meta_sh[3] = m_base;
@@ -346,23 +346,27 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
         const uint32_t* T0 = reinterpret_cast<const uint32_t*>(Tg[e]);
         const uint32_t* T1 = reinterpret_cast<const uint32_t*>(Tu[e]);
         const int nblocks = (tile_cnt + 15) >> 4;
-        if constexpr (NBF_MAX == 4) {
+        if constexpr (NBF_MAX == 5) {
             switch (nblocks) {
                 case 1:
-                    gu_tile<K2, 1, 4, false, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv, e, cb,
-                                                      tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 1, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                         e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 case 2:
-                    gu_tile<K2, 2, 4, false, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv, e, cb,
-                                                      tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 2, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                         e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 case 3:
-                    gu_tile<K2, 3, 4, false, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv, e, cb,
-                                                      tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 3, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                         e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    break;
+                case 4:
+                    gu_tile<K2, 4, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                         e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 default:
-                    gu_tile<K2, 4, 4, false, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv, e, cb,
-                                                      tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 5, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                         e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
             }
         } else {
@@ -381,6 +385,18 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
                     break;
                 case 4:
                     gu_tile<K2, 4, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    break;
+                case 5:
+                    gu_tile<K2, 5, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    break;
+                case 6:
+                    gu_tile<K2, 6, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    break;
+                case 7:
+                    gu_tile<K2, 7, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
                                                                e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 default:
@@ -815,8 +831,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_slots_combine_bf16(
         tf_exl3_mxfp8::dn_dispatch<K2_, false>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f);      \
     }
 
-#define TF_EXL3_MXFP8_GU(K2_)                                                                                      \
-    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_mxfp8_k##K2_(                           \
+#define TF_EXL3_MXFP8_GU(K2_, MIN_CTA_)                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, MIN_CTA_) tf_exl3_prompt_gu_mxfp8_k##K2_(                    \
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Tg,          \
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,            \
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u,           \
@@ -825,7 +841,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_slots_combine_bf16(
         tf_exl3_mxfp8::gu_dispatch<K2_, false>(Xq, Xsc, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd,   \
                                                nullptr, K, N, xdiv, skip, gate_cap, up_cap);                       \
     }                                                                                                              \
-    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_mxfp8_q_k##K2_(                         \
+    extern "C" __global__ void __launch_bounds__(256, MIN_CTA_) tf_exl3_prompt_gu_mxfp8_q_k##K2_(                  \
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Tg,          \
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,            \
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u,           \
@@ -836,6 +852,6 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_slots_combine_bf16(
     }                                                                                                              \
     TF_EXL3_MXFP8_DN(K2_)
 
-TF_EXL3_MXFP8_GU(4)
-TF_EXL3_MXFP8_GU(6)
+TF_EXL3_MXFP8_GU(4, 2)
+TF_EXL3_MXFP8_GU(6, 1)
 TF_EXL3_MXFP8_DN(8)

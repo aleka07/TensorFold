@@ -19,9 +19,15 @@ pub const wide_from = 512;
 /// down_fuse: 1.03x at 128 rows, 1.34x at 512, 1.87x at 720, 3.09x at 1,024).
 pub const prompt_from = 128;
 
-/// The tiled prompt kernels' members an item (64 for FP16/non-MXFP8, 240 = 3 x 80 persistent M-loop for MXFP8).
+/// The tiled prompt kernels' members an item (64 for FP16/non-MXFP8, 240 = 3 x 80 persistent M-loop for MXFP8,
+/// 160 = 2 x 80 / 128 + 32 for TP4 width <= 640 where finer items keep all 48 SMs balanced).
 const prompt_tile = 64;
 const prompt_persist_tile = 240;
+const prompt_persist_tile_tp4 = 160;
+
+fn persistTile(width: usize) usize {
+    return if (width <= 640) prompt_persist_tile_tp4 else prompt_persist_tile;
+}
 
 /// TF_INKLING2_EXL3_PROMPT_128 (default 0): calls of at least this many rows take the 128-member kernels
 /// (tf_exl3_prompt128_*: an expert's weights decoded once per 128 of its rows, the 64-member kernels' bits). Off by
@@ -417,7 +423,7 @@ pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     const p = planAt(l, sc);
     const pairs = rows * sc.slots;
     const count = l.experts + 1;
-    const tile: usize = prompt_persist_tile;
+    const tile: usize = persistTile(l.width);
     const items = grouped.maxItems(pairs, count, tile);
     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts;
     try e.router.route(s, pick, pairs, count, tile, p);
@@ -547,7 +553,7 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     // dead before mx_dn writes BF16 sc.y into sc.xg; sc.xu is never read or written). Fail closed otherwise.
     if (sc.xu == 0 and !(fused_rot_q and use_mx_dn)) return error.BadExperts;
     // Persistent M-loop tile (240 = 3 x 80) when both gu and dn run the persistent MXFP8 kernels; 64/128 otherwise.
-    const tile: usize = if (use_mx_dn) prompt_persist_tile else if (wide != null) prompt128_tile else prompt_tile;
+    const tile: usize = if (use_mx_dn) persistTile(l.width) else if (wide != null) prompt128_tile else prompt_tile;
     const items = grouped.maxItems(pairs, count, tile);
     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
     try e.router.route(s, pick, pairs, count, tile, p);
