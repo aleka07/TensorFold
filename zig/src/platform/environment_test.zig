@@ -315,6 +315,10 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_PREFILL_PROF", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_SP_PREFILL", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_SP_PREFILL", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_ROUTE_V2", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_ROUTE_V2", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_ROCE_FUSE_CM", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_ROCE_FUSE_CM", .raw = "1", .n = 1 },
 };
 
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
