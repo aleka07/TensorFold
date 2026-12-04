@@ -15,8 +15,8 @@ constexpr int C_RSAG_P2_1 = 46;
 constexpr uint32_t RSAG_NBYTES_FLAG = 0x80000000u;
 constexpr int RSAG_FLAGS_PER_CHUNK = 12;
 constexpr int FLAG_STRIDE = 128;
-// Single-stripe fast path threshold: <= 16 KiB (1024 x 16B packs) uses stripe 0 only (must match roce_layout.zig).
-constexpr int SINGLE_STRIPE_MAX_PACKS = 1024;
+// Single-stripe fast path threshold: <= 32 KiB (2048 x 16B packs) uses stripe 0 only (must match roce_layout.zig).
+constexpr int SINGLE_STRIPE_MAX_PACKS = 2048;
 // counters (device memory, u32): epoch, poison, stage[K_CLASSES], tail[K_CLASSES],
 // then rsag_gen (14) and 5 RS+AG arrival barriers x K_CLASSES (15..44 <= 64).
 constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 6;
