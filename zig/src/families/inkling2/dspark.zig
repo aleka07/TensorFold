@@ -49,6 +49,7 @@ const fusions = n_layers + 1; // fuse_weight rows: the layers', then the Markov 
 /// A proposal block's rows (the pending token and seven masks) and the drafts it offers.
 pub const block = 8;
 pub const depth = block - 1;
+pub const timed_depths = [_]u32{ 1, 2, 4, depth };
 pub const window = 1024;
 /// A sliding layer's ring: the window, the block, rounded to 128.
 pub const local_ring = std.mem.alignForward(usize, window + block, 128);
@@ -440,8 +441,9 @@ pub const Drafter = struct {
     chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
     hold_host: ?cuda.HostBuffer = null, // pinned staging for async holdFn D2H (chance_dev + walk_host)
     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
-    batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks
-    hold_costs: [max_batch]HoldCost = undefined,
+    batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks at full depth
+    hold_costs: [max_batch * timed_depths.len]HoldCost = undefined,
+    sampled_hold_costs: [max_batch * timed_depths.len]HoldCost = undefined,
     phi_q4: bool = false,
     walk_graph_on: bool = false,
     walk_gengine: cuda.graph_cache.CudaEngine = undefined,
@@ -1074,23 +1076,66 @@ pub const Drafter = struct {
         try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&zero), x.s);
         var items: [max_batch]BatchItem = undefined;
         for (&items) |*it| it.* = .{ .l = &l, .sl = sl, .anchor = 0, .n = depth, .pending = 0 };
-        // Warm up every batch size (B=1..max_batch) before timing so CUDA graphs and boost clocks are settled
+        // Warm up every batch size (B=1..max_batch) before timing so CUDA graphs and boost clocks are settled.
+        // Loop shape is identical and unconditional across both TP ranks (RoCE collectives in encodeBatch/walkBatch).
+        const time_filtered = x.phi8 != 0 and x.coupled_sample;
         for (0..max_batch) |b| {
-            for (0..2) |_| {
-                try x.encodeBatch(items[0 .. b + 1]);
+            for (items[0 .. b + 1]) |*it| {
+                it.n = depth;
+                it.inv_t = 0;
+                it.top_k = 0;
+                it.top_p = 1.0;
+                it.min_log = -std.math.inf(f32);
+            }
+            try x.encodeBatch(items[0 .. b + 1]);
+            try x.walkBatch(items[0 .. b + 1]);
+            if (time_filtered) {
+                for (items[0 .. b + 1]) |*it| {
+                    it.inv_t = 1.0 / 0.7;
+                    it.top_k = 20;
+                }
                 try x.walkBatch(items[0 .. b + 1]);
             }
         }
         try x.s.synchronize();
         for (0..max_batch) |b| {
-            x.batch_ms[b] = try x.timed(io, items[0 .. b + 1], .both);
-            x.hold_costs[b] = .{ .streams = @intCast(b + 1), .depth = depth, .ms = x.batch_ms[b] };
+            for (timed_depths, 0..) |d_val, di| {
+                for (items[0 .. b + 1]) |*it| {
+                    it.n = d_val;
+                    it.inv_t = 0;
+                    it.top_k = 0;
+                    it.top_p = 1.0;
+                    it.min_log = -std.math.inf(f32);
+                }
+                const g_ms = try x.timed(io, items[0 .. b + 1], .both);
+                const idx = b * timed_depths.len + di;
+                x.hold_costs[idx] = .{ .streams = @intCast(b + 1), .depth = d_val, .ms = g_ms };
+                if (d_val == depth) x.batch_ms[b] = g_ms;
+                if (time_filtered) {
+                    for (items[0 .. b + 1]) |*it| {
+                        it.inv_t = 1.0 / 0.7;
+                        it.top_k = 20;
+                    }
+                    const s_ms = try x.timed(io, items[0 .. b + 1], .both);
+                    x.sampled_hold_costs[idx] = .{ .streams = @intCast(b + 1), .depth = d_val, .ms = s_ms };
+                } else {
+                    x.sampled_hold_costs[idx] = x.hold_costs[idx];
+                }
+            }
+        }
+        for (&items) |*it| {
+            it.n = depth;
+            it.inv_t = 0;
+            it.top_k = 0;
         }
         const enc = try x.timed(io, items[0..1], .encode);
         const walk = try x.timed(io, items[0..1], .walk);
         x.freeSlotPages(0);
         x.step_ms = x.batch_ms[0] / depth;
-        std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule; layers and head {d:.2} ms, walk {d:.2} ms); {d} blocks batched 2/4/{d}: {d:.2} / {d:.2} / {d:.2} ms", .{ x.batch_ms[0], x.step_ms, enc, walk, max_batch, max_batch, x.batch_ms[1], x.batch_ms[3], x.batch_ms[max_batch - 1] });
+        const b4_d1 = x.hold_costs[3 * timed_depths.len + 0].ms;
+        const b4_d7 = x.hold_costs[3 * timed_depths.len + timed_depths.len - 1].ms;
+        const b4_s7 = x.sampled_hold_costs[3 * timed_depths.len + timed_depths.len - 1].ms;
+        std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule; layers and head {d:.2} ms, walk {d:.2} ms); {d} blocks batched 2/4/{d}: {d:.2} / {d:.2} / {d:.2} ms (B=4 d1/d7 greedy {d:.2}/{d:.2} ms, filt d7 {d:.2} ms)", .{ x.batch_ms[0], x.step_ms, enc, walk, max_batch, max_batch, x.batch_ms[1], x.batch_ms[3], x.batch_ms[max_batch - 1], b4_d1, b4_d7, b4_s7 });
     }
 
     fn timed(x: *Drafter, io: std.Io, items: []const BatchItem, what: enum { both, encode, walk }) !f64 {
@@ -1110,7 +1155,7 @@ pub const Drafter = struct {
 
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const x = self(ptr);
-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = x.eng.burst.copy_drafts };
+        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .sampled_hold_costs = &x.sampled_hold_costs, .shared_plain_wait_most = 16, .copy_first = x.eng.burst.copy_drafts };
     }
 
     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {

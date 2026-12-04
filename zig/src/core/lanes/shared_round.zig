@@ -75,6 +75,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
     const ids = try a.alloc(ev.Value, heads.items.len);
     for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
     try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
+    var round_hold: be.HoldReport = .{};
     if (heads.items.len > 0 and e.cfg.draft_streams) {
         // every stream's head in one batch (the backend drafts a depth for all of them at once)
         const requests = try a.alloc(be.DraftRequest, heads.items.len);
@@ -83,14 +84,29 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
             r.* = .{ .stream = s, .follow = outcomes[i].follow, .rows = outcomes[i].path, .start = plans[i].position, .position = s.cache_len + 1, .depth = @intCast(d) };
         }
         try ask(e, requests);
+        if (e.backend.lastHold()) |rep| {
+            round_hold = rep;
+        } else {
+            var hs: u32 = 0;
+            var hd: u32 = 0;
+            for (requests) |req| if (req.depth > 0) {
+                hs += 1;
+                hd = @max(hd, req.depth);
+            };
+            round_hold = .{ .streams = hs, .depth = hd };
+        }
     } else {
         for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
     }
-    if (e.cfg.root_copies) for (heads.items, budgets) |i, *d| {
-        if (plans[i].stream.next) |held| if (held.count == 0) {
-            d.* = 0;
-        };
-    };
+    if (e.cfg.root_copies) {
+        // root_copies mutates budgets post-ask; round_hold already captured the actual executed hold shape above.
+        std.debug.assert(!(e.rule.k.fixed_draft_block and e.rule.k.hold_costs.len > 0));
+        for (heads.items, budgets) |i, *d| {
+            if (plans[i].stream.next) |held| if (held.count == 0) {
+                d.* = 0;
+            };
+        }
+    }
     try e.backend.keep(windows, paths);
     if (e.cfg.timed) {
         // the drafts budgets priced past each stream's first are no part of the round's overhead
@@ -99,14 +115,14 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
         const ms = e.clock.elapsedMs(.overhead) - e.cfg.draft_step_ms * @as(f64, @floatFromInt(steps));
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
         // the log covers both grant paths; only the plain guard's price observes them
-        const head_ms = e.rule.pricedHeadMs(budgets);
+        const head_ms = e.rule.heldMs(round_hold, budgets, sampled, true);
         if (try price_log.enabled(e)) try price_log.round(e, plans, windows, .{ .trial = calibration, .sampled = sampled, .ms = ms, .head_ms = head_ms, .heads = heads.items, .depths = budgets });
         if (independent) {
             var plain = total == plans.len;
             for (budgets) |d| plain = plain and d == 0;
             try e.rule.observeSharedPrice(@intCast(plans.len), total, ms, sampled, head_ms, plain, calibration);
         }
-        try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
+        try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.heldMs(round_hold, budgets, sampled, false));
     }
     if (e.backend.round_observer != null) e.backend.observed(paths);
 }

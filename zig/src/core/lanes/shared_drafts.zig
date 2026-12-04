@@ -66,7 +66,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     for (heads, out) |i, *budget| {
         budget.* = if (neural[i]) counts[i] else 0;
     }
-    if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, out);
+    if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, live, out);
 }
 
 // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.
@@ -84,7 +84,10 @@ fn costLimits(e: *Engine, plans: []const win.Plan, heads: []const usize, sampled
     if (!e.cfg.granted_depth and !e.cfg.limit_shared_drafts) return null;
     const a = e.arena.allocator();
     const who = try a.alloc(depth.Who, heads.len);
-    for (heads, who) |i, *w| w.* = win.who(plans[i].stream);
+    for (heads, who) |i, *w| {
+        w.* = win.who(plans[i].stream);
+        w.shared = plans.len >= 2;
+    }
     const probe: depth.Probe = .{ .ptr = e, .copy = noCopy };
     if (e.cfg.granted_depth) {
         for (who, out) |*w, *d| d.* = try e.rule.headDepth(w, null, probe); // each stream's grant plus slack, once
@@ -98,7 +101,7 @@ fn costLimits(e: *Engine, plans: []const win.Plan, heads: []const usize, sampled
 }
 
 /// Price only reserved holds; a historical zero-grant probe survives only if it received fresh rows.
-fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads: []const usize, sampled: bool, out: []i64) !void {
+fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads: []const usize, sampled: bool, live: usize, out: []i64) !void {
     depth.Rule.capPass(out, e.rule.batch_rows);
     if (e.rule.k.hold_costs.len == 0) return;
     for (who, heads, out) |*w, i, d| {
@@ -111,7 +114,7 @@ fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads: 
         w.gain = gain;
     }
     if (e.cfg.plain_guard)
-        try e.rule.payHoldsFor(who, sampled, out, probs.len)
+        try e.rule.payHoldsFor(who, sampled, out, live)
     else
         try e.rule.payHolds(who, sampled, out);
 }

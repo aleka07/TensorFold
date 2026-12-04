@@ -7,6 +7,7 @@ pub const pricedBatched = alloc.pricedBatched;
 pub const Constants = @import("depth_constants.zig").Constants;
 pub const HoldCost = @import("hold_price.zig").HoldCost;
 const holdMs = @import("hold_price.zig").holdMs;
+const HoldReport = @import("backend.zig").HoldReport;
 
 /// A stream's acceptance by depth and probe counters (Python `_depth_state[stream]`).
 pub const State = struct {
@@ -41,6 +42,7 @@ pub const Who = struct {
     gain: ?f64 = null, // the drafts its last grant expected to keep (null: none priced)
     stream: ?*anyopaque = null,
     sampled: bool = false, // keyed draws: host work a row that a greedy round does not have
+    shared: bool = false, // true when deciding for a shared round (s >= 2), allowing shared_plain_wait_most cap
 };
 
 /// Whether a copied continuation is ahead of a stream (the round loop proposes; Python `_copy_proposal`).
@@ -178,7 +180,7 @@ pub const Rule = struct {
         if (best == 0) {
             st.last = null; // plain holds no depth: the next drafted depth is chosen fresh
             st.probe = null;
-            return @intFromBool(r.probePlain(st));
+            return @intFromBool(r.probePlain(st, who.shared));
         }
         st.plain = 0;
         st.wait = r.k.depth_probe_every;
@@ -239,12 +241,13 @@ pub const Rule = struct {
     }
 
     /// One draft after `wait` plain rounds in a row; each probe doubles the wait until drafting wins again.
-    fn probePlain(r: *Rule, st: *State) bool {
+    fn probePlain(r: *Rule, st: *State, shared: bool) bool {
         st.plain = (st.plain orelse 0) + 1;
-        const wait = st.wait orelse r.k.depth_probe_every;
+        const most = if (shared and r.k.shared_plain_wait_most > 0) @min(r.k.plain_wait_most, r.k.shared_plain_wait_most) else r.k.plain_wait_most;
+        const wait = @min(st.wait orelse r.k.depth_probe_every, most);
         if (st.plain.? < wait) return false;
         st.plain = 0;
-        st.wait = @min(2 * wait, r.k.plain_wait_most);
+        st.wait = @min(2 * wait, most);
         return true;
     }
 
@@ -259,7 +262,7 @@ pub const Rule = struct {
         const granted = who.granted orelse return most;
         _ = try r.rates(who);
         const st = &who.state.*.?;
-        if (granted == 0) return if (!r.plain_guard or r.probePlain(st)) @min(most, r.k.draft_slack) else 0;
+        if (granted == 0) return if (!r.plain_guard or r.probePlain(st, who.shared)) @min(most, r.k.draft_slack) else 0;
         st.plain = 0;
         st.wait = r.k.depth_probe_every;
         return @min(most, @as(i64, granted) + r.slack(who));
@@ -325,8 +328,9 @@ pub const Rule = struct {
         const fixed = if (paired) |p| p.fixed else r.fixedMs(streams, sampled);
         var rows: f64 = @floatFromInt(streams);
         var tokens = rows;
+        const costs_table = r.holdCosts(sampled);
         const plain = r.shared_costs.get(@intCast(streams)) orelse return;
-        const probe_ms = if (probes > 0) holdMs(r.k.hold_costs, probes, deepest) else 0;
+        const probe_ms = if (probes > 0) holdMs(costs_table, probes, deepest) else 0;
         var best = tokens / (plain + (if (paired) |p| p.plain else fixed) + probe_ms);
         var keep: usize = 0;
         for (order[0..m], 1..) |i, k| {
@@ -335,7 +339,7 @@ pub const Rule = struct {
             deepest = @max(deepest, out[i]);
             const verify = r.shared_costs.get(@intFromFloat(@ceil(rows))) orelse break;
             const extra = (if (paired) |p| p.row else r.row_cost.extraMs(streams, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
-            const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(r.k.hold_costs, k + probes, deepest));
+            const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(costs_table, k + probes, deepest));
             if (now > best) {
                 best = now;
                 keep = k;
@@ -412,7 +416,7 @@ pub const Rule = struct {
                 if (c.* != 0) {
                     st.plain = 0;
                     st.wait = r.k.depth_probe_every;
-                } else c.* = @intFromBool(r.probePlain(st));
+                } else c.* = @intFromBool(r.probePlain(st, streams >= 2));
             }
             for (whos, most, counts, out) |*w, m, c, *o| o.* = try r.headDepth(w, @min(m, @as(i64, c)), probe);
             return;
@@ -469,10 +473,30 @@ pub const Rule = struct {
         try r.observeOverhead(streams, rows, ms, sampled, head_ms);
     }
 
+    /// Hold-cost table for `sampled` (uses sampled_hold_costs when timed, else falls back to greedy hold_costs).
+    pub fn holdCosts(r: *const Rule, sampled: bool) []const HoldCost {
+        if (sampled and r.k.sampled_hold_costs.len > 0) return r.k.sampled_hold_costs;
+        return r.k.hold_costs;
+    }
+
+    /// Modeled head/hold time executed in a shared round: actual calibrated hold pass when `fixed_draft_block`
+    /// and `hold_costs` are active (0 for plain or filler-only rounds), else the legacy step-cost model.
+    pub fn heldMs(r: *const Rule, hold: HoldReport, depths: []const i64, sampled: bool, priced: bool) f64 {
+        if (r.k.fixed_draft_block and r.k.hold_costs.len > 0) {
+            if (hold.streams == 0 or hold.depth == 0) return 0.0;
+            return holdMs(r.holdCosts(sampled), hold.streams, @intCast(hold.depth));
+        }
+        return if (priced) r.pricedHeadMs(depths) else r.headMs(depths);
+    }
+
     /// The independent residual uses the same batching policy as next-draft allocation.
     pub fn observeSharedPrice(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, plain: bool, calibration: bool) !void {
         if (streams > 1 and r.plain_guard and r.confidence_floor == null) {
-            const residual = if (r.shared_costs.get(@intCast(rows))) |forward| ms - forward - head_ms else std.math.nan(f64);
+            var residual = if (r.shared_costs.get(@intCast(rows))) |forward| ms - forward - head_ms else std.math.nan(f64);
+            if (r.k.fixed_draft_block and r.k.hold_costs.len > 0 and std.math.isFinite(residual) and residual < 0.0) {
+                std.log.debug("shared price residual clamped from {d:.3} ms to 0.0 (streams={d}, rows={d}, ms={d:.3}, head_ms={d:.3})", .{ residual, streams, rows, ms, head_ms });
+                residual = 0.0;
+            }
             try r.shared_price.observeHead(r.gpa, streams, rows, residual, head_ms, sampled, plain, calibration, r.k.fixed_draft_block);
         }
     }

@@ -57,4 +57,5 @@ test {
     _ = lanes;
     _ = native_exl3;
     _ = @import("cow_cache_test.zig");
+    _ = @import("dspark_hold_test.zig");
 }

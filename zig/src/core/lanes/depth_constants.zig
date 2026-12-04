@@ -10,10 +10,12 @@ pub const Constants = struct {
     plain_margin: f64 = 1.05, // a drafted depth must beat plain rounds' tokens a ms by this much
     depth_margin: f64 = 1.05, // another depth must beat the one a stream holds by this much: a round's estimate is noisy
     plain_wait_most: u64 = 128, // plain rounds between probes at most
+    shared_plain_wait_most: u64 = 0, // optional cap on plain_wait_most for shared rounds (s >= 2); 0 keeps plain_wait_most
     draft_slack: i64 = 2, // drafts a stream offers past what its last shared round granted it
     grant_slack: i64 = 1, // granted depths: drafts past a grant that verified every draft the stream held
     short_slack: i64 = 0, // granted depths: drafts past a grant that left some of them unverified
     copy_first: bool = false, // a copy ahead takes the next round whole: the head drafts none for it (else one)
     floor_rates: bool = false, // under a confidence floor a greedy stream keeps its rates' depth too (else it drafts the most)
-    hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass by blocks and depth: granted holds must pay for it
+    hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass by blocks and depth (greedy, timed at load)
+    sampled_hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // optional sampled/filtered hold pass timings; empty falls back to hold_costs
 };
