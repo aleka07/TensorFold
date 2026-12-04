@@ -272,6 +272,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_PREFILL_MANY", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack concurrent prompts and warm-turns up to pass_rows into one Forward.stage call; unset or blank is 1)" },
     .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .scope = .inkling2, .kind = .word, .ignore_case = true, .words = &.{ "auto", "0", "1", "off", "on", "false", "true" }, .forms = "auto, 0, 1, off, on, false or true (auto enables decode-in-prefill piggybacking only when the prompt path uses lossless BF16 activations; default auto)" },
     .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .scope = .inkling2, .kind = .u32, .min = 64, .max = 16384, .forms = "interactive prefill chunk rows when other streams are decoding (64..16384; default 2048)" },
+    .{ .name = "TF_INKLING2_LOAD_PREFETCH", .scope = .inkling2, .kind = .u32, .min = 0, .max = 16, .forms = "0 to 16 reader threads for Inkling 2 layer read-ahead when TF_LOAD_PREFETCH is unset (unset or blank is 16)" },
     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },

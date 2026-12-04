@@ -320,6 +320,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_ASYNC_ROCE", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .raw = "2048", .n = 2048 },
     .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .raw = "64", .n = 64 },
+    .{ .name = "TF_INKLING2_LOAD_PREFETCH", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_LOAD_PREFETCH", .raw = "16", .n = 16 },
 };
 
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
