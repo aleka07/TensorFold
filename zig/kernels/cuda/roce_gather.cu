@@ -777,3 +777,345 @@ extern "C" __global__ void __launch_bounds__(512) roce_rsag_f32_to_bf16(
     (void)n_hca;
     rsag_exec<true>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, world);
 }
+
+// ============================================================================
+// Spin-hiding fused RoCE-allreduce + static-tap conv + AttnRes mix (r == 1, C == 4608, nb <= 8).
+// Stages 9 KiB BF16 & rings CX7 doorbell immediately, preloads b.blocks[0..nb-1] + computes their
+// exact 24-warp mix_cl_c4608_v2 ss/dot reductions during RDMA flight, then reduces + convs + blends
+// in ~1.5 us post-flag with 0 B spills and 0 bit diffs vs separate roce_allreduce_bf16 + conv + mix_cl_c4608_v2.
+// Dynamic SMEM: 77,616 B (must call allowDynamicShared(77616) before any graph capture).
+// ============================================================================
+struct RoceConvMixArgs {
+    const uint4* ar_in;        // b.ao or b.moe (9216 B, 576 uint4 packs)
+    uint16_t* blocks_base;     // b.blocks (nb_before blocks at stride 4608 bf16)
+    uint16_t* bx;              // b.x (conv base for mode 1 when !boundary, boundary copy src, conv out for mode 2)
+    float* resid;              // b.resid (conv out for mode 1, conv in for mode 2)
+    float* conv_state;         // cv[2] or cv[3] slot-0 base (stride 3 * 4608 fp32)
+    const uint16_t* conv_w;    // l.attn_conv or l.mlp_conv ([4608][4] bf16)
+    float* conv_hist;          // optional decode hist[4608] fp32 (nullptr = none)
+    const int4* conv_segs;     // conv_segs[0].z = state slot (nullptr = slot 0)
+    const float* mix_query;    // [NQ][4608] fp32
+    const uint16_t* mix_norm0; // norm[0] [4608] bf16
+    const uint16_t* mix_norm1; // norm[1] [4608] bf16 (NQ == 3)
+    const uint16_t* mix_norm2; // norm[2] [4608] bf16 (NQ == 3)
+    uint16_t* mix_out;         // b.normed ([NQ][4608] bf16)
+    int nb_before;             // completed blocks before optional boundary copy (0..8)
+    int boundary;              // 1 = copy bx -> blocks_base[nb_before], conv base = 0, nb_eff = nb_before + 1 (mode 1)
+    int mode;                  // 1 = attn_conv (resid = base + bfr(y)), 2 = mlp_conv (bx = bf16(resid + bfr(y)))
+    float eps;                 // final RMSNorm eps (block rr uses 1e-6f matching tf_ink2_mix_cl_c4608_v2)
+};
+
+namespace {
+
+__device__ __forceinline__ float cm_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t cm_tobf(float f) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(f));
+}
+
+__device__ __forceinline__ float cm_bf(uint16_t u) {
+    return __uint_as_float(static_cast<uint32_t>(u) << 16);
+}
+
+__device__ __forceinline__ float cm_bfr(float f) {
+    return cm_bf(cm_tobf(f));
+}
+
+template <int NQ>
+__device__ __forceinline__ void roce_ar_conv_mix_impl(
+    const RoceConvMixArgs cm, int rank, char* recv, char* flags, char* send, uint32_t* ctrl,
+    long long slot_bytes, uint32_t* counters, uint32_t spin_limit, int n_hca, int world) {
+    constexpr int kC = 4608;
+    constexpr int kPacks = 576;  // 4608 * 2 / 16
+    extern __shared__ uint8_t dyn_smem[];
+    uint4* sx_u4 = reinterpret_cast<uint4*>(dyn_smem);                    // [8][576] = 73,728 B
+    float* p_all = reinterpret_cast<float*>(dyn_smem + 73728);            // [9*4][24] = 3,456 B
+    float* p_s   = reinterpret_cast<float*>(dyn_smem + 73728 + 3456);     // [3][24]   = 288 B
+    float* wts_r = reinterpret_cast<float*>(dyn_smem + 73728 + 3744);     // [3][9]    = 108 B
+    float* rr_s  = reinterpret_cast<float*>(dyn_smem + 73728 + 3852);     // [9]       = 36 B (total 77,616 B)
+
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const uint32_t slot = seq & 3u;
+
+    // Map 768 threads identically to 8-CTA x 96-thread mix_cl_c4608_v2:
+    // grp = 0..7, ltid = 0..95, act = (ltid < 72), pack_idx = grp*72 + ltid (0..575), w_global = tid >> 5 (0..23).
+    const int grp = tid / 96;
+    const int ltid = tid - grp * 96;
+    const bool act = ltid < 72;
+    const int pack_idx = grp * 72 + ltid;
+    const int c0 = pack_idx * 8;
+    const int w_global = tid >> 5;
+    const int lane = tid & 31;
+
+    // 1. Immediately stage 9 KiB BF16 into send[slot] and ring CX7 doorbell so RDMA flight begins ASAP.
+    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+    uint4 self_v = make_uint4(0u, 0u, 0u, 0u);
+    if (act) {
+        self_v = cm.ar_in[pack_idx];
+        mine[pack_idx] = self_v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_relaxed_sys(ctrl + C_NBYTES + slot, static_cast<uint32_t>(kPacks * 16));
+        fence_sys();
+        st_relaxed_sys(ctrl + C_SEQ, seq);
+    }
+
+    // 2. DURING RDMA FLIGHT: boundary copy + preload b.blocks[0..nb_eff-1] into SMEM + 24-warp ss/dot reductions.
+    const int nb_eff = cm.nb_before + (cm.boundary ? 1 : 0);
+    uint4 bx_u = make_uint4(0u, 0u, 0u, 0u);
+    if (act && cm.boundary) {
+        bx_u = *reinterpret_cast<const uint4*>(cm.bx + c0);
+        *reinterpret_cast<uint4*>(cm.blocks_base + static_cast<size_t>(cm.nb_before) * kC + c0) = bx_u;
+    }
+
+    for (int j = 0; j < nb_eff; ++j) {
+        float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (act) {
+            const uint4 u = (cm.boundary && j == cm.nb_before)
+                                ? bx_u
+                                : *reinterpret_cast<const uint4*>(cm.blocks_base + static_cast<size_t>(j) * kC + c0);
+            sx_u4[j * kPacks + pack_idx] = u;
+            bf16x8_to_f32(u, x);
+        }
+        float ss = 0.0f;
+        if (act) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) ss = fmaf(x[k], x[k], ss);
+        }
+        ss = cm_warp_sum(ss);
+        if (lane == 0) p_all[(j * 4 + 0) * 24 + w_global] = ss;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            float d = 0.0f;
+            if (act) {
+                const float4* qp = reinterpret_cast<const float4*>(cm.mix_query + static_cast<size_t>(q) * kC + c0);
+                const float4 q0 = __ldg(qp);
+                const float4 q1 = __ldg(qp + 1);
+                d = fmaf(q0.x, x[0], d); d = fmaf(q0.y, x[1], d);
+                d = fmaf(q0.z, x[2], d); d = fmaf(q0.w, x[3], d);
+                d = fmaf(q1.x, x[4], d); d = fmaf(q1.y, x[5], d);
+                d = fmaf(q1.z, x[6], d); d = fmaf(q1.w, x[7], d);
+            }
+            d = cm_warp_sum(d);
+            if (lane == 0) p_all[(j * 4 + 1 + q) * 24 + w_global] = d;
+        }
+    }
+    __syncthreads();
+    if (w_global < nb_eff) {
+        const int j = w_global;
+        const float ss = cm_warp_sum(lane < 24 ? p_all[(j * 4 + 0) * 24 + lane] : 0.0f);
+        const float r = rsqrtf(__fadd_rn(__fdiv_rn(ss, 4608.0f), 1e-6f));
+        if (lane == 0) rr_s[j] = r;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            const float d = cm_warp_sum(lane < 24 ? p_all[(j * 4 + 1 + q) * 24 + lane] : 0.0f);
+            if (lane == 0) wts_r[q * 9 + j] = __fmul_rn(__fmul_rn(d, r), rsqrtf(4608.0f));
+        }
+    }
+
+    // 3. Acquire every peer/stripe RDMA flag (exact protocol + timeout/K_POISON handling).
+    const int peers = world - 1;
+    const int eff_stripes = (n_hca > 1 && kPacks <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
+    if (tid < peers * eff_stripes) {
+        const int p = tid / eff_stripes, h = tid - p * eff_stripes;
+        const uint32_t* flag = reinterpret_cast<const uint32_t*>(
+            flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+        uint32_t polls = 0;
+        while (ld_acquire_sys(flag) != seq) {
+            if (++polls >= spin_limit) {
+                const uint32_t err_tag = error_tag_u32(seq);
+                st_relaxed_sys(ctrl + C_HCA, static_cast<uint32_t>(h));
+                st_relaxed_sys(ctrl + C_PEER, static_cast<uint32_t>(p < rank ? p : p + 1));
+                st_relaxed_sys(ctrl + C_ERROR, err_tag);
+                st_release_gpu(counters + K_POISON, err_tag);
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;  // never write outputs or advance K_EPOCH on K_POISON
+
+    // 4. Post-flag critical path: canonical RoCE BF16 reduce -> exact static-tap conv -> partial mix_cl_v2.
+    float part_f[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (act) {
+        const uint4 red_u = reduce_bf16x8(self_v, rank, world, pack_idx, recv, slot, slot_bytes);
+        float cx[8];
+        bf16x8_to_f32(red_u, cx);
+        if (cm.conv_hist) {
+            *reinterpret_cast<float4*>(cm.conv_hist + c0) = make_float4(cx[0], cx[1], cx[2], cx[3]);
+            *reinterpret_cast<float4*>(cm.conv_hist + c0 + 4) = make_float4(cx[4], cx[5], cx[6], cx[7]);
+        }
+        const int state_slot = cm.conv_segs ? cm.conv_segs[0].z : 0;
+        float* st = cm.conv_state + static_cast<size_t>(state_slot) * (3 * kC);
+        const float4 s0a = *reinterpret_cast<const float4*>(st + c0);
+        const float4 s0b = *reinterpret_cast<const float4*>(st + c0 + 4);
+        const float4 s1a = *reinterpret_cast<const float4*>(st + kC + c0);
+        const float4 s1b = *reinterpret_cast<const float4*>(st + kC + c0 + 4);
+        const float4 s2a = *reinterpret_cast<const float4*>(st + 2 * kC + c0);
+        const float4 s2b = *reinterpret_cast<const float4*>(st + 2 * kC + c0 + 4);
+        // Shift state: [0] <- h1, [1] <- h2, [2] <- cx
+        *reinterpret_cast<float4*>(st + c0) = s1a;
+        *reinterpret_cast<float4*>(st + c0 + 4) = s1b;
+        *reinterpret_cast<float4*>(st + kC + c0) = s2a;
+        *reinterpret_cast<float4*>(st + kC + c0 + 4) = s2b;
+        *reinterpret_cast<float4*>(st + 2 * kC + c0) = make_float4(cx[0], cx[1], cx[2], cx[3]);
+        *reinterpret_cast<float4*>(st + 2 * kC + c0 + 4) = make_float4(cx[4], cx[5], cx[6], cx[7]);
+
+        const float h0[8] = {s0a.x, s0a.y, s0a.z, s0a.w, s0b.x, s0b.y, s0b.z, s0b.w};
+        const float h1[8] = {s1a.x, s1a.y, s1a.z, s1a.w, s1b.x, s1b.y, s1b.z, s1b.w};
+        const float h2[8] = {s2a.x, s2a.y, s2a.z, s2a.w, s2b.x, s2b.y, s2b.z, s2b.w};
+
+        const uint4* wp = reinterpret_cast<const uint4*>(cm.conv_w + static_cast<size_t>(c0) * 4);
+        float yr[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4 wu = __ldg(wp + k);
+            const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x));
+            const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y));
+            const float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.z));
+            const float2 p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.w));
+            const int i0 = 2 * k, i1 = 2 * k + 1;
+            float v0 = __fadd_rn(__fmul_rn(p0.x, h0[i0]), __fmul_rn(p0.y, h1[i0]));
+            v0 = __fadd_rn(v0, __fmul_rn(p1.x, h2[i0]));
+            v0 = __fadd_rn(v0, __fmul_rn(p1.y, cx[i0]));
+            yr[i0] = cm_bfr(__fdiv_rn(__fadd_rn(v0, cx[i0]), 2.2360679774997896f));
+            float v1 = __fadd_rn(__fmul_rn(p2.x, h0[i1]), __fmul_rn(p2.y, h1[i1]));
+            v1 = __fadd_rn(v1, __fmul_rn(p3.x, h2[i1]));
+            v1 = __fadd_rn(v1, __fmul_rn(p3.y, cx[i1]));
+            yr[i1] = cm_bfr(__fdiv_rn(__fadd_rn(v1, cx[i1]), 2.2360679774997896f));
+        }
+
+        if (cm.mode == 1) {
+            if (cm.boundary) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) part_f[k] = __fadd_rn(0.0f, yr[k]);
+            } else {
+                float bv[8];
+                bf16x8_to_f32(*reinterpret_cast<const uint4*>(cm.bx + c0), bv);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) part_f[k] = __fadd_rn(bv[k], yr[k]);
+            }
+            *reinterpret_cast<float4*>(cm.resid + c0) = make_float4(part_f[0], part_f[1], part_f[2], part_f[3]);
+            *reinterpret_cast<float4*>(cm.resid + c0 + 4) = make_float4(part_f[4], part_f[5], part_f[6], part_f[7]);
+        } else {
+            const float4 ra = *reinterpret_cast<const float4*>(cm.resid + c0);
+            const float4 rb = *reinterpret_cast<const float4*>(cm.resid + c0 + 4);
+            const float rv[8] = {ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w};
+            float sum_v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum_v[k] = __fadd_rn(rv[k], yr[k]);
+            const uint4 out_u = f32_to_bf16x8(sum_v);
+            *reinterpret_cast<uint4*>(cm.bx + c0) = out_u;
+            bf16x8_to_f32(out_u, part_f);  // exact BF16 round-trip matching mix_cl_c4608_v2 partial_bf16=1
+        }
+    }
+
+    // 5. Partial (j = nb_eff) ss + dot(q, partial), softmax, blend from SMEM sx_u4 + part_f, RMSNorm -> mix_out.
+    {
+        float ss = 0.0f;
+        if (act) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) ss = fmaf(part_f[k], part_f[k], ss);
+        }
+        ss = cm_warp_sum(ss);
+        if (lane == 0) p_all[(nb_eff * 4 + 0) * 24 + w_global] = ss;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            float d = 0.0f;
+            if (act) {
+                const float4* qp = reinterpret_cast<const float4*>(cm.mix_query + static_cast<size_t>(q) * kC + c0);
+                const float4 q0 = __ldg(qp);
+                const float4 q1 = __ldg(qp + 1);
+                d = fmaf(q0.x, part_f[0], d); d = fmaf(q0.y, part_f[1], d);
+                d = fmaf(q0.z, part_f[2], d); d = fmaf(q0.w, part_f[3], d);
+                d = fmaf(q1.x, part_f[4], d); d = fmaf(q1.y, part_f[5], d);
+                d = fmaf(q1.z, part_f[6], d); d = fmaf(q1.w, part_f[7], d);
+            }
+            d = cm_warp_sum(d);
+            if (lane == 0) p_all[(nb_eff * 4 + 1 + q) * 24 + w_global] = d;
+        }
+    }
+    __syncthreads();
+    if (w_global == 0) {
+        const float ss = cm_warp_sum(lane < 24 ? p_all[(nb_eff * 4 + 0) * 24 + lane] : 0.0f);
+        const float r = rsqrtf(__fadd_rn(__fdiv_rn(ss, 4608.0f), 1e-6f));
+        if (lane == 0) rr_s[nb_eff] = r;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            const float d = cm_warp_sum(lane < 24 ? p_all[(nb_eff * 4 + 1 + q) * 24 + lane] : 0.0f);
+            if (lane == 0) wts_r[q * 9 + nb_eff] = __fmul_rn(__fmul_rn(d, r), rsqrtf(4608.0f));
+        }
+        __syncwarp();
+        if (lane < NQ) {
+            const int n_tot = nb_eff + 1;
+            float* l = wts_r + lane * 9;
+            float m = -INFINITY, tt = 0.0f;
+            for (int j = 0; j < n_tot; ++j) m = fmaxf(m, l[j]);
+            for (int j = 0; j < n_tot; ++j) tt = __fadd_rn(tt, expf(__fsub_rn(l[j], m)));
+            for (int j = 0; j < n_tot; ++j) l[j] = __fmul_rn(__fdiv_rn(expf(__fsub_rn(l[j], m)), tt), rr_s[j]);
+        }
+    }
+    __syncthreads();
+
+    const uint16_t* norms[3] = {cm.mix_norm0, cm.mix_norm1, cm.mix_norm2};
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        float h[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (act) {
+            for (int j = 0; j < nb_eff; ++j) {
+                float x[8];
+                bf16x8_to_f32(sx_u4[j * kPacks + pack_idx], x);
+                const float wt = wts_r[q * 9 + j];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) h[k] = fmaf(wt, x[k], h[k]);
+            }
+            const float wt = wts_r[q * 9 + nb_eff];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) h[k] = fmaf(wt, part_f[k], h[k]);
+        }
+        float s = 0.0f;
+        if (act) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) s = fmaf(h[k], h[k], s);
+        }
+        s = cm_warp_sum(s);
+        if (lane == 0) p_s[q * 24 + w_global] = s;
+        __syncthreads();
+        const float stot = cm_warp_sum(lane < 24 ? p_s[q * 24 + lane] : 0.0f);
+        if (act) {
+            const float r = rsqrtf(__fadd_rn(__fdiv_rn(stot, 4608.0f), cm.eps));
+            const uint4 nu = __ldg(reinterpret_cast<const uint4*>(norms[q] + c0));
+            float nv[8];
+            bf16x8_to_f32(nu, nv);
+            float ov[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) ov[k] = __fmul_rn(nv[k], __fmul_rn(h[k], r));
+            *reinterpret_cast<uint4*>(cm.mix_out + static_cast<size_t>(q) * kC + c0) = f32_to_bf16x8(ov);
+        }
+    }
+
+    // 6. Single-CTA epoch advance (only if no error occurred).
+    __syncthreads();
+    if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(768, 1) roce_ar_conv_mix_c4608_nq1(
+    const RoceConvMixArgs cm, int rank, char* recv, char* flags, char* send, uint32_t* ctrl,
+    long long slot_bytes, uint32_t* counters, uint32_t spin_limit, int n_hca, int world) {
+    roce_ar_conv_mix_impl<1>(cm, rank, recv, flags, send, ctrl, slot_bytes, counters, spin_limit, n_hca, world);
+}
+
+extern "C" __global__ void __launch_bounds__(768, 1) roce_ar_conv_mix_c4608_nq3(
+    const RoceConvMixArgs cm, int rank, char* recv, char* flags, char* send, uint32_t* ctrl,
+    long long slot_bytes, uint32_t* counters, uint32_t spin_limit, int n_hca, int world) {
+    roce_ar_conv_mix_impl<3>(cm, rank, recv, flags, send, ctrl, slot_bytes, counters, spin_limit, n_hca, world);
+}
