@@ -56,9 +56,11 @@ pub const local_ring = std.mem.alignForward(usize, window + block, 128);
 pub const absorb_rows = engine.prompt_rows;
 const chunk = 1024;
 const row_bytes = taps.len * hidden * 2;
-/// Streams one hold pass batches: 32 rows, mtp.cu's tf_ink2s_mm8_m2 at most.
-pub const max_batch = 4;
+/// Streams one hold pass batches: up to 8 streams (64 rows, mtp.cu's tf_ink2s_q4_tc_m4 at most; single hold at PARALLEL=8).
+pub const max_batch = 8;
 const max_rows = max_batch * block;
+/// Kernel chunk width for kappa_r7_batch and vocab4/vocab8 kernels (<= 4 streams; second slice hits L2 cache).
+const vocab_batch_max = 4;
 
 /// The global layer's ring: the served window, its block, rounded to 128 (a block past the window never wraps).
 pub fn globalRing(context: usize) usize {
@@ -205,13 +207,13 @@ const Kernels = struct {
     mm8f: [2]cuda.Function, // the same, fp32 out: a split rank's partial
     q4_quant_bf16: cuda.Function,
     q4_quant_q8: cuda.Function,
-    q4_tc: [2]cuda.Function, // tf_ink2s_q4_tc_m1 (<= 16 rows), _m2 (<= 32)
-    q4_tc_f32: [2]cuda.Function, // tf_ink2s_q4_tc_f32_m1 (<= 16 rows), _m2 (<= 32): split FP32 partial fallback
+    q4_tc: [3]cuda.Function, // tf_ink2s_q4_tc_m1 (<= 16 rows), _m2 (<= 32), _m4 (<= 64)
+    q4_tc_f32: [3]cuda.Function, // tf_ink2s_q4_tc_f32_m1 (<= 16 rows), _m2 (<= 32), _m4 (<= 64): split FP32 partial fallback
     phi8: cuda.Function,
     vocab8: cuda.Function,
     vocab8_pick: cuda.Function, // fused vocab8 + pick_part + lse_part (no x.logits DRAM traffic)
     vocab8_topk: cuda.Function, // fused vocab8 + block exact top-K (<= 64) for filtered coupled Gumbel-max
-    vocab4_pick: [max_batch]cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part + coupled sample (B=1..4)
+    vocab4_pick: [vocab_batch_max]cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part + coupled sample (B=1..4)
     vocab4_topk: cuda.Function, // fused group-128 INT4 phi + block exact top-K (<= 64)
     ctx_kv_fp8: cuda.Function,
     block_qkv_fp8: cuda.Function,
@@ -245,8 +247,8 @@ const Kernels = struct {
         k.mm8f = .{ try mod.function("tf_ink2s_mm8f_m1"), try mod.function("tf_ink2s_mm8f_m2") };
         k.q4_quant_bf16 = try mod.function("tf_ink2s_q4_quant_bf16");
         k.q4_quant_q8 = try mod.function("tf_ink2s_q4_quant_q8");
-        k.q4_tc = .{ try mod.function("tf_ink2s_q4_tc_m1"), try mod.function("tf_ink2s_q4_tc_m2") };
-        k.q4_tc_f32 = .{ try mod.function("tf_ink2s_q4_tc_f32_m1"), try mod.function("tf_ink2s_q4_tc_f32_m2") };
+        k.q4_tc = .{ try mod.function("tf_ink2s_q4_tc_m1"), try mod.function("tf_ink2s_q4_tc_m2"), try mod.function("tf_ink2s_q4_tc_m4") };
+        k.q4_tc_f32 = .{ try mod.function("tf_ink2s_q4_tc_f32_m1"), try mod.function("tf_ink2s_q4_tc_f32_m2"), try mod.function("tf_ink2s_q4_tc_f32_m4") };
         k.phi8 = try mod.function("tf_ink2s_phi8");
         // k starts undefined: every optional kernel is set either way
         k.attn_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ATTN_FIXED", true)) try mod.function("tf_ink2s_attn_f") else null;
@@ -1088,7 +1090,7 @@ pub const Drafter = struct {
         const walk = try x.timed(io, items[0..1], .walk);
         x.freeSlotPages(0);
         x.step_ms = x.batch_ms[0] / depth;
-        std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule; layers and head {d:.2} ms, walk {d:.2} ms); {d} blocks batched {d:.2} / {d:.2} / {d:.2} ms", .{ x.batch_ms[0], x.step_ms, enc, walk, max_batch, x.batch_ms[1], x.batch_ms[2], x.batch_ms[3] });
+        std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule; layers and head {d:.2} ms, walk {d:.2} ms); {d} blocks batched 2/4/{d}: {d:.2} / {d:.2} / {d:.2} ms", .{ x.batch_ms[0], x.step_ms, enc, walk, max_batch, max_batch, x.batch_ms[1], x.batch_ms[3], x.batch_ms[max_batch - 1] });
     }
 
     fn timed(x: *Drafter, io: std.Io, items: []const BatchItem, what: enum { both, encode, walk }) !f64 {
@@ -1219,13 +1221,26 @@ pub const Drafter = struct {
     /// absorbed prompt rows, else row dots.
     fn matmul(x: *Drafter, in: u64, rows: usize, w: Linear, out: u64, out_bf16: bool) !void {
         if (w.codes != 0 and rows <= max_rows and out_bf16) {
-            var a: cuda.Args = .{};
-            a.add(in);
-            a.add(@as(i32, @intCast(w.k)));
-            for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
-            for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
-            if (w.q4) return go(x.k.q4_tc[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
-            return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+            if (w.q4) {
+                var a: cuda.Args = .{};
+                a.add(in);
+                a.add(@as(i32, @intCast(w.k)));
+                for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
+                for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
+                const qi: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else 2;
+                return go(x.k.q4_tc[qi], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
+            }
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += 32) {
+                const m = @min(32, rows - r0);
+                var a: cuda.Args = .{};
+                a.add(in + r0 * w.k * 2);
+                a.add(@as(i32, @intCast(w.k)));
+                for ([_]u64{ w.codes, w.scale, out + r0 * w.n * 2 }) |v| a.add(v);
+                for ([_]usize{ w.n, m, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
+                try go(x.k.mm8[@intFromBool(m > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+            }
+            return;
         }
         if (w.ptr == 0) return error.DSparkNoBf16Weight;
         if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
@@ -1434,15 +1449,25 @@ pub const Drafter = struct {
         }
         const bytes = rows * hidden * 4;
         const mine = x.gath + sp.rank * bytes;
-        var a: cuda.Args = .{};
-        a.add(in);
-        a.add(@as(i32, @intCast(w.k)));
-        for ([_]u64{ w.codes, w.scale, mine }) |v| a.add(v);
-        for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
         if (w.q4) {
-            try go(x.k.q4_tc_f32[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
+            var a: cuda.Args = .{};
+            a.add(in);
+            a.add(@as(i32, @intCast(w.k)));
+            for ([_]u64{ w.codes, w.scale, mine }) |v| a.add(v);
+            for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
+            const qi: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else 2;
+            try go(x.k.q4_tc_f32[qi], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
         } else {
-            try go(x.k.mm8f[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += 32) {
+                const m = @min(32, rows - r0);
+                var a: cuda.Args = .{};
+                a.add(in + r0 * w.k * 2);
+                a.add(@as(i32, @intCast(w.k)));
+                for ([_]u64{ w.codes, w.scale, mine + r0 * w.n * 4 }) |v| a.add(v);
+                for ([_]usize{ w.n, m, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
+                try go(x.k.mm8f[@intFromBool(m > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+            }
         }
         try sp.group.allGather(x.s, mine, x.gath, bytes);
         var b: cuda.Args = .{};
@@ -1651,14 +1676,18 @@ pub const Drafter = struct {
         // row 0 between them unread), and each stream's Markov contexts with its newest f
         if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
         if (depth == 7 and H == 4608 and B <= max_batch) {
-            var k: cuda.Args = .{};
-            k.add(x.x + H * 2);
-            k.add(@as(i64, block * H));
-            for ([_]u64{ x.newests, x.rnn, x.rnn_bias, x.kappa }) |v| k.add(v);
-            k.add(@as(i64, depth * 3 * rank));
-            k.add(@as(i32, @intCast(B)));
-            k.add(@as(i32, rank));
-            try go(x.k.kappa_batch, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
+            var b0: usize = 0;
+            while (b0 < B) : (b0 += vocab_batch_max) {
+                const nb = @min(vocab_batch_max, B - b0);
+                var k: cuda.Args = .{};
+                k.add(x.x + (b0 * block + 1) * H * 2);
+                k.add(@as(i64, block * H));
+                for ([_]u64{ x.newests + b0 * 8, x.rnn, x.rnn_bias, x.kappa + b0 * depth * 3 * rank * 4 }) |v| k.add(v);
+                k.add(@as(i64, depth * 3 * rank));
+                k.add(@as(i32, @intCast(nb)));
+                k.add(@as(i32, rank));
+                try go(x.k.kappa_batch, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
+            }
         } else {
             for (items, 0..) |it, b| {
                 var k: cuda.Args = .{};
@@ -1830,14 +1859,18 @@ pub const Drafter = struct {
             }
         }
         if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
-        var k: cuda.Args = .{};
-        k.add(x.x + H * 2);
-        k.add(@as(i64, block * H));
-        for ([_]u64{ x.newests, x.rnn, x.rnn_bias, x.kappa }) |v| k.add(v);
-        k.add(@as(i64, depth * 3 * rank));
-        k.add(@as(i32, @intCast(B)));
-        k.add(@as(i32, rank));
-        try go(x.k.kappa_batch, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
+        var b0: usize = 0;
+        while (b0 < B) : (b0 += vocab_batch_max) {
+            const nb = @min(vocab_batch_max, B - b0);
+            var k: cuda.Args = .{};
+            k.add(x.x + (b0 * block + 1) * H * 2);
+            k.add(@as(i64, block * H));
+            for ([_]u64{ x.newests + b0 * 8, x.rnn, x.rnn_bias, x.kappa + b0 * depth * 3 * rank * 4 }) |v| k.add(v);
+            k.add(@as(i64, depth * 3 * rank));
+            k.add(@as(i32, @intCast(nb)));
+            k.add(@as(i32, rank));
+            try go(x.k.kappa_batch, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
+        }
     }
 
     /// Drafts for every held stream, its deepest's steps: each step's states and latents, the folded logits
@@ -1907,21 +1940,25 @@ pub const Drafter = struct {
             g.add(@as(i32, rank));
             try go(x.k.rnn_gate, x.s, .{ .x = @intCast(B) }, rank, &g);
             if (fused_vp and filtered) {
-                var b: cuda.Args = .{};
-                b.add(x.base + j * V * 2);
-                b.add(@as(i64, @intCast(block * V)));
-                for ([_]u64{ x.latent, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
-                b.add(x.cap);
-                b.add(@as(i32, @intCast(x.nvalid)));
-                b.add(@as(i32, @intCast(V)));
-                b.add(@as(i32, @intCast(B)));
-                b.add(x.picks);
-                b.add(x.sums);
-                b.add(x.walk_sample_meta);
-                b.add(@as(i32, @intCast(j)));
-                b.add(@as(i32, @intCast(x.vlo)));
-                b.add(x.topk_parts);
-                try go(if (x.phi_q4) x.k.vocab4_topk else x.k.vocab8_topk, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                var s0: usize = 0;
+                while (s0 < B) : (s0 += vocab_batch_max) {
+                    const nb = @min(vocab_batch_max, B - s0);
+                    var b: cuda.Args = .{};
+                    b.add(x.base + (s0 * block + j) * V * 2);
+                    b.add(@as(i64, @intCast(block * V)));
+                    for ([_]u64{ x.latent + s0 * rank * 2, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
+                    b.add(x.cap);
+                    b.add(@as(i32, @intCast(x.nvalid)));
+                    b.add(@as(i32, @intCast(V)));
+                    b.add(@as(i32, @intCast(nb)));
+                    b.add(x.picks + s0 * parts * 8);
+                    b.add(x.sums + s0 * parts * 4);
+                    b.add(x.walk_sample_meta + s0 * @sizeOf(WalkSampleMeta));
+                    b.add(@as(i32, @intCast(j)));
+                    b.add(@as(i32, @intCast(x.vlo)));
+                    b.add(x.topk_parts + s0 * parts * dspark_topk_max * @sizeOf(DsparkCand));
+                    try go(if (x.phi_q4) x.k.vocab4_topk else x.k.vocab8_topk, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                }
                 if (x.split) |sp| {
                     const shard_bytes = B * @sizeOf(DsparkShardTopK);
                     const mine = x.topk_pairs + sp.rank * shard_bytes;
@@ -1967,20 +2004,24 @@ pub const Drafter = struct {
                 continue;
             }
             if (fused_vp) {
-                var b: cuda.Args = .{};
-                b.add(x.base + j * V * 2);
-                b.add(@as(i64, @intCast(block * V)));
-                for ([_]u64{ x.latent, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
-                b.add(x.cap);
-                b.add(@as(i32, @intCast(x.nvalid)));
-                b.add(@as(i32, @intCast(V)));
-                b.add(@as(i32, @intCast(B)));
-                b.add(x.picks);
-                b.add(if (x.chances_on) x.sums else @as(u64, 0));
-                b.add(x.walk_sample_meta);
-                b.add(@as(i32, @intCast(j)));
-                b.add(@as(i32, @intCast(x.vlo)));
-                try go(if (x.phi_q4) x.k.vocab4_pick[B - 1] else x.k.vocab8_pick, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                var s0: usize = 0;
+                while (s0 < B) : (s0 += vocab_batch_max) {
+                    const nb = @min(vocab_batch_max, B - s0);
+                    var b: cuda.Args = .{};
+                    b.add(x.base + (s0 * block + j) * V * 2);
+                    b.add(@as(i64, @intCast(block * V)));
+                    for ([_]u64{ x.latent + s0 * rank * 2, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
+                    b.add(x.cap);
+                    b.add(@as(i32, @intCast(x.nvalid)));
+                    b.add(@as(i32, @intCast(V)));
+                    b.add(@as(i32, @intCast(nb)));
+                    b.add(x.picks + s0 * parts * 8);
+                    b.add(if (x.chances_on) x.sums + s0 * parts * 4 else @as(u64, 0));
+                    b.add(x.walk_sample_meta + s0 * @sizeOf(WalkSampleMeta));
+                    b.add(@as(i32, @intCast(j)));
+                    b.add(@as(i32, @intCast(x.vlo)));
+                    try go(if (x.phi_q4) x.k.vocab4_pick[nb - 1] else x.k.vocab8_pick, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                }
             } else {
                 for (0..B) |s_| {
                     var b: cuda.Args = .{};
@@ -2282,7 +2323,7 @@ test "split: two ranks take half the heads, key heads and intermediate rows, and
     try std.testing.expectEqual(laneBytes(262144) - hidden * 2 - 256, 2 * (laneBytesAt(262144, 4) - hidden * 2 - 256));
     // o's and down's K halves stay whole 64-column chunks (tf_ink2s_mm8f), and a step's items fit one put
     try std.testing.expect(a.heads.len() * head_dim % 64 == 0 and a.inter.len() % 64 == 0);
-    try std.testing.expect(16 * item_words <= follow_steps.put_ids and max_batch * hold_item_words <= follow_steps.put_ids and pair_bytes % 16 == 0 and topk_pair_bytes % 16 == 0);
+    try std.testing.expect(16 * item_words <= follow_steps.put_ids and max_batch * hold_item_words <= follow_steps.mbox_ids and pair_bytes % 16 == 0 and topk_pair_bytes % 16 == 0);
 }
 
 test "dspark: stochastic chancesFn chains calibrated coupled probabilities and guards disabled coupling" {

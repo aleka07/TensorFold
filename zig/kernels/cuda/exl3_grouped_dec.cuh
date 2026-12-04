@@ -172,19 +172,17 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
 // W=8 with W8_SPLIT2_TREE=true computes (((w0+w1)+w2)+w3) + (((w4+w5)+w6)+w7) in one CTA with sk=1, matching
 // stock W=4 g_sk=2 bit-for-bit (0-ULP) across all row counts (eliminating the r=1 vs r>=2 g_sk parity split).
 template <int CB, int K2, int NT, int STAGES>
-__device__ __forceinline__ void warp_tiles_ring_fast(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
-                                                     const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
-                                                     const int (&r1)[1], int lane, float (&acc)[1][NT][2][4],
+__device__ __forceinline__ void warp_tiles_ring_fast(const uint32_t* T, int ntiles, int nkt,
+                                                     const half* p0, const half* p1,
+                                                     int lane, float (&acc)[1][NT][2][4],
                                                      uint32_t* ring) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SW = NT * TW, PIECES = SW / 4;
-    const bool ok0 = r0[0] >= 0, ok1 = r1[0] >= 0;
-    const size_t kstride = (size_t)ntiles * TW;
-    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+    const int kstride = ntiles * TW;
     int word, offset;
     lane_start<K2>(lane, word, offset);
     auto issue = [&](int i) {
         if (i < nkt) {
-            const uint32_t* src = tb + (size_t)i * kstride;
+            const uint32_t* src = T + (size_t)i * (size_t)kstride;
             uint32_t* dst = ring + (i % STAGES) * SW;
 #pragma unroll
             for (int q = lane; q < PIECES; q += 32) tf_common::cp16(dst + 4 * q, src + 4 * q);
@@ -198,12 +196,12 @@ __device__ __forceinline__ void warp_tiles_ring_fast(const uint32_t* T, int ntil
         __syncwarp();
         issue(i + STAGES - 1);
         const uint32_t* st = ring + (i % STAGES) * SW;
-        const int k = (kt0 + i) * 16;
-        uint32_t a[1][4];
-        a[0][0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
-        a[0][1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
-        a[0][2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
-        a[0][3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
+        const int k = i * 16;
+        uint32_t a[4];
+        a[0] = p0 ? *reinterpret_cast<const uint32_t*>(p0 + k) : 0u;
+        a[1] = p1 ? *reinterpret_cast<const uint32_t*>(p1 + k) : 0u;
+        a[2] = p0 ? *reinterpret_cast<const uint32_t*>(p0 + k + 8) : 0u;
+        a[3] = p1 ? *reinterpret_cast<const uint32_t*>(p1 + k + 8) : 0u;
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             uint32_t w[LW];
@@ -211,8 +209,8 @@ __device__ __forceinline__ void warp_tiles_ring_fast(const uint32_t* T, int ntil
             for (int l = 0; l < LW; ++l) w[l] = st[j * TW + (word + l) % TW];
             uint32_t b0[2], b1[2];
             decode_lane<K2, CB>(w, lane, b0, b1);
-            mma16816(acc[0][j][0], a[0], b0);
-            mma16816(acc[0][j][1], a[0], b1);
+            mma16816(acc[0][j][0], a, b0);
+            mma16816(acc[0][j][1], a, b1);
         }
     }
     tf_common::cp_wait<0>();
@@ -224,13 +222,13 @@ __device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nb
     if (u >= a.ucount[0]) return;
     const int TILES = (a.maxm + M - 1) / M;
     const int mtile = zz % TILES;
-    const int split = (zz / TILES) % a.sk;
-    const int mat = zz / TILES / a.sk;
-    const half* X = SHARED_IN ? a.x0 : (mat ? a.x1 : a.x0);
+    const int split0 = (zz / TILES) % a.sk;
+    const int mat0 = zz / TILES / a.sk;
+    const half* X = SHARED_IN ? a.x0 : (mat0 ? a.x1 : a.x0);
     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
     if (a.standard && e == a.skip) return;
-    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
-    const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
+    const uint32_t* T0 = reinterpret_cast<const uint32_t*>(mat0 ? a.tp1[e] : a.tp0[e]);
+    const int k2 = mat0 ? a.k2_1[e] : a.k2_0[e];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
     const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4);
@@ -249,14 +247,12 @@ __device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nb
     }
     __syncthreads();
     if (rows_sh[0] < 0) return;
-    const int r0[1] = {rows_sh[g]}, r1[1] = {rows_sh[g + 8]};
-    const int xr0 = r0[0] < 0 ? 0 : (SHARED_IN ? r0[0] / a.slots : r0[0]);
-    const int xr1 = r1[0] < 0 ? 0 : (SHARED_IN ? r1[0] / a.slots : r1[0]);
-    const half* x0[1] = {X + (size_t)xr0 * a.k + 2 * t};
-    const half* x1[1] = {X + (size_t)xr1 * a.k + 2 * t};
+    const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
     const int per_warp = (a.k >> 4) / a.sk / W;
-    const int kt0 = split * (per_warp * W) + warp * per_warp;
-    const int nt0 = nblock * NT;
+    const int kt0 = split0 * (per_warp * W) + warp * per_warp;
+    const half* p0 = r0 < 0 ? nullptr : X + (size_t)(SHARED_IN ? r0 / a.slots : r0) * a.k + kt0 * 16 + 2 * t;
+    const half* p1 = r1 < 0 ? nullptr : X + (size_t)(SHARED_IN ? r1 / a.slots : r1) * a.k + kt0 * 16 + 2 * t;
+    const int nt0_init = nblock * NT;
 
     float acc[1][NT][2][4];
 #pragma unroll
@@ -268,18 +264,21 @@ __device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nb
 
     switch (k2) {
         case 4:
-            warp_tiles_ring_fast<CB, 4, NT, STAGES>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+            warp_tiles_ring_fast<CB, 4, NT, STAGES>(T0 + ((size_t)kt0 * NTILES + nt0_init) * tile_words<4>(), NTILES, per_warp, p0, p1, lane, acc, sh + warp * RING);
             break;
         case 6:
-            warp_tiles_ring_fast<CB, 6, NT, STAGES>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+            warp_tiles_ring_fast<CB, 6, NT, STAGES>(T0 + ((size_t)kt0 * NTILES + nt0_init) * tile_words<6>(), NTILES, per_warp, p0, p1, lane, acc, sh + warp * RING);
             break;
         case 8:
-            warp_tiles_ring_fast<CB, 8, NT, STAGES>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+            warp_tiles_ring_fast<CB, 8, NT, STAGES>(T0 + ((size_t)kt0 * NTILES + nt0_init) * tile_words<8>(), NTILES, per_warp, p0, p1, lane, acc, sh + warp * RING);
             break;
         default:
             __trap();
     }
 
+    const int split = (zz / TILES) % a.sk;
+    const int mat = zz / TILES / a.sk;
+    const int nt0 = nblock * NT;
     float (*red)[M][PN * 16] = reinterpret_cast<float (*)[M][PN * 16]>(sh);
 #pragma unroll
     for (int pass = 0; pass < PASSES; ++pass) {

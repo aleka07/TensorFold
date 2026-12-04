@@ -1811,6 +1811,93 @@ __device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int l
     }
 }
 
+// MT=4 (33..64 rows, B=5..8 DSpark hold): streams L1/L2-resident BF16 activations per m-tile against SMEM-resident
+// Q4 weights so all 64 rows read each Q4 weight byte from DRAM once with 0 B spills and <40 KiB static SMEM.
+template <bool OUT_F32 = false>
+__device__ __forceinline__ void q4_tc_body_m4(const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
+                                              const float* __restrict__ scale, void* __restrict__ out, int ldo,
+                                              int rows, int N, int K) {
+    constexpr int WK = 8, NT = 2, MT = 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int c0 = static_cast<int>(blockIdx.x) * 16;
+    const int ng = K >> 7;
+    __shared__ __align__(16) uint8_t wsh[WK][8][80];  // 5,120 B
+    __shared__ float red[WK][MT * 16][16];             // 32,768 B (37,888 B total)
+
+    const uint16_t* xr0[MT];
+    const uint16_t* xr1[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        xr0[m] = (m * 16 + g < rows) ? x + static_cast<size_t>(m * 16 + g) * ldx : nullptr;
+        xr1[m] = (m * 16 + 8 + g < rows) ? x + static_cast<size_t>(m * 16 + 8 + g) * ldx : nullptr;
+    }
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < NT; ++i)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[m][i][c] = 0.0f;
+
+    for (int grp = warp; grp < ng; grp += WK) {
+        const int k0 = grp << 7;
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            const int col = c0 + i * 8 + g;
+            const bool ok = col < N;
+            const uint8_t* wp = W + static_cast<size_t>(ok ? col : 0) * (K >> 1) + (grp << 6);
+            const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
+            const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(wsh[warp][g] + t * 16) = u0;
+            __syncwarp();
+            const uint8_t* row8 = wsh[warp][g];
+            const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
+            const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const uint32_t* p0 = xr0[m] ? reinterpret_cast<const uint32_t*>(xr0[m] + k0) : nullptr;
+                const uint32_t* p1 = xr1[m] ? reinterpret_cast<const uint32_t*>(xr1[m] + k0) : nullptr;
+                float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int kt = 0; kt < 8; ++kt) {
+                    const uint32_t a0 = p0 ? __ldg(p0 + kt * 8 + t) : 0u;
+                    const uint32_t a1 = p1 ? __ldg(p1 + kt * 8 + t) : 0u;
+                    const uint32_t a2 = p0 ? __ldg(p0 + kt * 8 + 4 + t) : 0u;
+                    const uint32_t a3 = p1 ? __ldg(p1 + kt * 8 + 4 + t) : 0u;
+                    const uint32_t pw0 = row8[kt * 8 + t];
+                    const uint32_t pw1 = row8[kt * 8 + 4 + t];
+                    mma_bf16(f, a0, a1, a2, a3, i4x2_to_bf16x2(pw0), i4x2_to_bf16x2(pw1));
+                }
+                acc[m][i][0] += f[0] * s0;
+                acc[m][i][1] += f[1] * s1;
+                acc[m][i][2] += f[2] * s0;
+                acc[m][i][3] += f[3] * s1;
+            }
+            __syncwarp();
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            red[warp][m * 16 + g][i * 8 + 2 * t] = acc[m][i][0];
+            red[warp][m * 16 + g][i * 8 + 2 * t + 1] = acc[m][i][1];
+            red[warp][m * 16 + 8 + g][i * 8 + 2 * t] = acc[m][i][2];
+            red[warp][m * 16 + 8 + g][i * 8 + 2 * t + 1] = acc[m][i][3];
+        }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < MT * 16 * 16; idx += 256) {
+        const int r = idx >> 4, cl = idx & 15, col = c0 + cl;
+        if (r < rows && col < N) {
+            float sum = red[0][r][cl];
+#pragma unroll
+            for (int w = 1; w < WK; ++w) sum += red[w][r][cl];
+            if constexpr (OUT_F32) static_cast<float*>(out)[static_cast<size_t>(r) * ldo + col] = sum;
+            else static_cast<uint16_t*>(out)[static_cast<size_t>(r) * ldo + col] = ink2s::tobf(sum);
+        }
+    }
+}
+
 }  // namespace ink2s_q4
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_quant_bf16(
@@ -1881,6 +1968,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_m2(
     ink2s_q4::q4_tc_body<2, false>(x, ldx, W, scale, out, ldo, rows, N, K);
 }
 
+extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_m4(
+    const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
+    uint16_t* __restrict__ out, int ldo, int rows, int N, int K) {
+    ink2s_q4::q4_tc_body_m4<false>(x, ldx, W, scale, out, ldo, rows, N, K);
+}
+
 extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_f32_m1(
     const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
     float* __restrict__ out, int ldo, int rows, int N, int K) {
@@ -1891,6 +1984,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_f32_m2(
     const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
     float* __restrict__ out, int ldo, int rows, int N, int K) {
     ink2s_q4::q4_tc_body<2, true>(x, ldx, W, scale, out, ldo, rows, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_f32_m4(
+    const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
+    float* __restrict__ out, int ldo, int rows, int N, int K) {
+    ink2s_q4::q4_tc_body_m4<true>(x, ldx, W, scale, out, ldo, rows, N, K);
 }
 
 // Fused DSpark vocab4 (group-128 symmetric INT4 phi) + pick_part + lse_part + coupled Gumbel sampling.

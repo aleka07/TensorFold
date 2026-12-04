@@ -19,6 +19,7 @@ const Layout = layout.Layout;
 const slots = layout.slots;
 const flag_stride = layout.flag_stride;
 pub const max_world = layout.max_world;
+pub const mbox_max_payload = layout.mbox_max_payload;
 pub const peerIndex = layout.peerIndex;
 pub const senderOf = layout.senderOf;
 pub const firstUnreachable = layout.firstUnreachable;

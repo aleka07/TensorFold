@@ -11,15 +11,15 @@ pub const ctrl_bytes = 256; // 64 u32 words: fits c_probe for max_world * max_hc
 /// Must match SINGLE_STRIPE_MAX_PACKS * 16 in zig/kernels/cuda/roce_gather.cu.
 pub const single_stripe_max: usize = 32 * 1024;
 
-/// Host-only RoCE control mailbox (for follow.zig <= 384 B control envelopes, zero GPU sync):
+/// Host-only RoCE control mailbox (for follow.zig <= 448 B control envelopes, zero GPU sync):
 /// Each 512 B slot stores: [0..8) seq_head: u64, [8..12) msg_len: u32, [12..16) pad: u32,
-/// [16..400) payload: [384]u8, [400..408) seq_tail: u64 (wire_bytes = 408 <= 512 inline limit).
+/// [16..464) payload: [448]u8, [464..472) seq_tail: u64 (wire_bytes = 472 <= 512 inline limit).
 pub const mbox_slots = 16;
 pub const mbox_slot_bytes = 512;
-pub const mbox_max_payload = 384;
+pub const mbox_max_payload = 448;
 pub const mbox_payload_off = 16;
-pub const mbox_tail_off = mbox_payload_off + mbox_max_payload; // 400
-pub const mbox_wire_bytes = mbox_tail_off + 8; // 408
+pub const mbox_tail_off = mbox_payload_off + mbox_max_payload; // 464
+pub const mbox_wire_bytes = mbox_tail_off + 8; // 472
 pub const mbox_ack_every: u64 = 4;
 pub const mbox_bytes = 2 * mbox_slots * mbox_slot_bytes + max_world * flag_stride;
 
