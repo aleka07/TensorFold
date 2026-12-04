@@ -249,3 +249,145 @@ test "inkling2 kernels: decode attention takes the prefetching kernels by cache 
     try t.expect(!k.convPreps(&kern, 1));
     try t.expectEqual(@as(usize, 88), @sizeOf(k.ConvPrep)); // attention.cu's ConvPrep
 }
+
+test "inkling2 kernels: PreexpCache hoists immutable completed chunks within a layer and never aliases active/overflow slots" {
+    const slab_bytes: usize = 2 * 16384 * 256; // 8 MiB per 16K global chunk at TP4 (2 KV heads)
+    // Single-slot buffer: persistCap=0, never caches, always uses base
+    var single: k.PreexpCache = .{ .base = 0x1000_0000, .bytes = slab_bytes };
+    try t.expectEqual(@as(u32, 1), single.maxSlots(slab_bytes));
+    try t.expectEqual(@as(u32, 0), single.persistCap(slab_bytes));
+    try t.expectEqual(k.PreexpCache.Slot{ .ptr = 0x1000_0000, .hit = false }, single.slotFor(0, slab_bytes, true));
+    single.recordCompleted(2, slab_bytes, true);
+    try t.expectEqual(@as(u32, 0), single.cached_full);
+
+    // 3-slot buffer: persistCap=2 (slots 0, 1 persistent; slot 2 reserved tail/overflow)
+    var cache: k.PreexpCache = .{ .base = 0x2000_0000, .bytes = 3 * slab_bytes };
+    try t.expectEqual(@as(u32, 3), cache.maxSlots(slab_bytes));
+    try t.expectEqual(@as(u32, 2), cache.persistCap(slab_bytes));
+
+    // Launch-count verification across 4 slices at 64K + chunk boundary straddling + overflow
+    const Rec = struct {
+        var expand_calls: usize = 0;
+        var attn_calls: usize = 0;
+        var last_expand_ptr: u64 = 0;
+        var last_attn_ptr: u64 = 0;
+        fn launch(f: cuda.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            const id = @intFromPtr(f);
+            if (id == 10) {
+                expand_calls += 1;
+                if (params) |pp| last_expand_ptr = @as(*const u64, @ptrCast(@alignCast(pp[11].?))).*;
+            } else if (id == 11) {
+                attn_calls += 1;
+                if (params) |pp| last_attn_ptr = @as(*const u64, @ptrCast(@alignCast(pp[14].?))).*;
+            }
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Rec.launch;
+    const fun = struct {
+        fn of(drv: *const cuda.Driver, i: usize) cuda.Function {
+            return .{ .d = drv, .handle = @ptrFromInt(i) };
+        }
+    };
+    const x = fun.of(&d, 1);
+    var kern: k.Kernels = .{
+        .mod = .{ .d = &d, .handle = null },
+        .prep = x,
+        .rel_table = x,
+        .attn = x,
+        .merge = x,
+        .attn_fold = x,
+        .pmod = .{ .d = &d, .handle = null },
+        .attn_prompt = x,
+        .prep8 = x,
+        .attn8 = x,
+        .attn_fold8 = x,
+        .attn_prompt8 = x,
+        .prep4 = x,
+        .attn4 = x,
+        .attn_fold4 = x,
+        .attn_prompt4 = x,
+        .attn_prompt4_fp8 = x,
+        .expand_kv4_fp8 = fun.of(&d, 10),
+        .attn_prompt4_fp8_preexp = fun.of(&d, 11),
+        .prompt4_fp8 = true,
+        .prompt4_preexp = true,
+        .prompt4_preexp_hoist = true,
+        .merge4 = fun.of(&d, 12),
+        .prep_conv = .{ x, x, x },
+        .prep_conv4_rel = x,
+        .conv_prep = true,
+        .attn_db = .{ x, x, x },
+        .attn_db4r = x,
+        .attn_sl_prompt4 = x,
+        .sliding_snap = x,
+        .db = .off,
+    };
+    const s: cuda.Stream = .{ .d = &d, .handle = null };
+    const l = k.Layer.global(131072);
+    const kv4: k.Cache = .{ .k = 1, .v = 1, .ks = 1, .vs = 1, .int4 = true };
+
+    // 1) Boundary straddling: sl0 ends at 16382 (0 completed), sl1 ends at 18430 (chunk 0 now complete!), sl2 ends at 20478
+    var c_straddle: k.PreexpCache = .{ .base = 0x3000_0000, .bytes = 8 * slab_bytes };
+    Rec.expand_calls = 0;
+    Rec.attn_calls = 0;
+    const base_r: k.Rows = .{ .rows = 2048, .heads = 12, .kv_heads = 2, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 16382, .streams = 1, .no_split = true };
+    try k.attendWithCache(&kern, s, base_r, l, 4, 2048 * 12 * 4, 0, kv4, 0, 0, 0, 0, 0, 0, null, &c_straddle);
+    try t.expectEqual(@as(usize, 1), Rec.expand_calls);
+    try t.expectEqual(@as(u32, 0), c_straddle.cached_full); // chunk 0 still incomplete!
+
+    var r1 = base_r;
+    r1.last_pos = 18430;
+    try k.attendWithCache(&kern, s, r1, l, 4, 2048 * 12 * 4, 0, kv4, 0, 0, 0, 0, 0, 0, null, &c_straddle);
+    try t.expectEqual(@as(usize, 3), Rec.expand_calls); // re-expanded chunk 0 (now complete) + chunk 1
+    try t.expectEqual(@as(u32, 1), c_straddle.cached_full);
+
+    var r2 = base_r;
+    r2.last_pos = 20478;
+    try k.attendWithCache(&kern, s, r2, l, 4, 2048 * 12 * 4, 0, kv4, 0, 0, 0, 0, 0, 0, null, &c_straddle);
+    try t.expectEqual(@as(usize, 4), Rec.expand_calls); // chunk 0 HIT, only chunk 1 expanded!
+    try t.expectEqual(@as(usize, 5), Rec.attn_calls);
+
+    // 2) Overflow: 3-slot cache (persistCap=2) over 4 live chunks (pos 57344..65535 across 4 slices)
+    Rec.expand_calls = 0;
+    Rec.attn_calls = 0;
+    for (0..4) |sl| {
+        var rr = base_r;
+        rr.last_pos = @intCast(57344 + (sl + 1) * 2048 - 1);
+        try k.attendWithCache(&kern, s, rr, l, 4, 2048 * 12 * 4, 0, kv4, 0, 0, 0, 0, 0, 0, null, &cache);
+    }
+    // sl0: 4 expands (ci=0,1 in persistent slots 0,1; ci=2,3 in tail slot 2) -> cached_full = 2
+    // sl1..3: ci=0,1 HIT; ci=2,3 miss in tail slot 2 -> 2 expands/slice => 4 + 3*2 = 10 expands (vs 16 unhoisted)
+    try t.expectEqual(@as(usize, 10), Rec.expand_calls);
+    try t.expectEqual(@as(usize, 16), Rec.attn_calls);
+    try t.expectEqual(@as(u32, 2), cache.cached_full);
+    try t.expectEqual(@as(u64, 0x2000_0000 + 2 * slab_bytes), Rec.last_expand_ptr);
+    try t.expectEqual(@as(u64, 0x2000_0000 + 2 * slab_bytes), Rec.last_attn_ptr);
+
+    // 3) Full 64K cache (persistCap >= 4): 4 slices at 56K..64K -> 4 expands on sl0 + 1 active-chunk expand on sl1..3 = 7 (vs 16)
+    var big: k.PreexpCache = .{ .base = 0x4000_0000, .bytes = 10 * slab_bytes };
+    Rec.expand_calls = 0;
+    Rec.attn_calls = 0;
+    for (0..4) |sl| {
+        var rr = base_r;
+        rr.last_pos = @intCast(57344 + (sl + 1) * 2048 - 1);
+        try k.attendWithCache(&kern, s, rr, l, 4, 2048 * 12 * 4, 0, kv4, 0, 0, 0, 0, 0, 0, null, &big);
+    }
+    try t.expectEqual(@as(usize, 7), Rec.expand_calls);
+    try t.expectEqual(@as(usize, 16), Rec.attn_calls);
+    try t.expectEqual(@as(u32, 4), big.cached_full);
+
+    // 4) Opt-out prompt4_preexp_hoist = false: always 16 expands into base slot
+    kern.prompt4_preexp_hoist = false;
+    var off_cache: k.PreexpCache = .{ .base = 0x5000_0000, .bytes = 10 * slab_bytes };
+    Rec.expand_calls = 0;
+    for (0..4) |sl| {
+        var rr = base_r;
+        rr.last_pos = @intCast(57344 + (sl + 1) * 2048 - 1);
+        try k.attendWithCache(&kern, s, rr, l, 4, 2048 * 12 * 4, 0, kv4, 0, 0, 0, 0, 0, 0, null, &off_cache);
+    }
+    try t.expectEqual(@as(usize, 16), Rec.expand_calls);
+    try t.expectEqual(@as(u32, 0), off_cache.cached_full);
+    try t.expectEqual(@as(u64, 0x5000_0000), Rec.last_expand_ptr);
+}

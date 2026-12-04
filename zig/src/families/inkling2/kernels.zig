@@ -148,6 +148,7 @@ pub const Kernels = struct {
     attn_prompt4_fp8_preexp: cuda.Function,
     prompt4_fp8: bool = false,
     prompt4_preexp: bool = false,
+    prompt4_preexp_hoist: bool = true,
     merge4: cuda.Function,
     // decode calls: K and V convs fused into prep (TF_INKLING2_DECODE_KV_CONV_PREP), by cache kind
     prep_conv: [3]cuda.Function, // bf16, fp8, int4
@@ -216,6 +217,7 @@ pub const Kernels = struct {
             .attn_prompt4_fp8_preexp = attn_prompt4_fp8_preexp,
             .prompt4_fp8 = try env.read(bool, "TF_INKLING2_PROMPT4_FP8", true),
             .prompt4_preexp = try env.read(bool, "TF_INKLING2_PROMPT4_PREEXP", true),
+            .prompt4_preexp_hoist = try env.read(bool, "TF_INKLING2_PROMPT4_PREEXP_HOIST", true),
             .prep4 = try mod.function("tf_ink2_prep4"),
             .attn4 = try mod.function("tf_ink2_attn4"),
             .attn_fold4 = try mod.function("tf_ink2_attn_fold4"),
@@ -413,6 +415,59 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
     try goDep(k, k.rel_table, s, .{ .x = r.rows * r.heads }, 256, 0, &a);
 }
 
+/// Within-layer slab cache for `tf_ink2_expand_kv4_fp8`.
+/// Scoped strictly to ONE layer and ONE single-stream slice loop (never shared across streams or layers,
+/// so `kept.zig` CoW/eviction never mutates cached chunks mid-layer).
+/// Immutable completed chunks (`ci < cached_full` and `ci < persistCap(slab_bytes)`) keep their expanded
+/// E4M3 slab across causal slices (`sl = 0..S-1`); the growing active tail chunk and any overflow chunks
+/// (`ci >= persistCap`) re-expand into the reserved tail slot without overwriting cached completed slabs.
+pub const PreexpCache = struct {
+    base: u64 = 0,
+    bytes: usize = 0,
+    slab_bytes: usize = 0,
+    cached_full: u32 = 0,
+
+    pub fn maxSlots(self: PreexpCache, slab_bytes: usize) u32 {
+        if (self.base == 0 or slab_bytes == 0) return 0;
+        const n = self.bytes / slab_bytes;
+        return @intCast(@min(n, std.math.maxInt(u32)));
+    }
+
+    pub fn persistCap(self: PreexpCache, slab_bytes: usize) u32 {
+        const m = self.maxSlots(slab_bytes);
+        return if (m >= 2) m - 1 else 0;
+    }
+
+    pub const Slot = struct {
+        ptr: u64,
+        hit: bool,
+    };
+
+    pub fn slotFor(self: PreexpCache, ci: u32, slab_bytes: usize, hoist_on: bool) Slot {
+        const cap = if (hoist_on) self.persistCap(slab_bytes) else 0;
+        if (cap == 0) {
+            return .{ .ptr = self.base, .hit = false };
+        }
+        if (ci < cap) {
+            return .{
+                .ptr = self.base + @as(u64, ci) * @as(u64, slab_bytes),
+                .hit = ci < self.cached_full,
+            };
+        }
+        return .{
+            .ptr = self.base + @as(u64, cap) * @as(u64, slab_bytes),
+            .hit = false,
+        };
+    }
+
+    pub fn recordCompleted(self: *PreexpCache, completed_chunks: u32, slab_bytes: usize, hoist_on: bool) void {
+        if (!hoist_on) return;
+        const cap = self.persistCap(slab_bytes);
+        if (cap == 0) return;
+        self.cached_full = @max(self.cached_full, @min(completed_chunks, cap));
+    }
+};
+
 /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
 /// `rel`: a sliding call that fusesRel passes its rel rows and the layer's rel_logits_proj; `tab` is then not read.
 pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, rel: ?[2]u64) !void {
@@ -420,6 +475,12 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
 }
 
 pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, rel: ?[2]u64, preexp_slab: u64) !void {
+    const slab_bytes: usize = @as(usize, r.kv_heads) * @as(usize, l.chunk) * 256;
+    var local: PreexpCache = .{ .base = preexp_slab, .bytes = if (preexp_slab != 0) slab_bytes else 0 };
+    return attendWithCache(k, s, r, l, stride, slots, q, kv, tab, part_o, part_ml, sink, gate, out, rel, &local);
+}
+
+pub fn attendWithCache(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, rel: ?[2]u64, preexp: *PreexpCache) !void {
     if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
     var a: cuda.Args = .{};
@@ -479,25 +540,35 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
             p.add(int(kv.max_pages));
         }
         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
-        if (kv.int4 and !r.no_fp8_prompt and k.prompt4_fp8 and k.prompt4_preexp and preexp_slab != 0 and r.rows >= 256 and l.chunk % tile_keys == 0) {
+        const slab_bytes: usize = @as(usize, r.kv_heads) * @as(usize, l.chunk) * 256;
+        if (kv.int4 and !r.no_fp8_prompt and k.prompt4_fp8 and k.prompt4_preexp and preexp.maxSlots(slab_bytes) > 0 and r.rows >= 256 and l.chunk % tile_keys == 0) {
+            if (preexp.slab_bytes != slab_bytes) {
+                preexp.slab_bytes = slab_bytes;
+                preexp.cached_full = 0;
+            }
             const live_chunks = slotsFor(l, r.last_pos + 1);
             const full_tiles = l.chunk / tile_keys;
             var ci: u32 = 0;
             while (ci < live_chunks) : (ci += 1) {
-                var ep: cuda.Args = .{};
-                for ([_]u64{ kv.k, kv.v, kv.ks, kv.vs, r.segs, kv.page_table }) |v| ep.add(v);
-                for ([_]u32{ kv.max_pages, r.kv_heads, l.ring, l.chunk, ci }) |v| ep.add(int(v));
-                ep.add(preexp_slab);
-                try go(k.expand_kv4_fp8, s, .{ .x = full_tiles, .y = r.kv_heads, .z = 1 }, prompt_threads, &ep);
+                const slot = preexp.slotFor(ci, slab_bytes, k.prompt4_preexp_hoist);
+                if (!slot.hit) {
+                    var ep: cuda.Args = .{};
+                    for ([_]u64{ kv.k, kv.v, kv.ks, kv.vs, r.segs, kv.page_table }) |v| ep.add(v);
+                    for ([_]u32{ kv.max_pages, r.kv_heads, l.ring, l.chunk, ci }) |v| ep.add(int(v));
+                    ep.add(slot.ptr);
+                    try go(k.expand_kv4_fp8, s, .{ .x = full_tiles, .y = r.kv_heads, .z = 1 }, prompt_threads, &ep);
+                }
 
                 var cp: cuda.Args = .{};
                 for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| cp.add(v);
                 for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| cp.add(int(v));
                 cp.add(scale);
-                cp.add(preexp_slab);
+                cp.add(slot.ptr);
                 cp.add(int(ci));
                 try goShared(k.attn_prompt4_fp8_preexp, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt4_preexp_shared, &cp);
             }
+            const completed_chunks: u32 = @intCast((@as(usize, r.last_pos) + 1) / @as(usize, l.chunk));
+            preexp.recordCompleted(completed_chunks, slab_bytes, k.prompt4_preexp_hoist);
         } else if (kv.int4 and !r.no_fp8_prompt and k.prompt4_fp8) {
             try goShared(k.attn_prompt4_fp8, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt4_fp8_shared, &p);
         } else if (kv.int4) {

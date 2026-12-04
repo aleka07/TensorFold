@@ -1988,11 +1988,12 @@ pub const Forward = struct {
             const prep: kernels.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = c.log_floor, .alpha = c.log_alpha, .eps = c.eps };
             const rp: ?[2]u64 = if (!exact and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
             const preexp_need: usize = @as(usize, f.shape.kv) * lay_i.chunk * 256;
-            const preexp_slab: u64 = if (!exact and global) blk: {
-                if (b.exs_body_bytes >= preexp_need) break :blk b.exs.body;
-                if (b.preexp_slab_on and b.moe_modelopt_scratch != 0 and b.moe_modelopt_scratch_bytes >= preexp_need) break :blk b.moe_modelopt_scratch;
-                break :blk 0;
-            } else 0;
+            var preexp_cache: kernels.PreexpCache = if (!exact and global) blk: {
+                if (b.exs_body_bytes >= preexp_need) break :blk .{ .base = b.exs.body, .bytes = b.exs_body_bytes };
+                if (b.preexp_slab_on and b.moe_modelopt_scratch != 0 and b.moe_modelopt_scratch_bytes >= preexp_need) break :blk .{ .base = b.moe_modelopt_scratch, .bytes = b.moe_modelopt_scratch_bytes };
+                break :blk .{};
+            } else .{};
+            const preexp_slab: u64 = preexp_cache.base;
             const boundary = i % c.block_layers == 0;
             var ao: Parts = undefined;
             var fused_o_cm = false;
@@ -2054,7 +2055,7 @@ pub const Forward = struct {
                     try kernels.prep(&f.m.attn, s, sr, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
                     if (rp == null) try kernels.relTable(&f.m.attn, s, sr, b.relo, a.rel_proj, b.tab);
                     const att_stride: u32 = if (global) p.stride else kernels.slotsFor(lay_i, 1);
-                    try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, att_stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, preexp_slab);
+                    try kernels.attendWithCache(&f.m.attn, s, sr, lay_i, att_stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, &preexp_cache);
                     try prof.mark(.o_proj_dense);
                     if (mxfp8_o and m >= 128) {
                         const g = &f.m.bf16_gemm.?;
@@ -2217,8 +2218,12 @@ pub const Forward = struct {
                             sr.no_split = true;
                             sr.no_prompt = false;
                         }
-                        const slab = if (sm.allow_split) @as(u64, 0) else preexp_slab;
-                        try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, sm.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null, slab);
+                        if (p.ni == 1 and !sm.allow_split) {
+                            try kernels.attendWithCache(&f.m.attn, s, sr, lay_i, sm.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null, &preexp_cache);
+                        } else {
+                            const slab = if (sm.allow_split) @as(u64, 0) else preexp_slab;
+                            try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, sm.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null, slab);
+                        }
                     }
                 }
                 const ar_bf16 = f.canRoceAr(n);
@@ -2668,7 +2673,10 @@ pub const Forward = struct {
             lay_i.ring = @intCast(st.ring[@intFromBool(global)]);
             const rp: ?[2]u64 = if (!global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
             const preexp_need: usize = @as(usize, f.shape.kv) * lay_i.chunk * 256;
-            const preexp_slab: u64 = if (global and b.exs_body_bytes >= preexp_need) b.exs.body else 0;
+            var preexp_cache: kernels.PreexpCache = if (global and b.exs_body_bytes >= preexp_need) .{
+                .base = b.exs.body,
+                .bytes = b.exs_body_bytes,
+            } else .{};
 
             // 2.1 Split SP(attn_mix): sl=0 first -> overlap AG(xq, sl=0) on Side.hi behind SP(attn_mix, sl=1..S-1).
             try prof.mark(.mix_conv);
@@ -2808,7 +2816,7 @@ pub const Forward = struct {
                 try kernels.prep(&f.m.attn, s, sr, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
                 if (rp == null) try kernels.relTable(&f.m.attn, s, sr, b.relo, a.rel_proj, b.tab);
                 const att_stride: u32 = if (global) p.stride else kernels.slotsFor(lay_i, 1);
-                try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, att_stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, preexp_slab);
+                try kernels.attendWithCache(&f.m.attn, s, sr, lay_i, att_stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, &preexp_cache);
 
                 try prof.mark(.o_proj_dense);
                 if (mxfp8_o) {
