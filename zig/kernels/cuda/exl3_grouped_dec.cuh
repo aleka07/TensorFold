@@ -66,7 +66,7 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
 // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
 // SHARED_IN: gate and up share one rotated input per row (x0[r / slots]), eliminating 16x rot_in traffic.
 template <int CB, int LOAD, bool SHARED_IN = false>
-__device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+__device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz, int parity_mode = 0) {
     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
     if (u >= a.ucount[0]) return;
     const int TILES = (a.maxm + M - 1) / M;
@@ -76,11 +76,14 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
     const half* X = SHARED_IN ? a.x0 : (mat ? a.x1 : a.x0);
     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
     if (a.standard && e == a.skip) return;
+    const int nt0 = nblock * NT;
+    const int e_n = (a.mats == 2) ? parity_width(a.n, e, parity_mode) : a.n;
+    if (nt0 >= (e_n >> 4)) return;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
     const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4);
+    const int NTILES = a.ns > 0 ? a.ns : (e_n >> 4);
 
     constexpr int RING = DEC_STAGES * NT * tile_words<DEC_RING_K2>();   // words a warp
     constexpr int RED = W * M * NT * 16;                                // floats
@@ -100,9 +103,9 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
     const int xr1 = r1[0] < 0 ? 0 : (SHARED_IN ? r1[0] / a.slots : r1[0]);
     const half* x0[1] = {X + (size_t)xr0 * a.k + 2 * t};
     const half* x1[1] = {X + (size_t)xr1 * a.k + 2 * t};
-    const int per_warp = (a.k >> 4) / a.sk / W;
+    const int e_k = (a.mats == 1) ? parity_width(a.k, e, parity_mode) : a.k;
+    const int per_warp = (e_k >> 4) / a.sk / W;
     const int kt0 = split * (per_warp * W) + warp * per_warp;
-    const int nt0 = nblock * NT;
 
     float acc[1][NT][2][4];
 #pragma unroll
@@ -216,8 +219,9 @@ __device__ __forceinline__ void warp_tiles_ring_fast(const uint32_t* T, int ntil
     tf_common::cp_wait<0>();
 }
 
-template <int CB, int NT, int W, int STAGES, int PASSES, bool SHARED_IN, bool W8_SPLIT2_TREE = false>
-__device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nblock, int zz) {
+// PROJ_KIND: 1 = gate/up (N varies by parity, K fixed), 2 = down (K varies by parity, N fixed).
+template <int CB, int NT, int W, int STAGES, int PASSES, bool SHARED_IN, bool W8_SPLIT2_TREE = false, int PROJ_KIND = 1>
+__device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nblock, int zz, int parity_mode = 0) {
     constexpr int M = 16;
     if (u >= a.ucount[0]) return;
     const int TILES = (a.maxm + M - 1) / M;
@@ -227,11 +231,16 @@ __device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nb
     const half* X = SHARED_IN ? a.x0 : (mat0 ? a.x1 : a.x0);
     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
     if (a.standard && e == a.skip) return;
+    const int nt0_init = nblock * NT;
+    const int e_n = (PROJ_KIND == 1) ? parity_width(a.n, e, parity_mode) : a.n;
+    if constexpr (PROJ_KIND == 1) {
+        if (nt0_init >= (e_n >> 4)) return;
+    }
     const uint32_t* T0 = reinterpret_cast<const uint32_t*>(mat0 ? a.tp1[e] : a.tp0[e]);
     const int k2 = mat0 ? a.k2_1[e] : a.k2_0[e];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4);
+    const int NTILES = a.ns > 0 ? a.ns : (e_n >> 4);
 
     constexpr int RING = STAGES * NT * tile_words<DEC_RING_K2>();
     constexpr int PN = NT / PASSES;
@@ -248,11 +257,11 @@ __device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nb
     __syncthreads();
     if (rows_sh[0] < 0) return;
     const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
-    const int per_warp = (a.k >> 4) / a.sk / W;
+    const int e_k = (PROJ_KIND == 2) ? parity_width(a.k, e, parity_mode) : a.k;
+    const int per_warp = (e_k >> 4) / a.sk / W;
     const int kt0 = split0 * (per_warp * W) + warp * per_warp;
     const half* p0 = r0 < 0 ? nullptr : X + (size_t)(SHARED_IN ? r0 / a.slots : r0) * a.k + kt0 * 16 + 2 * t;
     const half* p1 = r1 < 0 ? nullptr : X + (size_t)(SHARED_IN ? r1 / a.slots : r1) * a.k + kt0 * 16 + 2 * t;
-    const int nt0_init = nblock * NT;
 
     float acc[1][NT][2][4];
 #pragma unroll

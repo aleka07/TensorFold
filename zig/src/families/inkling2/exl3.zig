@@ -136,12 +136,121 @@ pub fn linear(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, base: []
     return w;
 }
 
-/// A layer's routed experts on the device and the least and most half-bit widths among their tensors.
-pub const Experts = struct { layer: cuda.exl3_experts.Layer, bits: experts_run.Bits };
+/// A layer's routed experts on the device, half-bit bounds, and the actual per-expert span hash loaded by this rank.
+pub const Experts = struct { layer: cuda.exl3_experts.Layer, bits: experts_run.Bits, spans_hash: u64 };
+
+/// TF_INKLING2_EXL3_PARITY_BAL (default 1): intra-layer e%2 parity balancing on TP4 mcg EXL3 checkpoints with
+/// uneven 128-block split (e.g. 2304 / 128 = 18 = 5+5+4+4). Leaves shard.zig Share.inter untouched.
+pub fn parityBalFromEnv() !bool {
+    return @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PARITY_BAL", true);
+}
+
+/// Per-expert TP4 parity span specification (leaves shard.Share.inter untouched for DSpark and NVFP4).
+pub const ParitySpec = struct {
+    mode: i32 = 0, // 0: legacy uniform span; 1: odd experts (width_max - 128) [Ranks 0/1]; 2: even experts (width_max - 128) [Ranks 2/3]
+    width_max: usize,
+    base_blk: usize = 0,
+    rank: usize = 0,
+    fallback: shard.Span,
+
+    pub fn init(inter: usize, share: shard.Share, codebook: Codebook, enabled: bool) ParitySpec {
+        if (!enabled or codebook != .mcg or share.world != 4 or inter % 128 != 0) {
+            return .{ .mode = 0, .width_max = share.inter.len(), .fallback = share.inter };
+        }
+        const units = inter / 128;
+        if (units < 4 or units % 4 != 2) {
+            return .{ .mode = 0, .width_max = share.inter.len(), .fallback = share.inter };
+        }
+        const base = units / 4;
+        return .{
+            .mode = if (share.rank < 2) 1 else 2,
+            .width_max = (base + 1) * 128,
+            .base_blk = base,
+            .rank = share.rank,
+            .fallback = share.inter,
+        };
+    }
+
+    pub fn spanFor(spec: ParitySpec, e: usize) shard.Span {
+        if (spec.mode == 0) return spec.fallback;
+        const r = spec.rank;
+        const b = spec.base_blk;
+        if ((e & 1) == 0) {
+            // Even experts: [b+1, b+1, b, b] blocks of 128 across Ranks 0..3 (e.g. [640, 640, 512, 512]).
+            const lo_blk = r * b + @min(r, 2);
+            const n_blk = b + @intFromBool(r < 2);
+            return .{ .lo = lo_blk * 128, .hi = (lo_blk + n_blk) * 128 };
+        } else {
+            // Odd experts: [b, b, b+1, b+1] blocks of 128 across Ranks 0..3 (e.g. [512, 512, 640, 640]).
+            const lo_blk = r * b + (if (r > 2) r - 2 else 0);
+            const n_blk = b + @intFromBool(r >= 2);
+            return .{ .lo = lo_blk * 128, .hi = (lo_blk + n_blk) * 128 };
+        }
+    }
+};
+
+pub const spans_hash_init: u64 = 0xcbf29ce484222325;
+
+pub fn hashExpertSpan(h: u64, layer_idx: u32, e: usize, sp: shard.Span) u64 {
+    var x = h;
+    for ([4]u64{ layer_idx, e, sp.lo, sp.hi }) |v| {
+        x ^= v;
+        x *%= 0x100000001b3;
+    }
+    return x;
+}
+
+/// Cross-rank init all-gather digest of loaded EXL3 expert spans (fail closed on any mismatch).
+pub const LayoutDigest = extern struct {
+    parity_mode: i32,
+    width_max: u32,
+    layers: u32,
+    experts: u32,
+    spans_hash: u64,
+    reserved: u64 = 0,
+};
+
+pub fn expectedSpansHash(inter: usize, rank: usize, world: usize, layers: usize, experts_count: usize, parity_on: bool) !u64 {
+    const fallback = try shard.Span.part(inter, 128, rank, world);
+    const share: shard.Share = .{
+        .rank = rank,
+        .world = world,
+        .kv = .{ .lo = 0, .hi = 1 },
+        .heads = .{ .lo = 0, .hi = 1 },
+        .inter = fallback,
+        .vocab = .{ .lo = 0, .hi = 128 },
+    };
+    const spec = ParitySpec.init(inter, share, .mcg, parity_on);
+    if (parity_on and spec.mode == 0) return error.Exl3ParityMismatch;
+    var h = spans_hash_init;
+    for (0..layers) |li| {
+        for (0..experts_count) |e| {
+            h = hashExpertSpan(h, @intCast(li), e, spec.spanFor(e));
+        }
+    }
+    return h;
+}
+
+/// Verify all TP ranks loaded a matching, disjoint, full-coverage EXL3 expert partition across every layer.
+pub fn verifyAllRanks(digests: []const LayoutDigest, inter: usize, layers: usize, experts_count: usize) !void {
+    if (digests.len < 2) return;
+    const world = digests.len;
+    const parity_on = digests[0].parity_mode != 0;
+    if (parity_on and (world != 4 or inter % 128 != 0 or (inter / 128) % 4 != 2)) return error.Exl3ParityMismatch;
+    for (digests, 0..) |dg, r| {
+        if (dg.layers != layers or dg.experts != experts_count) return error.Exl3ParityMismatch;
+        const want_mode: i32 = if (!parity_on) 0 else if (r < 2) 1 else 2;
+        if (dg.parity_mode != want_mode) return error.Exl3ParityMismatch;
+        const want_w: usize = if (parity_on) ((inter / 128) / 4 + 1) * 128 else (try shard.Span.part(inter, 128, r, world)).len();
+        if (dg.width_max != want_w) return error.Exl3ParityMismatch;
+        const want_hash = try expectedSpansHash(inter, r, world, layers, experts_count, parity_on);
+        if (dg.spans_hash != want_hash) return error.Exl3ParityMismatch;
+    }
+}
 
 /// Layer `i`'s routed experts as one grouped EXL3 layer: gate and up by the rank's columns, down by its rows. Every
 /// expert tensor of the layer must be on the same codebook (mul1 or mcg), the one the grouped kernel launches.
-pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix: []const u8, i: u32, count: usize, d: usize, inter: usize, span: shard.Span) !Experts {
+pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix: []const u8, i: u32, count: usize, d: usize, inter: usize, share: shard.Share, parity_bal: bool, spans_hash_in: u64) !Experts {
     const mods = [3][]const u8{ "gate_proj", "up_proj", "down_proj" };
     var ptrs: [3]u64 = undefined;
     var k2: [3]u64 = undefined;
@@ -150,6 +259,8 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
     var base_buf: [160]u8 = undefined;
     var bits: experts_run.Bits = .{ .lo = 16, .hi = 0 };
     var book: ?Codebook = null;
+    var spec: ?ParitySpec = null;
+    var spans_hash = spans_hash_in;
     var uniform: [3]u32 = .{ 0, 0, 0 }; // a projection's half-bit width when every expert of the layer has it, else 0
     var first_suh: std.ArrayList(u8) = .empty; // expert 0's gate suh, to check every gate and up shares it
     defer first_suh.deinit(gpa);
@@ -162,10 +273,8 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
         defer tr.deinit(gpa);
         var su: std.ArrayList(u8) = .empty;
         defer su.deinit(gpa);
-        try su.ensureTotalCapacity(gpa, count * (if (down) span.len() else k) * 2);
         var sv: std.ArrayList(u8) = .empty;
         defer sv.deinit(gpa);
-        try sv.ensureTotalCapacity(gpa, count * (if (down) n else span.len()) * 2);
         const at = try gpa.alloc(usize, count);
         defer gpa.free(at);
         const widths = try gpa.alloc(i32, count);
@@ -178,12 +287,29 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
                 return error.UnsupportedExl3;
             };
             book = g.codebook;
-            if (e == 0) try tr.ensureTotalCapacity(gpa, count * (d / 16) * (span.len() / 16) * g.tile());
+            if (spec == null) spec = ParitySpec.init(inter, share, g.codebook, parity_bal);
+            const sp_spec = spec.?;
+            const width_max = sp_spec.width_max;
+            if (e == 0) {
+                try su.ensureTotalCapacity(gpa, count * (if (down) width_max else k) * 2);
+                try sv.ensureTotalCapacity(gpa, count * (if (down) n else width_max) * 2);
+                var total_w_tiles: usize = 0;
+                for (0..count) |ee| total_w_tiles += sp_spec.spanFor(ee).len() / 16;
+                try tr.ensureTotalCapacity(gpa, (d / 16) * total_w_tiles * g.tile());
+            }
+            const span_e = sp_spec.spanFor(e);
+            if (m == 0) spans_hash = hashExpertSpan(spans_hash, i, e, span_e);
             at[e] = tr.items.len;
             widths[e] = @intCast(g.halves);
             if (e == 0) uniform[m] = g.halves else if (uniform[m] != g.halves) uniform[m] = 0;
             bits = .{ .lo = @min(bits.lo, g.halves), .hi = @max(bits.hi, g.halves) };
-            _ = try cut(gpa, g, n, k, if (down) .{ .rows = span } else .{ .cols = span }, &tr, &su, &sv);
+            _ = try cut(gpa, g, n, k, if (down) .{ .rows = span_e } else .{ .cols = span_e }, &tr, &su, &sv);
+            // Gate 3 Guardrail #2: zero-pad 512-wide svh_g/svh_u/suh_d to width_max=640 so e * width_max never OOBs.
+            if (span_e.len() < width_max) {
+                const pad_bytes = (width_max - span_e.len()) * 2;
+                const dst = if (down) &su else &sv;
+                try dst.appendNTimes(gpa, 0, pad_bytes);
+            }
         }
         if (!down) { // one suh vector for every gate and up of the layer (Inkling 2 checkpoints): rotate rows once
             const vb = k * 2;
@@ -204,7 +330,8 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
         suh[m] = try sink.put(sink.ctx, su.items);
         svh[m] = try sink.put(sink.ctx, sv.items);
     }
-    return .{ .bits = bits, .layer = .{
+    const final_spec = spec orelse return error.UnexpectedInkling2Tensor;
+    return .{ .bits = bits, .spans_hash = spans_hash, .layer = .{
         .gate = ptrs[0],
         .up = ptrs[1],
         .down = ptrs[2],
@@ -219,12 +346,13 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
         .svh_d = svh[2],
         .experts = count,
         .dims = d,
-        .width = span.len(),
+        .width = final_spec.width_max,
         .codebook = book orelse return error.UnexpectedInkling2Tensor,
         // the tiled prompt kernels take one width for gate and up and one for down (experts.promptable)
         .uniform_k2_gu = if (uniform[0] == uniform[1]) uniform[0] else 0,
         .uniform_k2_d = uniform[2],
         .shared_gu_in = shared_in,
+        .parity_mode = final_spec.mode,
     } };
 }
 
@@ -305,4 +433,76 @@ test "exl3: TP4 column-sharded gate/up cuts preserve byte-identical suh_g across
         try std.testing.expectEqualSlices(u8, &suh_src, &rank_suh[r]);
     }
     for (1..4) |r| try std.testing.expectEqualSlices(u8, &rank_suh[0], &rank_suh[r]);
+}
+
+test "exl3: TP4 e%2 parity balancing partitions [0, 2304) cleanly, keeps TP2/mul1/off legacy, and rejects cross-rank mismatch" {
+    const inter: usize = 2304;
+    var specs: [4]ParitySpec = undefined;
+    var digests: [4]LayoutDigest = undefined;
+    for (0..4) |r| {
+        const sh: shard.Share = .{
+            .rank = r,
+            .world = 4,
+            .kv = .{ .lo = r * 2, .hi = (r + 1) * 2 },
+            .heads = .{ .lo = r * 12, .hi = (r + 1) * 12 },
+            .inter = try shard.Span.part(inter, 128, r, 4),
+            .vocab = .{ .lo = 0, .hi = 128 },
+        };
+        // mul1 and disabled stay legacy (mode=0)
+        try std.testing.expectEqual(@as(i32, 0), ParitySpec.init(inter, sh, .mul1, true).mode);
+        try std.testing.expectEqual(@as(i32, 0), ParitySpec.init(inter, sh, .mcg, false).mode);
+        specs[r] = ParitySpec.init(inter, sh, .mcg, true);
+        try std.testing.expectEqual(@as(i32, if (r < 2) 1 else 2), specs[r].mode);
+        try std.testing.expectEqual(@as(usize, 640), specs[r].width_max);
+        digests[r] = .{
+            .parity_mode = specs[r].mode,
+            .width_max = @intCast(specs[r].width_max),
+            .layers = 48,
+            .experts = 384,
+            .spans_hash = try expectedSpansHash(inter, r, 4, 48, 384, true),
+        };
+    }
+    // Verify disjoint contiguous partition for even and odd experts
+    for ([_]usize{ 0, 1, 2, 3, 382, 383 }) |e| {
+        var cursor: usize = 0;
+        for (0..4) |r| {
+            const sp = specs[r].spanFor(e);
+            try std.testing.expectEqual(cursor, sp.lo);
+            const want_len: usize = if ((e & 1) == 0) (if (r < 2) 640 else 512) else (if (r < 2) 512 else 640);
+            try std.testing.expectEqual(want_len, sp.len());
+            cursor = sp.hi;
+        }
+        try std.testing.expectEqual(inter, cursor);
+    }
+    // Every rank owns exactly 192*640 + 192*512 = 384*576 cols per layer
+    for (0..4) |r| {
+        var total: usize = 0;
+        for (0..384) |e| total += specs[r].spanFor(e).len();
+        try std.testing.expectEqual(@as(usize, 384 * 576), total);
+    }
+    try verifyAllRanks(&digests, inter, 48, 384);
+    // Flip rank 2 to legacy -> fail closed
+    var bad = digests;
+    bad[2].parity_mode = 0;
+    try std.testing.expectError(error.Exl3ParityMismatch, verifyAllRanks(&bad, inter, 48, 384));
+    // Corrupt spans_hash on rank 3 -> fail closed
+    var bad2 = digests;
+    bad2[3].spans_hash ^= 1;
+    try std.testing.expectError(error.Exl3ParityMismatch, verifyAllRanks(&bad2, inter, 48, 384));
+    // Legacy TP4 (all mode=0) -> PASS
+    var leg: [4]LayoutDigest = undefined;
+    for (0..4) |r| {
+        const sp = try shard.Span.part(inter, 128, r, 4);
+        leg[r] = .{
+            .parity_mode = 0,
+            .width_max = @intCast(sp.len()),
+            .layers = 48,
+            .experts = 384,
+            .spans_hash = try expectedSpansHash(inter, r, 4, 48, 384, false),
+        };
+    }
+    try verifyAllRanks(&leg, inter, 48, 384);
+    // TP2 stays legacy (mode=0)
+    const tp2: shard.Share = .{ .rank = 0, .world = 2, .kv = .{ .lo = 0, .hi = 4 }, .heads = .{ .lo = 0, .hi = 24 }, .inter = try shard.Span.part(inter, 128, 0, 2), .vocab = .{ .lo = 0, .hi = 128 } };
+    try std.testing.expectEqual(@as(i32, 0), ParitySpec.init(inter, tp2, .mcg, true).mode);
 }

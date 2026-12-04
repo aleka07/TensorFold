@@ -8,6 +8,14 @@
 
 namespace tf_exl3 {
 
+// Intra-layer TP4 expert parity width (Wave 5 W5-1):
+//   parity_mode == 0: uniform width_max (TP1/TP2/NVFP4/mul1, legacy exact behavior)
+//   parity_mode == 1: Ranks 0/1 -> odd experts are (width_max - 128), even experts are width_max
+//   parity_mode == 2: Ranks 2/3 -> even experts are (width_max - 128), odd experts are width_max
+__device__ __forceinline__ int parity_width(int width_max, int e, int parity_mode) {
+    return (parity_mode != 0 && ((e & 1) == (parity_mode & 1))) ? (width_max - 128) : width_max;
+}
+
 // One projection's grouped arguments; the fields must stay in launch.zig add order.
 struct GroupedArgs {
     const half* x0; // fp16 [P, K], the rotated gate (or down) inputs
@@ -85,8 +93,8 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
 }
 
 // Program (expert u, n block, split, member tile): 16 MT members times W_q over the split's K range, in warp order.
-template <int CB, int NT, int W, int LOAD, int MT = 1>
-__device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
+template <int CB, int NT, int W, int LOAD, int MT = 1, bool PARITY = false>
+__device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz, int parity_mode = 0) {
     if (u >= a.ucount[0]) return;
     constexpr int M = 16 * MT;  // members a program
     const int TILES = (a.maxm + M - 1) / M;
@@ -96,11 +104,16 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
     const half* X = mat ? a.x1 : a.x0;
     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
     if (a.standard && e == a.skip) return;
+    const int nt0 = nblock * NT;
+    const int e_n = (PARITY && a.mats == 2) ? parity_width(a.n, e, parity_mode) : a.n;
+    if constexpr (PARITY) {
+        if (nt0 >= (e_n >> 4)) return;
+    }
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
     const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
+    const int NTILES = a.ns > 0 ? a.ns : (e_n >> 4); // row stride of the trellis, in tiles
 
     __shared__ int rows_sh[M];
     if (threadIdx.x < M) {
@@ -125,9 +138,9 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
         x0[m] = X + (size_t)(r0[m] < 0 ? 0 : r0[m]) * a.k + 2 * t;
         x1[m] = X + (size_t)(r1[m] < 0 ? 0 : r1[m]) * a.k + 2 * t;
     }
-    const int per_warp = (a.k >> 4) / a.sk / W;
+    const int e_k = (PARITY && a.mats == 1) ? parity_width(a.k, e, parity_mode) : a.k;
+    const int per_warp = (e_k >> 4) / a.sk / W;
     const int kt0 = split * (per_warp * W) + warp * per_warp;
-    const int nt0 = nblock * NT;
 
     float acc[MT][NT][2][4];
 #pragma unroll

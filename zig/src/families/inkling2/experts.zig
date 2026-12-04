@@ -65,7 +65,7 @@ const Fast = struct {
             .dec_swap = swap,
             .tail_core = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_TAIL_CORE", 0),
             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
-            .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+            .dn = .{ try m.function("tf_exl3_prompt_down_parity_k4"), try m.function("tf_exl3_prompt_down_parity_k6"), try m.function("tf_exl3_prompt_down_parity_k8") },
             .combine = try m.function("tf_exl3_slots_combine"),
             .wide = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_128", false)) try Wide.resolve(m) else null,
             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
@@ -494,7 +494,7 @@ fn runMxfp8NoCombineImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     const xd_q = c_sc.xd;
     const xd_sc = c_sc.xd + align256(pairs * l.width);
     const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
-    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
+    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up, l.parity_mode });
     const cbs = l.dims / 256;
     const df: DownFuse = .{ .cnt = 0, .wts = 0, .out = 0, .band = -@as(i32, @intCast(cbs)), .items = @intCast(items) };
     const mx_dn = switch (kd) {
@@ -502,7 +502,7 @@ fn runMxfp8NoCombineImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
         1 => mx.dn_nofuse_k6,
         else => mx.dn_nofuse_k8,
     };
-    try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, c_sc.y, int(l.width), int(l.dims), int(l.experts), df });
+    try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, c_sc.y, int(l.width), int(l.dims), int(l.experts), df, l.parity_mode });
 }
 
 /// Slice-wise BF16 slot combine (0-ULP identical to down_fuse_arrive) from `sc.body` (= `sc.y`) into `out` [n_rows, dims].
@@ -539,7 +539,7 @@ pub fn runMxfp8GuPreQuant(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: 
     const xd_q = c_sc.xd;
     const xd_sc = c_sc.xd + align256(pairs * l.width);
     const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
-    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
+    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up, l.parity_mode });
     return .{ .items = items, .c_sc = c_sc, .p = p };
 }
 
@@ -558,7 +558,7 @@ pub fn runMxfp8DownBandCompact(e: *const Kernels, s: cuda.Stream, l: ex.Layer, r
         1 => mx.dn_band_k6,
         else => mx.dn_band_k8,
     };
-    try go(mx_dn, s, .{ band_cbs * bp.items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, bp.p.items, bp.p.counts, bp.p.members, l.svh_d, bp.c_sc.y, int(l.width), int(l.dims), int(l.experts), int(cb_start), int(band_cbs) });
+    try go(mx_dn, s, .{ band_cbs * bp.items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, bp.p.items, bp.p.counts, bp.p.members, l.svh_d, bp.c_sc.y, int(l.width), int(l.dims), int(l.experts), int(cb_start), int(band_cbs), l.parity_mode });
 }
 
 /// Wave 3B Leap #2 Step 3: uint4 BF16 band slot combine reading compact `sc.body` (`y_stride = band_cbs * 256`) at
@@ -638,10 +638,10 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
                 // At r <= 2 with width > 512 (e.g. TP4 width=640: 160 CTAs @ r=1, 320 CTAs @ r=2), stock 3-CTA/SM (144/wave)
                 // hits a tail wave; 4-CTA/SM (192/wave, exact same body & 0-ULP bits) fits r=1 in 1 wave and r=2 in 2 waves.
                 const gu_f = if (rows <= 2 and l.width > 512 and f.dec_w8_si_4cta != null) f.dec_w8_si_4cta.? else f.dec_w8_si.?;
-                it.gu = .{ .f = gu_f, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false };
+                it.gu = .{ .f = gu_f, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false, .takes_parity = true };
                 it.g_sk_override = 1;
             } else {
-                it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+                it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap, .takes_parity = true };
                 if (l.dims % 64 == 0) {
                     it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
                 }
@@ -649,9 +649,9 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
         }
         if (core & 2 == 0) {
             if (f.dec_dn_t != null and promptWidth(l.uniform_k2_d) != null) {
-                it.dn = .{ .f = f.dec_dn_t.?, .cols = 64, .pdl = e.pdl, .swap = true };
+                it.dn = .{ .f = f.dec_dn_t.?, .cols = 64, .pdl = e.pdl, .swap = true, .takes_parity = true };
             } else if (rows > 1) {
-                it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+                it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap, .takes_parity = true };
             }
         }
     };
@@ -728,7 +728,7 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
             const xd_q = sc.xd;
             const xd_sc = sc.xd + align256(pairs * l.width);
             const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
-            try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(slots), int(l.experts), l.caps[0], l.caps[1] });
+            try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(slots), int(l.experts), l.caps[0], l.caps[1], l.parity_mode });
             const cbs = l.dims / 256;
             const cnt = sc.xd + align256(pairs * l.width * 2);
             try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
@@ -739,13 +739,13 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
                 1 => mx.dn_fuse_k6,
                 else => mx.dn_fuse_k8,
             };
-            try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+            try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df, l.parity_mode });
             return want_bf16;
         }
         const mx_gu = if (kg == 0) mx.gu_k4 else mx.gu_k6;
-        try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), int(slots), int(l.experts), l.caps[0], l.caps[1] });
+        try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), int(slots), int(l.experts), l.caps[0], l.caps[1], l.parity_mode });
     } else {
-        try goShared(gu_f, s, .{ l.width / 128, items, 1 }, threads, if (wide) |w| w.smem[kg] else 0, .{ sc.xg, if (shared) sc.xg else sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), @as(i32, if (shared) @intCast(slots) else 1), l.limit, l.act_mode, int(l.experts), l.caps[0], l.caps[1] });
+        try goShared(gu_f, s, .{ l.width / 128, items, 1 }, threads, if (wide) |w| w.smem[kg] else 0, .{ sc.xg, if (shared) sc.xg else sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), @as(i32, if (shared) @intCast(slots) else 1), l.limit, l.act_mode, int(l.experts), l.caps[0], l.caps[1], l.parity_mode });
     }
     if (f.dn_fuse) |fz| if (combine and wide == null and slots == 8 and l.dims % 256 == 0) {
         // TF_INKLING2_DOWN_FUSE: zeroed counters past xd, then the down with the combine in its epilogue
@@ -753,10 +753,10 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
         const cnt = sc.xd + align256(pairs * l.width * 2);
         try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
         const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = @intCast(cbs), .items = @intCast(items) };
-        try go(if (f.nb) |nb| nb.dn_fuse[kd] else fz[kd], s, .{ cbs * items, 1, 1 }, threads, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+        try go(if (f.nb) |nb| nb.dn_fuse[kd] else fz[kd], s, .{ cbs * items, 1, 1 }, threads, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df, l.parity_mode });
         return false;
     };
-    try goShared(dn_f, s, .{ l.dims / 256, items, 1 }, threads, if (wide) |w| w.smem[kd] else 0, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts) });
+    try goShared(dn_f, s, .{ l.dims / 256, items, 1 }, threads, if (wide) |w| w.smem[kd] else 0, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), l.parity_mode });
     if (combine) try go(f.combine, s, .{ rows, l.dims / 128, 1 }, 32, .{ sc.y, wts, out, int(l.dims), int(slots) });
     return false;
 }

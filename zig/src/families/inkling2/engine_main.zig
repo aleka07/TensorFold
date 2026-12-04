@@ -53,6 +53,18 @@ pub fn main(init: std.process.Init) !u8 {
         group = try cuda.tp_group.Group.open(&driver, place.rank, place.world);
         try group.?.openRoce(gpa, io, &driver, e.stream, e.roceBytes());
         e.exchange = .{ .nccl = .{ .lib = &group.?.lib, .comm = group.?.comm, .group = &group.?, .ordered = try ink.forward.orderedFromEnv() } };
+        if (!e.w.is_modelopt) {
+            const mine = e.w.exl3LayoutDigest();
+            const stride = @sizeOf(ink.exl3.LayoutDigest);
+            var buf = try cuda.DeviceBuffer.alloc(&driver, stride * place.world);
+            defer buf.free();
+            try buf.upload(place.rank * stride, std.mem.asBytes(&mine));
+            try group.?.lib.check(group.?.lib.api.ncclAllGather(buf.ptr + place.rank * stride, buf.ptr, stride, .u8, group.?.comm, e.stream.handle), "ncclAllGather");
+            try e.stream.synchronize();
+            var all: [8]ink.exl3.LayoutDigest = undefined;
+            try buf.download(0, std.mem.sliceAsBytes(all[0..place.world]));
+            try ink.exl3.verifyAllRanks(all[0..place.world], e.c.intermediate, e.c.layers, e.c.experts);
+        }
     }
     try e.reserve(16);
     try std.Io.Dir.cwd().createDirPath(io, args[4]);

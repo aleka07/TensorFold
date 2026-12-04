@@ -28,13 +28,13 @@ __device__ __forceinline__ void ttile(int q, int cb, int& mat, int& nt) {
 template <int MATS, int XR, int K2, int NBF = 0>
 __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
         const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
-        half* stage, float (&acc)[TMT][TNB][4]) {
+        half* stage, float (&acc)[TMT][TNB][4], int e_K = 0) {
     constexpr int SH = tstage_halves<XR, K2>();
     constexpr int TW = tile_words<K2>(), PIECES = TW / 4;   // a tile's 32-bit words and 16-byte pieces
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int mat, nt_unused;
     ttile<MATS>(warp * TMT, cb, mat, nt_unused);
-    const int chunks = K / TBK;
+    const int chunks = (e_K > 0 ? e_K : K) / TBK;
     const uint32_t* T0 = reinterpret_cast<const uint32_t*>(tp0[e]);
     const uint32_t* T1 = reinterpret_cast<const uint32_t*>(tp1[e]);
     const int nblocks = (cnt + 15) >> 4;   // 16-member blocks in use
@@ -127,15 +127,17 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
         int K, int N, int xdiv, float limit, int act_mode, unsigned char* smem_raw, int* rows_sh, float gate_cap = 0.f,
-        float up_cap = 0.f) {
+        float up_cap = 0.f, int parity_mode = 0) {
     const int cb = blockIdx.x, item = blockIdx.y;
     if (item >= counts[0]) return;
     const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
+    const int e_N = parity_width(N, e, parity_mode);
+    if (cb * 128 >= e_N) return;
     if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float acc[TMT][TNB][4];
-    tmain<2, XR, K2, NBF>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+    tmain<2, XR, K2, NBF>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, e_N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
     float* Eg = reinterpret_cast<float*>(smem_raw);
     int mat, nt;
     ttile<2>(warp * TMT, cb, mat, nt);

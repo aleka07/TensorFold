@@ -106,6 +106,19 @@ pub const Weights = struct {
     layers: []Layer = &.{},
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     bytes: u64 = 0,
+    exl3_parity_mode: i32 = 0,
+    exl3_width_max: u32 = 0,
+    exl3_spans_hash: u64 = exl3.spans_hash_init,
+
+    pub fn exl3LayoutDigest(w: *const Weights) exl3.LayoutDigest {
+        return .{
+            .parity_mode = w.exl3_parity_mode,
+            .width_max = w.exl3_width_max,
+            .layers = @intCast(w.config.layers),
+            .experts = @intCast(w.config.experts),
+            .spans_hash = w.exl3_spans_hash,
+        };
+    }
 
     /// The block units a rank's expert columns and head rows are cut in: EXL3 experts take 128-column blocks (core's
     /// grouped tiles), ModelOpt 32; a BF16 head 16 rows (201,024 is no multiple of 128), an EXL3 head 128.
@@ -230,6 +243,7 @@ const Loader = struct {
     w: *Weights,
     ck: *core.Checkpoint,
     sink: exl3.Sink,
+    parity_bal: bool = true,
     buf: [192]u8 = undefined,
     name: []const u8 = "",
 
@@ -423,7 +437,14 @@ const Loader = struct {
         if (L.w.is_modelopt) {
             l.experts = .{ .modelopt = try L.loadModeloptExperts(i) };
         } else {
-            const ex = try exl3.experts(L.gpa, L.ck, L.sink, prefix, i, c.experts, h, c.intermediate, L.w.share.inter);
+            const ex = try exl3.experts(L.gpa, L.ck, L.sink, prefix, i, c.experts, h, c.intermediate, L.w.share, L.parity_bal, L.w.exl3_spans_hash);
+            if (i == 0) {
+                L.w.exl3_parity_mode = ex.layer.parity_mode;
+                L.w.exl3_width_max = @intCast(ex.layer.width);
+            } else if (L.w.exl3_parity_mode != ex.layer.parity_mode or L.w.exl3_width_max != ex.layer.width) {
+                return error.Exl3ParityMismatch;
+            }
+            L.w.exl3_spans_hash = ex.spans_hash;
             l.experts = .{ .exl3 = .{ .layer = ex.layer, .bits = ex.bits } };
         }
         return l;
@@ -483,7 +504,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
     // prematurely advising shared TP shards.
     var prefetch_hold = core.checkpoint.cache.Load.begin(io, readers > 0);
     defer prefetch_hold.deinit();
-    var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
+    const parity_bal = try exl3.parityBalFromEnv();
+    var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream }, .parity_bal = parity_bal };
     w.layers = try gpa.alloc(Layer, c.layers);
     var ahead: u64 = 0;
     var cur: core.checkpoint_read_ahead.Scope = if (w.layers.len > 0) try beginLayerPrefetch(&ck, 0, readers) else .{};
@@ -500,6 +522,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
     }
     cur.deinit();
     prefetch_hold.finish();
+    if (!is_modelopt and w.exl3_parity_mode != 0) {
+        std.log.info("inkling2: TF_INKLING2_EXL3_PARITY_BAL=1: TP4 rank {d} parity_mode={d} width_max={d} (192x640 + 192x512 = 384x576 cols/layer)", .{ rank, w.exl3_parity_mode, w.exl3_width_max });
+    }
     if (readers > 0) std.log.info("inkling2: {d} readers read {d:.1} GiB ahead of the loader", .{ readers, @as(f64, @floatFromInt(ahead)) / (1 << 30) });
     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
     w.embed_norm = try L.vector("embed_norm.weight", .{}, .bf16, c.hidden);

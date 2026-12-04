@@ -25,6 +25,10 @@ using tf_exl3::tile_words;
 constexpr int PERSIST_NBF = 5;
 constexpr int PERSIST_BM_STEP = PERSIST_NBF * 16;  // 80 rows per M-step (256t / 2 CTAs/SM, 0 B spills)
 
+__device__ __forceinline__ int parity_width(int width_max, int e, int parity_mode) {
+    return (parity_mode != 0 && ((e & 1) == (parity_mode & 1))) ? (width_max - 128) : width_max;
+}
+
 __device__ __forceinline__ void mma_mxfp8(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sa,
                                           uint32_t sb) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -106,7 +110,7 @@ template <int K2, int NBF_STEP, int NBF_MAX, bool HOIST_AB, bool OUT_FP8 = false
 __device__ __forceinline__ void gu_tile(
     const uint8_t* __restrict__ Xq, const uint32_t* __restrict__ T0, const uint32_t* __restrict__ T1,
     const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
-    void* __restrict__ xd, uint8_t* __restrict__ xd_sc, int K, int N, int xdiv, int e, int cb, int tile_cnt,
+    void* __restrict__ xd, uint8_t* __restrict__ xd_sc, int K, int N, int e_N, int xdiv, int e, int cb, int tile_cnt,
     float gate_cap, float up_cap, uint8_t* smem, const int* rows_sh, const uint8_t* sc_sh) {
     constexpr int TNW = 8, TMT = 2, TNB = 2 * NBF_STEP, TPH = 16, TBK = 32, TSTAGES = 3;
     constexpr int TW = tile_words<K2>(), PIECES = TW / 4;
@@ -117,7 +121,7 @@ __device__ __forceinline__ void gu_tile(
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
     const int mat = (warp * TMT) >> 3;
-    const int chunks = K / TBK, NTILES = N >> 4;
+    const int chunks = K / TBK, NTILES = e_N >> 4;
     int lword, loff;
     tf_exl3::lane_start<K2>(lane, lword, loff);
 
@@ -312,7 +316,7 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
                                             const int* __restrict__ members, const half* __restrict__ svh_g,
                                             const half* __restrict__ svh_u, const half* __restrict__ suh_d,
                                             void* __restrict__ xd, uint8_t* __restrict__ xd_sc, int K, int N, int xdiv,
-                                            int skip, float gate_cap, float up_cap) {
+                                            int skip, float gate_cap, float up_cap, int parity_mode) {
     constexpr int NBF_MAX = (K2 == 4) ? PERSIST_NBF : 8;
     constexpr int BM_STEP = NBF_MAX * 16;
     constexpr bool HOIST_AB = true;
@@ -329,6 +333,7 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
     }
     __syncthreads();
     if (meta_sh[0] == skip) return;
+    if (cb * 128 >= parity_width(N, meta_sh[0], parity_mode)) return;
     // Persistent M-loop across arbitrary item cnt in BM_STEP sub-tiles (80 for K2=4, 128 for K2=6; 0-ULP vs TPM=64).
     for (int m_base = 0; m_base < meta_sh[2]; m_base += BM_STEP) {
         if (m_base > 0) __syncthreads();
@@ -343,65 +348,73 @@ __device__ __forceinline__ void gu_dispatch(const uint8_t* __restrict__ Xq, cons
         }
         __syncthreads();
         const int e = meta_sh[0];
+        const int e_N = parity_width(N, e, parity_mode);
         const uint32_t* T0 = reinterpret_cast<const uint32_t*>(Tg[e]);
         const uint32_t* T1 = reinterpret_cast<const uint32_t*>(Tu[e]);
         const int nblocks = (tile_cnt + 15) >> 4;
         if constexpr (NBF_MAX == 5) {
             switch (nblocks) {
                 case 1:
-                    gu_tile<K2, 1, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                    gu_tile<K2, 1, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N, xdiv,
                                                          e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 case 2:
-                    gu_tile<K2, 2, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                    gu_tile<K2, 2, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N, xdiv,
                                                          e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 case 3:
-                    gu_tile<K2, 3, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                    gu_tile<K2, 3, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N, xdiv,
                                                          e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 case 4:
-                    gu_tile<K2, 4, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                    gu_tile<K2, 4, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N, xdiv,
                                                          e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
                 default:
-                    gu_tile<K2, 5, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
+                    gu_tile<K2, 5, 5, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N, xdiv,
                                                          e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
                     break;
             }
         } else {
             switch (nblocks) {
                 case 1:
-                    gu_tile<K2, 1, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 1, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 case 2:
-                    gu_tile<K2, 2, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 2, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 case 3:
-                    gu_tile<K2, 3, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 3, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 case 4:
-                    gu_tile<K2, 4, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 4, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 case 5:
-                    gu_tile<K2, 5, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 5, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 case 6:
-                    gu_tile<K2, 6, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 6, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 case 7:
-                    gu_tile<K2, 7, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, xdiv,
-                                                               e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh, sc_sh);
+                    gu_tile<K2, 7, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N, e_N,
+                                                               xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem, rows_sh,
+                                                               sc_sh);
                     break;
                 default:
                     gu_tile<K2, NBF_MAX, NBF_MAX, HOIST_AB, OUT_FP8>(Xq, T0, T1, svh_g, svh_u, suh_d, xd, xd_sc, K, N,
-                                                                     xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem,
+                                                                     e_N, xdiv, e, cb, tile_cnt, gate_cap, up_cap, smem,
                                                                      rows_sh, sc_sh);
                     break;
             }
@@ -476,7 +489,7 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const __nv_b
 
 template <int K2, int NBF_STEP>
 __device__ __forceinline__ void dn_tile(const uint8_t* __restrict__ Xq, const uint32_t* __restrict__ T0,
-                                        const int* rows_sh, int tile_cnt, int e, int K, int D, int cb,
+                                        const int* rows_sh, int tile_cnt, int e, int K, int e_K, int D, int cb,
                                         const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y,
                                         int y_stride, int y_cb, uint8_t* smem, const uint8_t (*sc_sh)[16]) {
     constexpr int TNW = 8, TMT = 2, TNB = 2 * NBF_STEP, TPH = 16, TBK = 32, TSTAGES = 3;
@@ -486,7 +499,7 @@ __device__ __forceinline__ void dn_tile(const uint8_t* __restrict__ Xq, const ui
     constexpr int W_OFF = PERSIST_BM_STEP * TXS;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int chunks = K / TBK, NTILES = D >> 4;
+    const int chunks = e_K / TBK, NTILES = D >> 4;
     int lword, loff;
     tf_exl3::lane_start<K2>(lane, lword, loff);
 
@@ -624,7 +637,7 @@ __device__ __forceinline__ void dn_dispatch(const uint8_t* __restrict__ Xq, cons
                                             const uint64_t* __restrict__ Td, const int* __restrict__ items,
                                             const int* __restrict__ counts, const int* __restrict__ members,
                                             const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K,
-                                            int D, int skip, const DownFuse f) {
+                                            int D, int skip, const DownFuse f, int parity_mode) {
     __shared__ __align__(16) uint8_t smem[down_smem_bytes<K2, PERSIST_NBF>()];
     __shared__ int rows_sh[PERSIST_BM_STEP];
     __shared__ uint8_t sc_sh[PERSIST_BM_STEP][16];
@@ -633,7 +646,9 @@ __device__ __forceinline__ void dn_dispatch(const uint8_t* __restrict__ Xq, cons
     const int cb = static_cast<int>(blockIdx.x) / per * band + at % band, item = at / band;
     if (item >= counts[0]) return;
     const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
-    const int ng = K >> 7;
+    const int ng_stride = K >> 7;
+    const int e_K = (e != skip) ? parity_width(K, e, parity_mode) : K;
+    const int e_ng = e_K >> 7;
     const uint32_t* T0 = e != skip ? reinterpret_cast<const uint32_t*>(Td[e]) : nullptr;
     for (int m_base = 0; m_base < cnt; m_base += PERSIST_BM_STEP) {
         if (m_base > 0) __syncthreads();
@@ -644,19 +659,19 @@ __device__ __forceinline__ void dn_dispatch(const uint8_t* __restrict__ Xq, cons
         }
         __syncthreads();
         if (e != skip) {
-            for (int idx = threadIdx.x; idx < PERSIST_BM_STEP * ng; idx += 256) {
-                const int i = idx / ng, g = idx % ng;
+            for (int idx = threadIdx.x; idx < PERSIST_BM_STEP * e_ng; idx += 256) {
+                const int i = idx / e_ng, g = idx % e_ng;
                 const int r = rows_sh[i];
-                sc_sh[i][g] = r >= 0 ? Xsc[static_cast<size_t>(r) * ng + g] : 127u;
+                sc_sh[i][g] = r >= 0 ? Xsc[static_cast<size_t>(r) * ng_stride + g] : 127u;
             }
             __syncthreads();
             const int nblocks = (tile_cnt + 15) >> 4;
             switch (nblocks) {
-                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
-                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
-                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
-                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
-                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
+                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, D, cb, smem, sc_sh); break;
             }
         }
         if constexpr (DO_FUSE) {
@@ -676,7 +691,7 @@ __device__ __forceinline__ void dn_band_dispatch(const uint8_t* __restrict__ Xq,
                                                  const uint64_t* __restrict__ Td, const int* __restrict__ items,
                                                  const int* __restrict__ counts, const int* __restrict__ members,
                                                  const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y,
-                                                 int K, int D, int skip, int cb_start, int band_cbs) {
+                                                 int K, int D, int skip, int cb_start, int band_cbs, int parity_mode) {
     __shared__ __align__(16) uint8_t smem[down_smem_bytes<K2, PERSIST_NBF>()];
     __shared__ int rows_sh[PERSIST_BM_STEP];
     __shared__ uint8_t sc_sh[PERSIST_BM_STEP][16];
@@ -686,7 +701,9 @@ __device__ __forceinline__ void dn_band_dispatch(const uint8_t* __restrict__ Xq,
     const int cb = cb_start + local_cb;
     const int y_stride = band_cbs * 256;
     const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
-    const int ng = K >> 7;
+    const int ng_stride = K >> 7;
+    const int e_K = (e != skip) ? parity_width(K, e, parity_mode) : K;
+    const int e_ng = e_K >> 7;
     const uint32_t* T0 = e != skip ? reinterpret_cast<const uint32_t*>(Td[e]) : nullptr;
     for (int m_base = 0; m_base < cnt; m_base += PERSIST_BM_STEP) {
         if (m_base > 0) __syncthreads();
@@ -697,19 +714,19 @@ __device__ __forceinline__ void dn_band_dispatch(const uint8_t* __restrict__ Xq,
         }
         __syncthreads();
         if (e != skip) {
-            for (int idx = threadIdx.x; idx < PERSIST_BM_STEP * ng; idx += 256) {
-                const int i = idx / ng, g = idx % ng;
+            for (int idx = threadIdx.x; idx < PERSIST_BM_STEP * e_ng; idx += 256) {
+                const int i = idx / e_ng, g = idx % e_ng;
                 const int r = rows_sh[i];
-                sc_sh[i][g] = r >= 0 ? Xsc[static_cast<size_t>(r) * ng + g] : 127u;
+                sc_sh[i][g] = r >= 0 ? Xsc[static_cast<size_t>(r) * ng_stride + g] : 127u;
             }
             __syncthreads();
             const int nblocks = (tile_cnt + 15) >> 4;
             switch (nblocks) {
-                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
-                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
-                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
-                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
-                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 1: dn_tile<K2, 1>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 2: dn_tile<K2, 2>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 3: dn_tile<K2, 3>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                case 4: dn_tile<K2, 4>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
+                default: dn_tile<K2, PERSIST_NBF>(Xq, T0, rows_sh, tile_cnt, e, K, e_K, D, cb, svh_d, y, y_stride, local_cb, smem, sc_sh); break;
             }
         }
     }
@@ -972,23 +989,25 @@ extern "C" __global__ void __launch_bounds__(192) tf_exl3_combine_band_bf16_sp_d
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,            \
         const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int skip,                     \
-        const tf_exl3_mxfp8::DownFuse f) {                                                                         \
-        tf_exl3_mxfp8::dn_dispatch<K2_, true>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f);       \
+        const tf_exl3_mxfp8::DownFuse f, int parity_mode) {                                                        \
+        tf_exl3_mxfp8::dn_dispatch<K2_, true>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f,        \
+                                              parity_mode);                                                        \
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_mxfp8_k##K2_##_nofuse(                \
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,            \
         const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int skip,                     \
-        const tf_exl3_mxfp8::DownFuse f) {                                                                         \
-        tf_exl3_mxfp8::dn_dispatch<K2_, false>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f);      \
+        const tf_exl3_mxfp8::DownFuse f, int parity_mode) {                                                        \
+        tf_exl3_mxfp8::dn_dispatch<K2_, false>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f,       \
+                                               parity_mode);                                                       \
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_band_k##K2_##_compact(                \
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,            \
         const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int skip,                     \
-        int cb_start, int band_cbs) {                                                                              \
+        int cb_start, int band_cbs, int parity_mode) {                                                             \
         tf_exl3_mxfp8::dn_band_dispatch<K2_>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip,            \
-                                             cb_start, band_cbs);                                                  \
+                                             cb_start, band_cbs, parity_mode);                                     \
     }
 
 #define TF_EXL3_MXFP8_GU(K2_, MIN_CTA_)                                                                            \
@@ -997,18 +1016,18 @@ extern "C" __global__ void __launch_bounds__(192) tf_exl3_combine_band_bf16_sp_d
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,            \
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u,           \
         const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N, int xdiv, int skip, float gate_cap,   \
-        float up_cap) {                                                                                            \
+        float up_cap, int parity_mode) {                                                                           \
         tf_exl3_mxfp8::gu_dispatch<K2_, false>(Xq, Xsc, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd,   \
-                                               nullptr, K, N, xdiv, skip, gate_cap, up_cap);                       \
+                                               nullptr, K, N, xdiv, skip, gate_cap, up_cap, parity_mode);          \
     }                                                                                                              \
     extern "C" __global__ void __launch_bounds__(256, MIN_CTA_) tf_exl3_prompt_gu_mxfp8_q_k##K2_(                  \
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Tg,          \
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,            \
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u,           \
         const half* __restrict__ suh_d, uint8_t* __restrict__ xd_q, uint8_t* __restrict__ xd_sc, int K, int N,     \
-        int xdiv, int skip, float gate_cap, float up_cap) {                                                        \
+        int xdiv, int skip, float gate_cap, float up_cap, int parity_mode) {                                       \
         tf_exl3_mxfp8::gu_dispatch<K2_, true>(Xq, Xsc, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd_q,  \
-                                              xd_sc, K, N, xdiv, skip, gate_cap, up_cap);                          \
+                                              xd_sc, K, N, xdiv, skip, gate_cap, up_cap, parity_mode);             \
     }                                                                                                              \
     TF_EXL3_MXFP8_DN(K2_)
 
