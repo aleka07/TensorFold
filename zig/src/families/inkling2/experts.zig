@@ -24,9 +24,20 @@ pub const prompt_from = 128;
 const prompt_tile = 64;
 const prompt_persist_tile = 240;
 const prompt_persist_tile_tp4 = 160;
+const prompt_persist_tile_gu = 128;
+const prompt_persist_tile_dn = 160;
 
 fn persistTile(width: usize) usize {
     return if (width <= 640) prompt_persist_tile_tp4 else prompt_persist_tile;
+}
+
+/// Persistent MXFP8 M-loop route tiles `{ gu_tile, dn_tile }`.
+/// When `split_pt` is true (TF_INKLING2_SPLIT_PT=1), splits gate/up (128 = 80+48) and down (160 = 80+80)
+/// into two non-overlapping route plans for finer SM balance across 384 experts.
+pub fn persistTiles(width: usize, split_pt: bool) [2]usize {
+    if (split_pt) return .{ prompt_persist_tile_gu, prompt_persist_tile_dn };
+    const t = persistTile(width);
+    return .{ t, t };
 }
 
 /// TF_INKLING2_EXL3_PROMPT_128 (default 0): calls of at least this many rows take the 128-member kernels
@@ -150,6 +161,7 @@ pub const Kernels = struct {
     router: grouped.Router,
     fast: ?Fast = null,
     mxfp8: ?Mxfp8 = null,
+    split_pt: bool = true,
     /// TF_INKLING2_PDL (Modules.load sets it): tf_exl3_grouped_dec_1 launches dependent (it opens with tf_pdl::enter()).
     pdl: bool = false,
 
@@ -159,6 +171,7 @@ pub const Kernels = struct {
         var mod = try cuda.Module.load(d, cuda.kernels.experts);
         errdefer mod.unload();
         const fast = if (try fastFromEnv()) try Fast.resolve(main.mod) else null;
+        const split_pt = try @import("sys").environment.read(bool, "TF_INKLING2_SPLIT_PT", true);
         const mxfp8: ?Mxfp8 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true) and try d.currentCapability() >= 120) blk: {
             var mm = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_mxfp8);
             errdefer mm.unload();
@@ -179,7 +192,7 @@ pub const Kernels = struct {
                 .combine_slice_bf16 = try mm.function("tf_exl3_slots_combine_bf16"),
             };
         } else null;
-        return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8 };
+        return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8, .split_pt = split_pt };
     }
 
     pub fn unload(k: *Kernels) void {
@@ -283,10 +296,11 @@ pub fn groupedRows(layers: []const ex.Layer, fast: bool, rows: usize) usize {
 }
 
 /// Bytes for calls of up to `rows` rows of `slots` slots, `grouped_rows` of them at most on the grouped kernels.
+/// Reserves two non-overlapping plan regions (`planAt` + `planDnAt`) for split gu/dn persistent MXFP8 tiles.
 pub fn scratchBytes(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !usize {
     if (grouped_rows > rows) return error.BadExperts;
     const tiled = if (grouped_rows < rows) try bodyBytes(l, rows * slots, false) else 0;
-    return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
+    return 2 * planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
 }
 
 /// Compact scratch bytes omitting `xu` on the tiled MXFP8 path (keeps `xg` for aliased `xq`/`xsc` -> BF16 `sc.y`,
@@ -294,21 +308,21 @@ pub fn scratchBytes(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize)
 pub fn scratchBytesCompact(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !usize {
     if (grouped_rows > rows) return error.BadExperts;
     const tiled = if (grouped_rows < rows) bodyBytesCompact(l, rows * slots) else 0;
-    return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
+    return 2 * planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
 }
 
 /// The scratch over one allocation of scratchBytes() at `base`.
 pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
     if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
     _ = try zPair(l); // the tiles exist
-    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = true };
+    return .{ .plan = base, .body = base + 2 * planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = true };
 }
 
 /// Compact scratch over one allocation of scratchBytesCompact() at `base` (no `xu` on tiled calls).
 pub fn scratchCompact(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
     if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
     _ = try zPair(l); // the tiles exist
-    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false };
+    return .{ .plan = base, .body = base + 2 * planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false };
 }
 
 /// Whether `runPromptWith` for this layer/call uses the compact MXFP8 path (`fused_rot_q && use_mx_dn`),
@@ -344,13 +358,20 @@ pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     if (l.experts < 1 or l.experts > 512 or bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExperts;
     const mx = e.mxfp8.?;
     const c_sc = try carve(l, sc, rows, false);
-    const p = planAt(l, sc);
+    const p_gu = planAt(l, sc);
+    const p_dn = planDnAt(l, sc);
     const pairs = rows * sc.slots;
     const count = l.experts + 1;
-    const tile: usize = persistTile(l.width);
-    const items = grouped.maxItems(pairs, count, tile);
-    if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts;
-    try e.router.route(s, pick, pairs, count, tile, p);
+    const tiles = persistTiles(l.width, e.split_pt);
+    const tile_gu = tiles[0];
+    const tile_dn = tiles[1];
+    const items_gu = grouped.maxItems(pairs, count, tile_gu);
+    const items_dn = grouped.maxItems(pairs, count, tile_dn);
+    const cap_items = grouped.maxItems(pairs, count, 16);
+    if (items_gu > cap_items or items_dn > cap_items) return error.BadExperts;
+    try e.router.route(s, pick, pairs, count, tile_gu, p_gu);
+    if (tile_dn != tile_gu) try e.router.route(s, pick, pairs, count, tile_dn, p_dn);
+    const dn_plan = if (tile_dn != tile_gu) p_dn else p_gu;
     const kg = promptWidth(l.uniform_k2_gu).?;
     const kd = promptWidth(l.uniform_k2_d).?;
     // xq/xsc alias sc.xg (dead before dn_nofuse writes BF16 sc.y into sc.xg); sc.xu is never touched.
@@ -360,15 +381,15 @@ pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     const xd_q = c_sc.xd;
     const xd_sc = c_sc.xd + align256(pairs * l.width);
     const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
-    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
+    try go(mx_gu, s, .{ l.width / 128, items_gu, 1 }, 256, .{ xq, xsc, l.gate, l.up, p_gu.items, p_gu.counts, p_gu.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
     const cbs = l.dims / 256;
-    const df: DownFuse = .{ .cnt = 0, .wts = 0, .out = 0, .band = -@as(i32, @intCast(cbs)), .items = @intCast(items) };
+    const df: DownFuse = .{ .cnt = 0, .wts = 0, .out = 0, .band = -@as(i32, @intCast(cbs)), .items = @intCast(items_dn) };
     const mx_dn = switch (kd) {
         0 => mx.dn_nofuse_k4,
         1 => mx.dn_nofuse_k6,
         else => mx.dn_nofuse_k8,
     };
-    try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, c_sc.y, int(l.width), int(l.dims), int(l.experts), df });
+    try go(mx_dn, s, .{ cbs * items_dn, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, dn_plan.items, dn_plan.counts, dn_plan.members, l.svh_d, c_sc.y, int(l.width), int(l.dims), int(l.experts), df });
 }
 
 /// Slice-wise BF16 slot combine (0-ULP identical to down_fuse_arrive) from `sc.body` (= `sc.y`) into `out` [n_rows, dims].
@@ -384,11 +405,20 @@ pub fn willWriteBf16(e: *const Kernels, l: ex.Layer, rows: usize, slots: usize, 
     return e.hasCombineBf16();
 }
 
-/// Where the plan sits in the scratch.
+/// Where the primary (gate/up) plan sits in the scratch.
 fn planAt(l: ex.Layer, sc: Scratch) grouped.Plan {
-    var at = sc.plan;
+    return planAtBase(l, sc.plan, sc.rows, sc.slots);
+}
+
+/// Where the second (down) plan sits in the scratch (strictly non-overlapping with `planAt`).
+fn planDnAt(l: ex.Layer, sc: Scratch) grouped.Plan {
+    return planAtBase(l, sc.plan + planBytes(l, sc.rows, sc.slots), sc.rows, sc.slots);
+}
+
+fn planAtBase(l: ex.Layer, base: u64, rows: usize, slots: usize) grouped.Plan {
+    var at = base;
     var ptr: [5]u64 = undefined;
-    for (&ptr, planSizes(l, sc.rows, sc.slots)) |*q, b| {
+    for (&ptr, planSizes(l, rows, slots)) |*q, b| {
         q.* = at;
         at += align256(b);
     }
@@ -435,7 +465,7 @@ pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits
         c.act_mode = 3;
         c.caps = .{ caps.gate, caps.up };
         const csc = try carve(l, sc, rows, false);
-        _ = try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), false, false, true);
+        _ = try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), planDnAt(l, sc), false, false, true);
         return .{ .f = f.combine, .y = csc.y, .wts = wts, .dims = l.dims, .slots = sc.slots };
     };
     try run(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc);
@@ -463,7 +493,7 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
     c.act_mode = 3;
     c.caps = .{ caps.gate, caps.up };
     const p = planAt(l, sc);
-    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16, allow_mxfp8);
+    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, planDnAt(l, sc), want_bf16, allow_mxfp8);
     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
     var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
     var out_bf16 = false;
@@ -529,12 +559,12 @@ fn int(n: usize) i32 {
 /// A prompt call on the tiled kernels: 64-member items, gate/up with the softcaps and the rotation into down's inputs,
 /// down into the slot rows (scratch y, over xg|xu: gate/up has read both), then the routing-weighted sum of each
 /// row's slots (down_combine's order).
-fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, want_bf16: bool, allow_mxfp8: bool) !bool {
-    return runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, true, want_bf16, allow_mxfp8);
+fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, p_dn: grouped.Plan, want_bf16: bool, allow_mxfp8: bool) !bool {
+    return runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, p_dn, true, want_bf16, allow_mxfp8);
 }
 
 /// runPrompt; `combine` false leaves the slot combine to the caller (runSplit).
-fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, combine: bool, want_bf16: bool, allow_mxfp8: bool) !bool {
+fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, p_dn: grouped.Plan, combine: bool, want_bf16: bool, allow_mxfp8: bool) !bool {
     const slots = sc.slots;
     const pairs = rows * slots;
     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
@@ -552,11 +582,17 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     const use_mx_gu = allow_mxfp8 and e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
     const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
     const fused_rot_q = use_mx_gu and l.dims <= 4608;
-    // Persistent M-loop tile (240 for TP2 width=1152, 160 for TP4 width<=640) when both gu and dn run MXFP8; 64/128 otherwise.
-    const tile: usize = if (use_mx_dn) persistTile(l.width) else if (wide != null) prompt128_tile else prompt_tile;
+    // Persistent M-loop tiles (gu=128, dn=160 when split_pt=1; shared 240/160 when split_pt=0) for MXFP8; 64/128 otherwise.
+    const mx_tiles = persistTiles(l.width, e.split_pt);
+    const tile: usize = if (use_mx_dn) mx_tiles[0] else if (wide != null) prompt128_tile else prompt_tile;
+    const tile_dn: usize = if (use_mx_dn) mx_tiles[1] else tile;
     const items = grouped.maxItems(pairs, count, tile);
-    if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
+    const items_dn = grouped.maxItems(pairs, count, tile_dn);
+    const cap_items = grouped.maxItems(pairs, count, 16);
+    if (items > cap_items or items_dn > cap_items) return error.BadExperts; // each plan holds 16-member items' worth
     try e.router.route(s, pick, pairs, count, tile, p);
+    if (use_mx_dn and tile_dn != tile) try e.router.route(s, pick, pairs, count, tile_dn, p_dn);
+    const dn_plan = if (use_mx_dn and tile_dn != tile) p_dn else p;
     // Compact scratch (sc.xu == 0) is strictly valid only on the fused_rot_q + use_mx_dn path (xq/xsc alias sc.xg,
     // dead before mx_dn writes BF16 sc.y into sc.xg; sc.xu is never read or written). Fail closed otherwise.
     if (sc.xu == 0 and !(fused_rot_q and use_mx_dn)) return error.BadExperts;
@@ -586,13 +622,13 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
             const cnt = sc.xd + align256(pairs * l.width * 2);
             try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
             const band_i: i32 = if (want_bf16) -@as(i32, @intCast(cbs)) else @intCast(cbs);
-            const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = band_i, .items = @intCast(items) };
+            const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = band_i, .items = @intCast(items_dn) };
             const mx_dn = switch (kd) {
                 0 => mx.dn_fuse_k4,
                 1 => mx.dn_fuse_k6,
                 else => mx.dn_fuse_k8,
             };
-            try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+            try go(mx_dn, s, .{ cbs * items_dn, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, dn_plan.items, dn_plan.counts, dn_plan.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
             return want_bf16;
         }
         const mx_gu = if (kg == 0) mx.gu_k4 else mx.gu_k6;
@@ -804,4 +840,31 @@ test "experts: safe compact MXFP8 scratch omits xu (576 MiB saved @ 8K), aliases
             try std.testing.expect(xd_end <= compact_8k);
         }
     }
+}
+
+test "experts: split persistTiles (gu=128, dn=160) uses two non-overlapping plan regions inside 8K compact scratch" {
+    try std.testing.expectEqual([2]usize{ 128, 160 }, persistTiles(1152, true));
+    try std.testing.expectEqual([2]usize{ 240, 240 }, persistTiles(1152, false));
+    try std.testing.expectEqual([2]usize{ 160, 160 }, persistTiles(640, false));
+    var l = std.mem.zeroes(ex.Layer);
+    l.experts = 384;
+    l.dims = 4608;
+    l.width = 1152;
+    l.codebook = .mcg;
+    l.shared_gu_in = true;
+    l.uniform_k2_gu = 4;
+    l.uniform_k2_d = 6;
+    const sc = try scratchCompact(0, l, 8192, 8, prompt_from - 1);
+    const p_gu = planAt(l, sc);
+    const p_dn = planDnAt(l, sc);
+    const pbytes = planBytes(l, 8192, 8);
+    try std.testing.expectEqual(sc.plan + pbytes, p_dn.members);
+    try std.testing.expectEqual(sc.plan + 2 * pbytes, sc.body);
+    const sizes = planSizes(l, 8192, 8);
+    try std.testing.expect(p_gu.hist + align256(sizes[4]) <= p_dn.members);
+    try std.testing.expect(p_dn.hist + align256(sizes[4]) <= sc.body);
+    const pairs = 8192 * 8;
+    const cap = grouped.maxItems(pairs, 385, 16);
+    try std.testing.expect(grouped.maxItems(pairs, 385, 128) <= cap);
+    try std.testing.expect(grouped.maxItems(pairs, 385, 160) <= cap);
 }

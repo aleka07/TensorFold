@@ -840,6 +840,7 @@ pub const Buffers = struct {
     moe_modelopt_scratch_bytes: usize = 0,
     preexp_slab_on: bool = true,
     async_roce_on: bool = true,
+    deslice_global_on: bool = true,
     expert_rows: usize = expert_rows, // the rows one experts call takes
     logits: Buf, // fp32 [logit rows][padded vocab of the rank]: a call's head rows from row 0
     pre: ?MixPlan = null, // TF_INKLING2_MIX_PRE (wide calls' buffers only)
@@ -961,6 +962,7 @@ pub const Buffers = struct {
         }
         b.preexp_slab_on = try @import("sys").environment.read(bool, "TF_INKLING2_PREEXP_SLAB", true);
         b.async_roce_on = try @import("sys").environment.read(bool, "TF_INKLING2_ASYNC_ROCE", true);
+        b.deslice_global_on = try @import("sys").environment.read(bool, "TF_INKLING2_DESLICE_GLOBAL", true);
         if (f_pre: {
             const k = @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true) catch false;
             break :f_pre k;
@@ -1910,7 +1912,93 @@ pub const Forward = struct {
             const boundary = i % c.block_layers == 0;
             var ao: Parts = undefined;
             var fused_o_cm = false;
-            if (async_roce) {
+            if (async_roce and global and b.deslice_global_on) {
+                // De-sliced global attention (TF_INKLING2_DESLICE_GLOBAL=1): run full-M QKV (preserving distinct xq/xk/xv),
+                // K/V convs, prep, relTable and attendWithSlab once (or in maximal p.stripes fitting b.parts.slots) so
+                // tf_ink2_expand_kv4_fp8 runs once instead of 4x per global layer, then keep 2048-row micro-sliced
+                // o_proj + Side.hi split-phase RoCE wait_reduce overlap.
+                const hi = sd.hi.?;
+                const group = f.exchange.nccl.group.?;
+                try prof.mark(.qkv_dense);
+                if (!mxfp8_qg) try f.proj(s, &sd.dense, a.r, null, exAt(qp, i, 3), xq, n, b.r, .bf16);
+                try f.proj(s, &sd.dense, a.k, null, exAt(qp, i, 1), xk, n, b.kf, .f32);
+                try f.proj(s, &sd.dense, a.v, null, exAt(qp, i, 2), xv, n, b.vf, .f32);
+                try ops.rowdot(k, s, xq, a.sink, b.sink, n, f.shape.heads, h, true, false);
+                try ops.rowdot(k, s, xk, a.k_proj, b.dk, n, f.shape.kv * c.conv, h, false, false);
+                try ops.rowdot(k, s, xv, a.v_proj, b.dv, n, f.shape.kv * c.conv, h, false, false);
+                if (mxfp8_qg) {
+                    const g = &f.m.bf16_gemm.?;
+                    const xb = try g.quantizeX(k, s, xq, n, h);
+                    const wq = a.q.q8;
+                    const wr = a.r.q8;
+                    const wg = a.gate.q8;
+                    try g.runMxfp8(s, n, wq.n, wq.k, xb.q, xb.s, qp.?.at(i % 2, 0), qp.?.scaleAt(i % 2, 0, wq), b.q);
+                    try g.runMxfp8(s, n, wr.n, wr.k, xb.q, xb.s, qp.?.at(i % 2, 3), qp.?.scaleAt(i % 2, 3, wr), b.r);
+                    try g.runMxfp8(s, n, wg.n, wg.k, xb.q, xb.s, qp.?.at(i % 2, 4), qp.?.scaleAt(i % 2, 4, wg), b.gate);
+                } else {
+                    try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
+                    try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
+                }
+                try prof.mark(.mix_conv);
+                try ops.conv(k, s, .{ .hist = 0, .x = b.kf, .state = cv[0], .w = a.k_conv, .dyn = b.dk, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.kraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, 1);
+                try ops.conv(k, s, .{ .hist = 0, .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = b.dv, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.vraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, 1);
+                try prof.mark(.attn_glob);
+                try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+                try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+                if (p.n_stripes == 0) {
+                    var gr = rows;
+                    gr.no_split = true;
+                    try kernels.attendWithSlab(&f.m.attn, s, gr, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, null, preexp_slab);
+                } else {
+                    const hh: usize = f.shape.heads;
+                    for (p.stripes[0..p.n_stripes], 0..) |sm, j| {
+                        const r0: usize = sm.row0;
+                        var sr = rows;
+                        sr.rows = sm.rows;
+                        sr.streams = 1;
+                        sr.pos = rows.pos + r0 * 4;
+                        sr.seg_of = rows.seg_of + r0 * 4;
+                        sr.segs = base + lay.stripes + j * @sizeOf(kernels.Seg);
+                        sr.last_pos = sm.last_pos;
+                        sr.no_split = true;
+                        sr.no_prompt = false;
+                        try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, sm.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null, preexp_slab);
+                    }
+                }
+                var sl: usize = 0;
+                while (sl < p.async_slices) : (sl += 1) {
+                    const r0 = sl * async_slice_rows;
+                    const m = @min(async_slice_rows, n - r0);
+                    const att_s = b.att + r0 * f.shape.heads * hd * 2;
+                    const ao_s = b.ao + r0 * h * 2;
+                    try prof.mark(.o_proj_dense);
+                    if (mxfp8_o and m >= 128) {
+                        const g = &f.m.bf16_gemm.?;
+                        const wo = a.o.q8;
+                        const ob = try g.quantizeX(k, s, att_s, m, wo.k);
+                        try g.runMxfp8(s, m, wo.n, wo.k, ob.q, ob.s, qp.?.at(i % 2, 5), qp.?.scaleAt(i % 2, 5, wo), ao_s);
+                    } else {
+                        try f.dense8(a.o, if (a.fp8) |q| q.o else null, if (mxfp8_o) 0 else exAt(qp, i, 5), att_s, m, ao_s, .bf16);
+                    }
+                    try prof.mark(.o_proj_roce);
+                    if (sl > 0) try s.wait(sd.roce_done);
+                    try group.allReduceBf16Stage(s, ao_s, ao_s, m * h * 2);
+                    try sd.roce_stage.record(s);
+                    try hi.wait(sd.roce_stage);
+                    try group.allReduceBf16WaitReduce(hi, ao_s, ao_s, m * h * 2);
+                    try sd.roce_done.record(hi);
+                }
+                if (boundary) {
+                    try prof.mark(.mix_conv);
+                    if (nb == ops.max_blocks) return error.Inkling2Blocks;
+                    try copy(f.d, b.blocks + nb * n * h * 2, b.x, n * h * 2, s);
+                    if (pre) |pp| try ops.mixPre(k, s, b.blocks + nb * n * h * 2, pp.qs[nb], pp.nq[nb], n, h, pp.store[nb]);
+                    nb += 1;
+                }
+                try prof.mark(.o_proj_roce);
+                try s.wait(sd.roce_done);
+                ao = .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
+            } else if (async_roce) {
                 // Causal 2048-row micro-slices overlapping o_proj split-phase RoCE wait_reduce of slice sl
                 // on Side.hi (<=8 CTAs) with Dense+Conv+CausalAttn+o_proj of slice sl+1 on main stream.
                 const hi = sd.hi.?;
