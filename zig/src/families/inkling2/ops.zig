@@ -68,6 +68,7 @@ pub const Kernels = struct {
     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
     roce_ar_bf16: bool, // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
+    roce_fuse_cm: bool, // TF_INKLING2_ROCE_FUSE_CM (default on): spin-hiding RoCE+conv+mix mega-kernel for r==1, C==4608
     moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
     moe_half: bool, // TF_INKLING2_MOE_HALF: the experts' whole swap beside the combine of this rank's own rows
     prompt_tail: cuda.Function,
@@ -113,6 +114,7 @@ pub const Kernels = struct {
     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
     q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
+    route_v2: ?cuda.Function = null, // TF_INKLING2_ROUTE_V2 (default on): 96-CTA x 128t float4-ldcg topk r=1..4 router (0-ULP with route_batch)
     route_vec: ?cuda.Function = null, // TF_INKLING2_ROUTE_VEC (default off): uint4 vectorized router (rows <= 32)
     route_batch: ?[2]cuda.Function = null, // TF_INKLING2_ROUTE_BATCH (default on, sm_80+): 0-ULP 2D cp.async multi-row router (rows 5..32)
     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
@@ -145,6 +147,7 @@ pub const Kernels = struct {
             .tiles2 = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_TILES2", true),
             .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
             .roce_ar_bf16 = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_AR_BF16", true),
+            .roce_fuse_cm = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_FUSE_CM", true),
             .moe_pipe = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_PIPE", false),
             .moe_half = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_HALF", false),
             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
@@ -152,7 +155,7 @@ pub const Kernels = struct {
             .mix = try mod.function("tf_ink2_mix"),
             .mix_cl = try mod.function("tf_ink2_mix_cl"),
             .mix_cl_c4608 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_FIXED", true)) try mod.function("tf_ink2_mix_cl_c4608") else null,
-            .mix_cl_c4608_v2 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_V2", false)) .{ try mod.function("tf_ink2_mix_cl_c4608_v2_q1"), try mod.function("tf_ink2_mix_cl_c4608_v2_q3") } else null,
+            .mix_cl_c4608_v2 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_V2", true)) .{ try mod.function("tf_ink2_mix_cl_c4608_v2_q1"), try mod.function("tf_ink2_mix_cl_c4608_v2_q3") } else null,
             .mix_cluster = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CLUSTER", true) and try d.currentCapability() >= 90, // clusters: sm_90 on
             .mix_rows = try mod.function("tf_ink2_mix_rows"),
             .mix_pre = try mod.function("tf_ink2_mix_pre"),
@@ -199,6 +202,7 @@ pub const Kernels = struct {
             .top1_parts = try mod.function("tf_ink2_top1_parts"),
             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
             .route = try mod.function("tf_ink2_route"),
+            .route_v2 = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_V2", true)) try mod.function("tf_ink2_route_v2") else null,
             .route_vec = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_VEC", false)) try mod.function("tf_ink2_route_vec") else null,
             .route_batch = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_BATCH", true) and try d.currentCapability() >= 80) .{ try mod.function("tf_ink2_route_batch_r4"), try mod.function("tf_ink2_route_batch_r8") } else null,
             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
@@ -599,20 +603,22 @@ pub fn routes(k: *const Kernels, rows: usize, experts: usize, c: usize, top: usi
 /// (the same bits) from the last block of each row. `done`: a zeroed u32 a row, which the kernel leaves zero.
 pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bias: u64, pick: u64, wts: u64, done: u64, rows: usize, experts: usize, c: usize, top: usize, scale: f32) !void {
     if (!routes(k, rows, experts, c, top)) return error.Inkling2RouterShape;
-    if (k.route_vec == null) if (k.route_batch) |rb| if (rows >= 5 and rows <= 32 and c % 128 == 0 and x % 16 == 0 and w % 16 == 0) {
-        const use_r8 = rows >= 9;
-        const br: usize = if (use_r8) 8 else 4;
-        var a: cuda.Args = .{};
-        for ([_]u64{ x, w, scores }) |v| a.add(v);
-        a.add(int(rows));
-        a.add(int(experts));
-        a.add(int(c));
-        for ([_]u64{ bias, pick, wts }) |v| a.add(v);
-        a.add(int(top));
-        a.add(scale);
-        a.add(done);
-        return goDep(k, rb[@intFromBool(use_r8)], s, .{ .x = @intCast((experts + 7) / 8), .y = @intCast((rows + br - 1) / br) }, 256, &a);
-    };
+    if (k.route_v2 != null or k.route_vec != null) {
+        if (k.route_batch) |rb| if (rows >= 5 and rows <= 32 and c % 256 == 0 and x % 16 == 0 and w % 16 == 0) {
+            const use_r8 = rows >= 9;
+            const br: usize = if (use_r8) 8 else 4;
+            var a: cuda.Args = .{};
+            for ([_]u64{ x, w, scores }) |v| a.add(v);
+            a.add(int(rows));
+            a.add(int(experts));
+            a.add(int(c));
+            for ([_]u64{ bias, pick, wts }) |v| a.add(v);
+            a.add(int(top));
+            a.add(scale);
+            a.add(done);
+            return goDep(k, rb[@intFromBool(use_r8)], s, .{ .x = @intCast((experts + 7) / 8), .y = @intCast((rows + br - 1) / br) }, 256, &a);
+        };
+    }
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, scores }) |v| a.add(v);
     a.add(int(experts));
@@ -621,6 +627,9 @@ pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bia
     a.add(int(top));
     a.add(scale);
     a.add(done);
+    if (rows <= 4) if (k.route_v2) |rv2| {
+        return goDep(k, rv2, s, .{ .x = @intCast(rows), .y = @intCast((experts + 3) / 4) }, 128, &a);
+    };
     try goDep(k, k.route_vec orelse k.route, s, .{ .x = @intCast(rows), .y = @intCast((experts + 7) / 8) }, 256, &a);
 }
 

@@ -200,6 +200,8 @@ pub const Gather = struct {
     f_rsag_bf16_stage: Function,
     f_rsag_bf16_wait_reduce: Function,
     f_rsag_f32_bf16: Function,
+    f_ar_cm_nq1: Function,
+    f_ar_cm_nq3: Function,
     rsag_enabled: bool = false,
     max_bytes: usize,
     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
@@ -224,6 +226,29 @@ pub const Gather = struct {
     mbox_next_tx: u64 = 0, // rank 0 main thread only
     mbox_min_acked: u64 = 0, // rank 0 main thread only
     mbox_rx_seq: u64 = 0, // follower main thread only
+
+    /// Arguments for the spin-hiding fused RoCE-allreduce + conv + AttnRes mix kernel (r == 1, C == 4608, nb <= 8).
+    /// Layout matches `RoceConvMixArgs` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
+    pub const ConvMixArgs = extern struct {
+        ar_in: u64,
+        blocks_base: u64,
+        bx: u64,
+        resid: u64,
+        conv_state: u64,
+        conv_w: u64,
+        conv_hist: u64,
+        conv_segs: u64,
+        mix_query: u64,
+        mix_norm0: u64,
+        mix_norm1: u64,
+        mix_norm2: u64,
+        mix_out: u64,
+        nb_before: i32,
+        boundary: i32,
+        mode: i32,
+        eps: f32,
+    };
+    pub const conv_mix_smem_bytes: u32 = 77616;
 
     pub const TopoReport = struct {
         ring: bool = false,
@@ -341,7 +366,7 @@ pub const Gather = struct {
 
     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
         const rsag_want = platform.environment.read(bool, "TF_ROCE_RSAG", true) catch true;
-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
+        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
         errdefer g.lib.close();
         const info = @typeInfo(verbs.Api).@"struct";
@@ -370,6 +395,10 @@ pub const Gather = struct {
         g.f_rsag_bf16_stage = try g.module.function("roce_rsag_bf16_stage");
         g.f_rsag_bf16_wait_reduce = try g.module.function("roce_rsag_bf16_wait_reduce");
         g.f_rsag_f32_bf16 = try g.module.function("roce_rsag_f32_to_bf16");
+        g.f_ar_cm_nq1 = try g.module.function("roce_ar_conv_mix_c4608_nq1");
+        try g.f_ar_cm_nq1.allowDynamicShared(conv_mix_smem_bytes);
+        g.f_ar_cm_nq3 = try g.module.function("roce_ar_conv_mix_c4608_nq3");
+        try g.f_ar_cm_nq3.allowDynamicShared(conv_mix_smem_bytes);
         errdefer g.closeHcas();
         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
     }
@@ -1699,6 +1728,31 @@ pub const Gather = struct {
             }
             off += step;
         }
+    }
+
+    /// Spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r == 1, C == 4608, nb <= 8).
+    /// Must only be called when `!canUseRsag(4608 * 2)` and `nq` in {1, 3}.
+    pub fn allReduceConvMixC4608(g: *Gather, stream: abi.Stream, cm: ConvMixArgs, nq: usize) !void {
+        comptime std.debug.assert(@sizeOf(ConvMixArgs) == 120);
+        if (nq != 1 and nq != 3) return error.Misaligned;
+        if (g.canUseRsag(4608 * 2)) return error.Misaligned;
+        if (cm.ar_in % 16 != 0 or cm.blocks_base % 16 != 0 or cm.bx % 16 != 0 or cm.resid % 16 != 0 or cm.mix_out % 16 != 0) return error.Misaligned;
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(cm);
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.flags);
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(spin_limit);
+        a.add(@as(i32, @intCast(g.plan.stripes)));
+        a.add(@as(i32, g.world));
+        const func = if (nq == 3) g.f_ar_cm_nq3 else g.f_ar_cm_nq1;
+        try launch.launch(func, .{ .grid = .{ .x = 1 }, .block = .{ .x = 768 }, .shared = conv_mix_smem_bytes }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
     }
 
     fn launchOp(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize, flags_off: usize, gc: GridClass) !void {
