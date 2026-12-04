@@ -207,6 +207,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+    .{ .name = "TF_INKLING2_PREFILL_PROF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs per-pass CUDA-event GPU phase ms for passes with >= 1024 rows; zero overhead when 0; unset or blank is 0)" },
     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },

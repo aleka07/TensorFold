@@ -1293,6 +1293,128 @@ pub const Plan = struct {
     stripes: [max_plan_stripes]StripeMeta = undefined,
 };
 
+/// TF_INKLING2_PREFILL_PROF=1: rank 0 logs CUDA-event per-phase GPU ms for non-decode passes with n >= 1024.
+/// Zero overhead when off (default 0): no CUDA events allocated or recorded.
+fn prefillProfEnabled() bool {
+    const S = struct {
+        var on: ?bool = null;
+    };
+    if (S.on == null) S.on = @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_PROF", false) catch false;
+    return S.on.?;
+}
+
+const ProfPhase = enum(u8) {
+    qkv_dense = 0,
+    attn_swa = 1,
+    attn_glob = 2,
+    o_proj_dense = 3,
+    o_proj_roce = 4,
+    router = 5,
+    moe_exl3_gu_dn = 6,
+    moe_combine_roce = 7,
+    mix_conv = 8,
+    other = 9,
+};
+const prof_phase_count = 10;
+
+const PrefillProf = struct {
+    gpa: std.mem.Allocator,
+    d: *const cuda.Driver,
+    s: cuda.Stream,
+    active: bool,
+    wall0_ns: u64 = 0,
+    ev_48l_start: ?cuda.Event = null,
+    ev_48l_end: ?cuda.Event = null,
+    marks: std.ArrayList(Mark) = .empty,
+
+    const Mark = struct { ev: cuda.Event, next_phase: ProfPhase };
+
+    fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, active: bool) PrefillProf {
+        return .{
+            .gpa = gpa,
+            .d = d,
+            .s = s,
+            .active = active,
+            .wall0_ns = if (active) @import("lanes.zig").clockNs() else 0,
+        };
+    }
+
+    fn deinit(p: *PrefillProf) void {
+        if (!p.active) return;
+        for (p.marks.items) |*m| m.ev.deinit();
+        p.marks.deinit(p.gpa);
+        if (p.ev_48l_start) |*e| e.deinit();
+        if (p.ev_48l_end) |*e| e.deinit();
+    }
+
+    inline fn mark(p: *PrefillProf, next_phase: ProfPhase) !void {
+        if (!p.active) return;
+        var ev = try cuda.Event.init(p.d, true);
+        errdefer ev.deinit();
+        try ev.record(p.s);
+        try p.marks.append(p.gpa, .{ .ev = ev, .next_phase = next_phase });
+    }
+
+    inline fn start48L(p: *PrefillProf) !void {
+        if (!p.active) return;
+        var ev = try cuda.Event.init(p.d, true);
+        errdefer ev.deinit();
+        try ev.record(p.s);
+        p.ev_48l_start = ev;
+    }
+
+    inline fn end48L(p: *PrefillProf) !void {
+        if (!p.active) return;
+        var ev = try cuda.Event.init(p.d, true);
+        errdefer ev.deinit();
+        try ev.record(p.s);
+        p.ev_48l_end = ev;
+    }
+
+    fn finishAndLog(p: *PrefillProf, n: usize, ni: usize, last: usize, async_roce: bool) !void {
+        if (!p.active) return;
+        try p.s.synchronize();
+        const wall_ms = @as(f64, @floatFromInt(@import("lanes.zig").clockNs() - p.wall0_ns)) / 1e6;
+        var sum: [prof_phase_count]f64 = @splat(0);
+        if (p.marks.items.len >= 2) {
+            for (0..p.marks.items.len - 1) |idx| {
+                const a = p.marks.items[idx];
+                const b = p.marks.items[idx + 1];
+                const ms: f64 = @floatCast(try cuda.Event.elapsedMs(a.ev, b.ev));
+                sum[@intFromEnum(a.next_phase)] += ms;
+            }
+        }
+        const total_48l: f64 = if (p.ev_48l_start != null and p.ev_48l_end != null)
+            @floatCast(try cuda.Event.elapsedMs(p.ev_48l_start.?, p.ev_48l_end.?))
+        else
+            0;
+        const attn_tot = sum[@intFromEnum(ProfPhase.attn_swa)] + sum[@intFromEnum(ProfPhase.attn_glob)];
+        std.log.info(
+            "inkling2 prefill_prof: n={d} ni={d} last={d} async_roce={d} | qkv_dense={d:.2}ms attn_swa_glob={d:.2}ms(swa={d:.2} glob={d:.2}) o_proj_dense={d:.2}ms o_proj_roce={d:.2}ms router={d:.2}ms moe_exl3_gu_dn={d:.2}ms moe_combine_roce={d:.2}ms mix_conv={d:.2}ms other={d:.2}ms | total_48L={d:.2}ms wall={d:.2}ms ({d:.0} tok/s)",
+            .{
+                n,
+                ni,
+                last,
+                @intFromBool(async_roce),
+                sum[@intFromEnum(ProfPhase.qkv_dense)],
+                attn_tot,
+                sum[@intFromEnum(ProfPhase.attn_swa)],
+                sum[@intFromEnum(ProfPhase.attn_glob)],
+                sum[@intFromEnum(ProfPhase.o_proj_dense)],
+                sum[@intFromEnum(ProfPhase.o_proj_roce)],
+                sum[@intFromEnum(ProfPhase.router)],
+                sum[@intFromEnum(ProfPhase.moe_exl3_gu_dn)],
+                sum[@intFromEnum(ProfPhase.moe_combine_roce)],
+                sum[@intFromEnum(ProfPhase.mix_conv)],
+                sum[@intFromEnum(ProfPhase.other)],
+                total_48l,
+                wall_ms,
+                if (wall_ms > 0) @as(f64, @floatFromInt(n)) * 1000.0 / wall_ms else 0,
+            },
+        );
+    }
+};
+
 pub const Forward = struct {
     d: *const cuda.Driver,
     m: *Modules,
@@ -1711,6 +1833,8 @@ pub const Forward = struct {
         const base = b.ids.ptr;
         const lay = layoutFull(n, p.ni, p.nt, p.n_stripes, p.nm, p.async_slices);
         const async_roce = f.canAsyncRoce(p);
+        var prof = PrefillProf.init(f.w.gpa, f.d, s, prefillProfEnabled() and !f.decode and f.w.share.rank == 0 and n >= 1024);
+        defer prof.deinit();
         var rows_by: [2]kernels.Rows = undefined;
         for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni), .no_fp8_prompt = f.decode };
         const conv_segs = base + lay.conv;
@@ -1725,7 +1849,9 @@ pub const Forward = struct {
         const mxfp8_qg = qp != null and n >= 128 and f.m.bf16_gemm.?.mxfp8_on;
         const mxfp8_o = mxfp8_qg and f.canRoceAr(n);
         if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, mxfp8_qg, mxfp8_o);
+        try prof.start48L();
         for (f.w.layers, 0..) |*l, i| {
+            try prof.mark(.other);
             if (qp) |q| {
                 if (i > 0) try s.wait(q.ready[i % 2]); // layer i's expansion, made while layer i - 1 ran
                 if (i + 1 < f.w.layers.len) {
@@ -1742,6 +1868,7 @@ pub const Forward = struct {
             for (0..nb) |j| mix.blocks[j] = b.blocks + j * n * h * 2;
             mix.norm = l.norms;
             const pre: ?MixPlan = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
+            try prof.mark(.mix_conv);
             try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, f.decode);
             const xq = b.normed;
             const xk = if (global) b.normed + n * h * 2 else xq;
@@ -1781,6 +1908,7 @@ pub const Forward = struct {
                     const ao_s = b.ao + r0 * h * 2;
                     const sl_conv_segs = base + lay.async_conv + sl * 16;
                     const mxfp8_sl = mxfp8_qg and m >= 128;
+                    try prof.mark(.qkv_dense);
                     if (!mxfp8_sl) try f.proj(s, &sd.dense, a.r, null, if (mxfp8_qg) 0 else exAt(qp, i, 3), xq_s, m, b.r, .bf16);
                     try f.proj(s, &sd.dense, a.k, null, exAt(qp, i, 1), xk_s, m, b.kf, .f32);
                     try f.proj(s, &sd.dense, a.v, null, exAt(qp, i, 2), xv_s, m, b.vf, .f32);
@@ -1803,6 +1931,7 @@ pub const Forward = struct {
                         try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, if (mxfp8_qg) 0 else exAt(qp, i, 4), xq_s, m, b.gate, .bf16);
                     }
                     // Strictly causal K/V short convs update cv[0]/cv[1] in order across micro-slices (0-ULP identical)
+                    try prof.mark(.mix_conv);
                     try ops.conv(k, s, .{ .hist = 0, .x = b.kf, .state = cv[0], .w = a.k_conv, .dyn = if (global) b.dk else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(m), .mode = 0, .out = b.kraw, .segs = sl_conv_segs, .state_stride = @intCast(3 * kvw) }, 1);
                     try ops.conv(k, s, .{ .hist = 0, .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = if (global) b.dv else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(m), .mode = 0, .out = b.vraw, .segs = sl_conv_segs, .state_stride = @intCast(3 * kvw) }, 1);
                     const sr: kernels.Rows = .{
@@ -1818,10 +1947,12 @@ pub const Forward = struct {
                         .streams = 1,
                         .no_split = m > kernels.split_rows,
                     };
+                    try prof.mark(if (global) .attn_glob else .attn_swa);
                     try kernels.prep(&f.m.attn, s, sr, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
                     if (rp == null) try kernels.relTable(&f.m.attn, s, sr, b.relo, a.rel_proj, b.tab);
                     const att_stride: u32 = if (global) p.stride else kernels.slotsFor(lay_i, 1);
                     try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, att_stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, preexp_slab);
+                    try prof.mark(.o_proj_dense);
                     if (mxfp8_o and m >= 128) {
                         const g = &f.m.bf16_gemm.?;
                         const wo = a.o.q8;
@@ -1831,6 +1962,7 @@ pub const Forward = struct {
                         try f.dense8(a.o, if (a.fp8) |q| q.o else null, if (mxfp8_o) 0 else exAt(qp, i, 5), b.att, m, ao_s, .bf16);
                     }
                     // Wait for previous slice's wait_reduce to advance K_EPOCH (already complete during slice sl compute)
+                    try prof.mark(.o_proj_roce);
                     if (sl > 0) try s.wait(sd.roce_done);
                     try group.allReduceBf16Stage(s, ao_s, ao_s, m * h * 2);
                     try sd.roce_stage.record(s);
@@ -1839,15 +1971,18 @@ pub const Forward = struct {
                     try sd.roce_done.record(hi);
                 }
                 if (boundary) {
+                    try prof.mark(.mix_conv);
                     if (nb == ops.max_blocks) return error.Inkling2Blocks;
                     try copy(f.d, b.blocks + nb * n * h * 2, b.x, n * h * 2, s);
                     if (pre) |pp| try ops.mixPre(k, s, b.blocks + nb * n * h * 2, pp.qs[nb], pp.nq[nb], n, h, pp.store[nb]);
                     nb += 1;
                 }
+                try prof.mark(.o_proj_roce);
                 try s.wait(sd.roce_done);
                 ao = .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
             } else {
                 // prompt rows run the narrow projections on the main stream: one GEMM scratch, and they fill the GPU alone
+                try prof.mark(.qkv_dense);
                 const ss = if (!f.decode and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
                 // TF_INKLING2_Q8_TC / TF_INKLING2_Q8_MERGE: decode rows' five 8-bit projections in one grid on main stream
                 const all_q8 = a.q == .q8 and a.gate == .q8 and a.r == .q8 and a.k == .q8 and a.v == .q8;
@@ -1906,6 +2041,7 @@ pub const Forward = struct {
                     else => {},
                 };
                 if (kernels.convPreps(&f.m.attn, n)) {
+                    try prof.mark(if (global) .attn_glob else .attn_swa);
                     const cp: kernels.ConvPrep = .{ .segs = conv_segs, .n_streams = @intCast(streams), .state_stride = @intCast(3 * kvw), .k_state = cv[0], .v_state = cv[1], .k_w = a.k_conv, .v_w = a.v_conv, .k_dyn = if (global) b.dk else 0, .v_dyn = if (global) b.dv else 0, .k_hist = histAt(hs, i, 0), .v_hist = histAt(hs, i, 1) };
                     if (st.cache(i).int4 and rp == null) {
                         // decode/verify int4 calls without rel_fused: K/V convs + prep4 + rel_table in one launch (0-ULP identical)
@@ -1916,8 +2052,10 @@ pub const Forward = struct {
                         if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
                     }
                 } else {
+                    try prof.mark(.mix_conv);
                     try f.convRun(.{ .hist = histAt(hs, i, 0), .x = b.kf, .state = cv[0], .w = a.k_conv, .dyn = if (global) b.dk else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.kraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams, p);
                     try f.convRun(.{ .hist = histAt(hs, i, 1), .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = if (global) b.dv else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.vraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams, p);
+                    try prof.mark(if (global) .attn_glob else .attn_swa);
                     try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
                     if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
                 }
@@ -1974,6 +2112,7 @@ pub const Forward = struct {
                 }
                 const ar_bf16 = f.canRoceAr(n);
                 if (!ar_bf16 and f.w.share.world > 1) try b.ensureFp32Fallback(f.d, s);
+                try prof.mark(.o_proj_dense);
                 if (mxfp8_o and ar_bf16) {
                     const g = &f.m.bf16_gemm.?;
                     const wo = a.o.q8;
@@ -1990,11 +2129,13 @@ pub const Forward = struct {
                     try sd.stream.wait(sd.fork);
                     try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
                 }
+                try prof.mark(.o_proj_roce);
                 ao = if (ar_bf16) blk: {
                     try f.exchange.nccl.group.?.allReduceBf16(s, b.ao, b.ao, n * h * 2);
                     break :blk .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
                 } else try f.summed(b.ao, n, b.moe);
                 if (boundary) {
+                    try prof.mark(.mix_conv);
                     if (nb == ops.max_blocks) return error.Inkling2Blocks;
                     try copy(f.d, b.blocks + nb * n * h * 2, b.x, n * h * 2, s);
                     // TF_INKLING2_MIX_PRE: the new block's rr and its scores against every later mix query, once
@@ -2002,11 +2143,13 @@ pub const Forward = struct {
                     nb += 1;
                 }
             }
+            try prof.mark(.mix_conv);
             try f.convRun(.{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
             var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
             for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
             mm.norm[0] = l.mlp_norm;
             try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, f.decode);
+            try prof.mark(.router);
             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
             } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
@@ -2051,7 +2194,9 @@ pub const Forward = struct {
                 const hi = sd.hi orelse sd.stream;
                 // Unified persistent M-loop MXFP8 MoE into BF16 sc.y (b.exs.body), then overlap 2048-row BF16 slot
                 // combine on main stream with Side.hi RoCE allReduceBf16WaitReduce of the previous slice (0-ULP).
+                try prof.mark(.moe_exl3_gu_dn);
                 try experts.runMxfp8NoCombine(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed, h, b.pick, n, b.exs);
+                try prof.mark(.moe_combine_roce);
                 for (0..p.async_slices) |sl| {
                     const sl_r0 = sl * async_slice_rows;
                     const sl_m = @min(async_slice_rows, n - sl_r0);
@@ -2067,6 +2212,7 @@ pub const Forward = struct {
                 try s.wait(sd.roce_done);
                 mo = .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
             } else {
+                try prof.mark(.moe_exl3_gu_dn);
                 var r0: usize = 0;
                 while (r0 < n) : (r0 += ex_step) {
                     const w = @min(ex_step, n - r0);
@@ -2103,13 +2249,18 @@ pub const Forward = struct {
                     },
                     else => {},
                 };
+                try prof.mark(.moe_combine_roce);
                 mo = if (moe_is_bf16) blk: {
                     try f.exchange.nccl.group.?.allReduceBf16(f.stream, out, b.moe, n * h * 2);
                     break :blk .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
                 } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
             }
+            try prof.mark(.mix_conv);
             try f.convRun(.{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
         }
+        try prof.mark(.other);
+        try prof.end48L();
+        try prof.finishAndLog(n, p.ni, p.last, async_roce);
         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
         if (f.skip_logits and !f.defer_head and f.taps == null) return; // nothing draws from this call's rows
         var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
