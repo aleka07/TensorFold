@@ -1698,11 +1698,20 @@ tf_ink2s_vocab8_topk(const uint16_t* __restrict__ base, long long base_stride,
 namespace ink2s_q4 {
 
 __device__ __forceinline__ uint32_t i4x2_to_bf16x2(uint32_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Bit-exact LOP3/magic-bias unpack (0x4300 = 128.0, ULP=1.0 -> subtract 136.0 = 0x4308 -> signed [-8, +7]).
+    const uint32_t w = byte | (byte << 12);
+    uint32_t v, r;
+    asm("lop3.b32 %0, %1, 0x000F000F, 0x43004300, 0xEA;" : "=r"(v) : "r"(w));
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(v), "r"(0x43084308u));
+    return r;
+#else
     const float f0 = static_cast<float>(static_cast<int>(byte & 0xfu) - 8);
     const float f1 = static_cast<float>(static_cast<int>((byte >> 4) & 0xfu) - 8);
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(f0), "f"(f1));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -3339,4 +3348,19 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_merge_meta(
         acc += po[(c * nqt + rh) * kD + d] * wt;
     }
     out[rh * kD + d] = tobf(acc / l);
+}
+
+// Gather active draft rows src[b * block_stride + 1 + j] -> dst[b * n_bucket + j] for 0 <= b < B, 0 <= j < n_bucket,
+// leaving src (x.x) intact for kappa_batch while letting headRows run on only B * n_bucket packed rows.
+extern "C" __global__ void __launch_bounds__(256) tf_ink2s_gather_head_rows(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst,
+    int B, int block_stride, int n_bucket, int H) {
+    const int out_row = static_cast<int>(blockIdx.x);
+    if (out_row >= B * n_bucket) return;
+    const int b = out_row / n_bucket;
+    const int j = out_row - b * n_bucket;
+    const uint4* sp = reinterpret_cast<const uint4*>(src + static_cast<size_t>(b * block_stride + 1 + j) * H);
+    uint4* dp = reinterpret_cast<uint4*>(dst + static_cast<size_t>(out_row) * H);
+    const int nvec = H >> 3;
+    for (int i = threadIdx.x; i < nvec; i += 256) dp[i] = sp[i];
 }

@@ -50,6 +50,16 @@ const fusions = n_layers + 1; // fuse_weight rows: the layers', then the Markov 
 pub const block = 8;
 pub const depth = block - 1;
 pub const timed_depths = [_]u32{ 1, 2, 4, depth };
+
+/// Quantize active draft depth into packed headRows bucket {0, 1, 2, 4, 7} so CUDA encode graphs
+/// stay bounded (<= 4x keys per (B, lnc, gnc)) and packed row count B * n_bucket <= 56 < max_rows.
+pub fn headBucket(n: usize) usize {
+    if (n == 0) return 0;
+    if (n <= 1) return 1;
+    if (n <= 2) return 2;
+    if (n <= 4) return 4;
+    return depth;
+}
 pub const window = 1024;
 /// A sliding layer's ring: the window, the block, rounded to 128.
 pub const local_ring = std.mem.alignForward(usize, window + block, 128);
@@ -234,6 +244,7 @@ const Kernels = struct {
     lse_part: cuda.Function, // TF_INKLING2_DSPARK_CHANCES
     lse_local: cuda.Function,
     chance_join: cuda.Function,
+    gather_head_rows: cuda.Function,
 
     fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -284,6 +295,7 @@ const Kernels = struct {
         k.lse_part = try mod.function("tf_ink2s_lse_part");
         k.lse_local = try mod.function("tf_ink2s_lse_local");
         k.chance_join = try mod.function("tf_ink2s_chance_join");
+        k.gather_head_rows = try mod.function("tf_ink2s_gather_head_rows");
         return k;
     }
 };
@@ -331,7 +343,7 @@ const LaneState = struct {
 };
 
 const WalkKey = struct { B: u8, n: u8, filtered: bool = false };
-const EncKey = struct { B: u8, lnc: u16, gnc: u16 };
+const EncKey = struct { B: u8, lnc: u16, gnc: u16, n_bucket: u8 };
 const EncodeMeta = extern struct {
     k: [n_layers]u64,
     v: [n_layers]u64,
@@ -393,6 +405,7 @@ pub const Drafter = struct {
     c: u64 = 0, // bf16 [6][absorb_rows][H]
     kv: u64 = 0, // bf16 [absorb_rows][2 * kv]
     x: u64 = 0,
+    x_head: u64 = 0, // bf16 [max_batch * depth][H]: packed active-depth rows for headRows (leaves x.x intact for kappa_batch)
     resid: u64 = 0,
     next_resid: u64 = 0,
     y: u64 = 0,
@@ -405,7 +418,7 @@ pub const Drafter = struct {
     att: u64 = 0,
     gu: u64 = 0,
     act: u64 = 0,
-    base: u64 = 0, // bf16 [max_rows - 1][V]: stream s's step j at row s * 8 + j
+    base: u64 = 0, // bf16 [max_rows - 1][V]: stream s's step j at packed row s * headBucket(max_n) + j
     kappa: u64 = 0, // fp32 [max_batch][7][3R]
     state: u64 = 0, // bf16 [max_batch][R]
     latent: u64 = 0, // bf16 [max_batch][R]
@@ -801,6 +814,7 @@ pub const Drafter = struct {
         x.kv = try x.alloc(R * 2 * kvw * 2);
         const M = max_rows;
         x.x = try x.alloc(M * H * 2);
+        x.x_head = try x.alloc(max_batch * depth * H * 2);
         x.resid = try x.alloc(M * H * 2);
         x.next_resid = try x.alloc(M * H * 2);
         x.y = try x.alloc(M * H * 2);
@@ -1573,6 +1587,9 @@ pub const Drafter = struct {
         const H = hidden;
         const B = items.len;
         const T = B * block;
+        var max_n: usize = 0;
+        for (items) |it| max_n = @max(max_n, it.n);
+        const n_bucket = headBucket(max_n);
         var pend: [max_batch]i32 = undefined;
         var walks: [max_batch]u64 = undefined;
         var newests: [max_batch]u64 = undefined;
@@ -1632,15 +1649,16 @@ pub const Drafter = struct {
                 B: usize,
                 lnc: usize,
                 gnc: usize,
+                n_bucket: usize,
                 fn run(ptr: *anyopaque, _: cuda.Stream) anyerror!void {
                     const self_p: *@This() = @ptrCast(@alignCast(ptr));
-                    try self_p.x.encodeBatchGraphLaunch(self_p.B, self_p.lnc, self_p.gnc);
+                    try self_p.x.encodeBatchGraphLaunch(self_p.B, self_p.lnc, self_p.gnc, self_p.n_bucket);
                 }
             };
-            var body: Body = .{ .x = x, .B = B, .lnc = max_lnc, .gnc = gnc };
-            const key: EncKey = .{ .B = @intCast(B), .lnc = @intCast(max_lnc), .gnc = @intCast(gnc) };
+            var body: Body = .{ .x = x, .B = B, .lnc = max_lnc, .gnc = gnc, .n_bucket = n_bucket };
+            const key: EncKey = .{ .B = @intCast(B), .lnc = @intCast(max_lnc), .gnc = @intCast(gnc), .n_bucket = @intCast(n_bucket) };
             const pt_ptr: u64 = if (x.pool_pages > 0) x.page_table_dev.?.ptr else 0;
-            const print = cuda.graph_cache.fingerprintOf(&.{ x.x, x.qkv, x.q, x.po, x.pml, x.base, x.kappa, x.enc_meta, pt_ptr });
+            const print = cuda.graph_cache.fingerprintOf(&.{ x.x, x.x_head, x.qkv, x.q, x.po, x.pml, x.base, x.kappa, x.enc_meta, pt_ptr });
             _ = try x.enc_graphs.run(key, x.s, print, .{ .ctx = &body, .run = Body.run });
             return;
         }
@@ -1727,9 +1745,20 @@ pub const Drafter = struct {
                 try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false, T);
             }
         }
-        // rows 1..7 of every block: the head's base logits (stream b's step j at row b * 8 + j; the other blocks'
-        // row 0 between them unread), and each stream's Markov contexts with its newest f
-        if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
+        // Pack active draft rows 1..n_bucket of each stream into separate x_head (leaving x.x intact for kappa_batch)
+        // and run headRows on only B * n_bucket rows (stream b's step j lands at packed row b * n_bucket + j).
+        if (n_bucket > 0) {
+            const head_rows = B * n_bucket;
+            var gh: cuda.Args = .{};
+            gh.add(x.x);
+            gh.add(x.x_head);
+            gh.add(@as(i32, @intCast(B)));
+            gh.add(@as(i32, block));
+            gh.add(@as(i32, @intCast(n_bucket)));
+            gh.add(@as(i32, H));
+            try go(x.k.gather_head_rows, x.s, .{ .x = @intCast(head_rows) }, 256, &gh);
+            if (x.split != null) try x.headRows(x.x_head, head_rows, x.base) else try x.matmul(x.x_head, head_rows, x.unembed, x.base, true);
+        }
         if (depth == 7 and H == 4608 and B <= max_batch) {
             var b0: usize = 0;
             while (b0 < B) : (b0 += vocab_batch_max) {
@@ -1758,7 +1787,7 @@ pub const Drafter = struct {
     }
 
     /// Graph-capturable encodeBatch body: all per-stream pointers and bounds come from x.enc_meta[0..B].
-    fn encodeBatchGraphLaunch(x: *Drafter, B: usize, lnc: usize, gnc: usize) !void {
+    fn encodeBatchGraphLaunch(x: *Drafter, B: usize, lnc: usize, gnc: usize, n_bucket: usize) !void {
         const H = hidden;
         const T = B * block;
         const hq = x.part.heads.len();
@@ -1913,7 +1942,18 @@ pub const Drafter = struct {
                 try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false, T);
             }
         }
-        if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
+        if (n_bucket > 0) {
+            const head_rows = B * n_bucket;
+            var gh: cuda.Args = .{};
+            gh.add(x.x);
+            gh.add(x.x_head);
+            gh.add(@as(i32, @intCast(B)));
+            gh.add(@as(i32, block));
+            gh.add(@as(i32, @intCast(n_bucket)));
+            gh.add(@as(i32, H));
+            try go(x.k.gather_head_rows, x.s, .{ .x = @intCast(head_rows) }, 256, &gh);
+            if (x.split != null) try x.headRows(x.x_head, head_rows, x.base) else try x.matmul(x.x_head, head_rows, x.unembed, x.base, true);
+        }
         var b0: usize = 0;
         while (b0 < B) : (b0 += vocab_batch_max) {
             const nb = @min(vocab_batch_max, B - b0);
@@ -1976,6 +2016,7 @@ pub const Drafter = struct {
 
     fn walkBatchLaunch(x: *Drafter, B: usize, n: usize, filtered: bool) !void {
         const V = x.nv; // split: this rank's rows; the picks cross below
+        const base_rows = headBucket(n);
         const fused_vp = x.phi8 != 0;
         const parts = if (fused_vp) vocabPickParts(V) else pickParts(V);
         for (0..n) |j| {
@@ -1999,8 +2040,8 @@ pub const Drafter = struct {
                 while (s0 < B) : (s0 += vocab_batch_max) {
                     const nb = @min(vocab_batch_max, B - s0);
                     var b: cuda.Args = .{};
-                    b.add(x.base + (s0 * block + j) * V * 2);
-                    b.add(@as(i64, @intCast(block * V)));
+                    b.add(x.base + (s0 * base_rows + j) * V * 2);
+                    b.add(@as(i64, @intCast(base_rows * V)));
                     for ([_]u64{ x.latent + s0 * rank * 2, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
                     b.add(x.cap);
                     b.add(@as(i32, @intCast(x.nvalid)));
@@ -2063,8 +2104,8 @@ pub const Drafter = struct {
                 while (s0 < B) : (s0 += vocab_batch_max) {
                     const nb = @min(vocab_batch_max, B - s0);
                     var b: cuda.Args = .{};
-                    b.add(x.base + (s0 * block + j) * V * 2);
-                    b.add(@as(i64, @intCast(block * V)));
+                    b.add(x.base + (s0 * base_rows + j) * V * 2);
+                    b.add(@as(i64, @intCast(base_rows * V)));
                     for ([_]u64{ x.latent + s0 * rank * 2, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
                     b.add(x.cap);
                     b.add(@as(i32, @intCast(x.nvalid)));
@@ -2080,7 +2121,7 @@ pub const Drafter = struct {
             } else {
                 for (0..B) |s_| {
                     var b: cuda.Args = .{};
-                    for ([_]u64{ x.base + (s_ * block + j) * V * 2, x.latent + s_ * rank * 2, x.phi, x.beta }) |v| b.add(v);
+                    for ([_]u64{ x.base + (s_ * base_rows + j) * V * 2, x.latent + s_ * rank * 2, x.phi, x.beta }) |v| b.add(v);
                     b.add(x.cap);
                     b.add(@as(i32, @intCast(x.nvalid)));
                     b.add(@as(i32, @intCast(V)));
@@ -2169,8 +2210,8 @@ pub const Drafter = struct {
         return logFeaturesImpl(x, row, pos, follow);
     }
 
-    fn logBlock(x: *Drafter, sl: *const Slot, anchor: u64, n: usize) !void {
-        return logBlockImpl(x, sl, anchor, n);
+    fn logBlock(x: *Drafter, sl: *const Slot, anchor: u64, n: usize, bi: usize, base_rows: usize) !void {
+        return logBlockImpl(x, sl, anchor, n, bi, base_rows);
     }
 
     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
@@ -2265,9 +2306,12 @@ pub const Drafter = struct {
                     b.l.walk_ready = false;
                 }
             }
-            for (batch[0..nb]) |b| {
+            var batch_max_n: usize = 0;
+            for (batch[0..nb]) |b| batch_max_n = @max(batch_max_n, b.n);
+            const batch_base_rows = headBucket(batch_max_n);
+            for (batch[0..nb], 0..) |b, bi| {
                 b.l.held = @intCast(b.n);
-                if (x.debug) try x.logBlock(b.sl, b.anchor, b.n);
+                if (x.debug) try x.logBlock(b.sl, b.anchor, b.n, bi, batch_base_rows);
             }
             at += nb;
         }
@@ -2296,26 +2340,28 @@ fn logFeaturesImpl(x: *Drafter, row: u64, pos: u64, follow: []const u32) !void {
     std.log.info("dspark: absorbed through {d} (next {d}): tap rms {any}", .{ pos, if (follow.len > 0) follow[follow.len - 1] else 0, r });
 }
 
-fn logBlockImpl(x: *Drafter, sl: *const Slot, anchor: u64, n: usize) !void {
+fn logBlockImpl(x: *Drafter, sl: *const Slot, anchor: u64, n: usize, bi: usize, base_rows: usize) !void {
     try x.s.synchronize();
     var steps: [block]i32 = undefined;
     try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(&steps));
     const hx = try x.gpa.alloc(u16, 2 * hidden);
     defer x.gpa.free(hx);
-    try cuda.memory.download(x.d, x.x, std.mem.sliceAsBytes(hx));
+    try cuda.memory.download(x.d, x.x + bi * block * hidden * 2, std.mem.sliceAsBytes(hx));
     const nw = try x.gpa.alloc(u16, hidden);
     defer x.gpa.free(nw);
     try cuda.memory.download(x.d, sl.newest, std.mem.sliceAsBytes(nw));
-    const base = try x.gpa.alloc(u16, x.nv);
-    defer x.gpa.free(base);
-    try cuda.memory.download(x.d, x.base, std.mem.sliceAsBytes(base));
     var best: usize = 0;
     var bv: f32 = -std.math.inf(f32);
-    for (base[0..x.nvalid], 0..) |h, i| {
-        const f: f32 = @bitCast(@as(u32, h) << 16);
-        if (f > bv) {
-            bv = f;
-            best = x.vlo + i; // split: rank 0's rows alone
+    if (base_rows > 0) {
+        const base = try x.gpa.alloc(u16, x.nv);
+        defer x.gpa.free(base);
+        try cuda.memory.download(x.d, x.base + (bi * base_rows) * x.nv * 2, std.mem.sliceAsBytes(base));
+        for (base[0..x.nvalid], 0..) |h, i| {
+            const f: f32 = @bitCast(@as(u32, h) << 16);
+            if (f > bv) {
+                bv = f;
+                best = x.vlo + i; // split: rank 0's rows alone
+            }
         }
     }
     std.log.info("dspark: block at {d}: walk {any} (n {d}); out rms row0 {d:.3} row1 {d:.3}; newest f rms {d:.3}; row1 base argmax {d} ({d:.2})", .{ anchor, steps[0 .. n + 1], n, rms(hx[0..hidden]), rms(hx[hidden..]), rms(nw), best, bv });
