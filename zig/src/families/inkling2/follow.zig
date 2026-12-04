@@ -162,6 +162,10 @@ pub fn beginFlags(sampled: bool, logprobs: ?u8) u32 {
     return f;
 }
 
+/// Header.flags bit on `Kind.chunk` / `Kind.prefill_many` signaling rank-0-only drafting (asymmetric `f.taps`),
+/// so follower ranks decline `canSpPrefill` in lockstep with rank 0.
+pub const sp_taps_asymmetric_flag: u32 = 1;
+
 /// Decode optional HTTP logprobs top-k count from Kind.begin Header.flags.
 pub fn decodeBeginLogprobs(flags: u32) ?u8 {
     if (flags & 2 == 0) return null;
@@ -412,7 +416,7 @@ pub const Leader = struct {
             const w = x.e.states.where(id) orelse return error.SnapshotStale;
             if (w.at != start or (!w.detached and w.slot != x.e.slot)) return error.BadChunk;
         } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
-        try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0 }, part);
+        try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .flags = if (x.e.tapsSymmetric()) 0 else sp_taps_asymmetric_flag, .a = ids.len, .seed = from orelse 0 }, part);
         if (from) |id| try x.e.restoreState(id);
         return x.e.prefillChunk(ids, start, rows);
     }
@@ -459,7 +463,7 @@ pub const Leader = struct {
             const buf = try x.e.gpa.alloc(u32, 6 * parts.len + total_ids);
             defer x.e.gpa.free(buf);
             const payload = try encodePrefillMany(parts, buf);
-            try x.send(.{ .kind = @backingInt(Kind.prefill_many), .depth = @intCast(parts.len) }, payload);
+            try x.send(.{ .kind = @backingInt(Kind.prefill_many), .depth = @intCast(parts.len), .flags = if (x.e.tapsSymmetric()) 0 else sp_taps_asymmetric_flag }, payload);
         }
         try x.e.prefillMany(parts);
     }
@@ -565,6 +569,7 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
         std.log.warn("rank {d}: DSpark part of {s} not opened ({s}); rank 0 drafts alone", .{ sp.rank, path, @errorName(err) });
         break :blk null;
     };
+    if (ctx.drafter != null) e.bp.dspark_tp2_on = true;
 }
 
 /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
@@ -588,6 +593,7 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
                 @memset(ids, 0);
                 @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
                 if (h.seed != 0) try e.restoreState(h.seed);
+                e.taps_symmetric = (h.flags & sp_taps_asymmetric_flag) == 0;
                 _ = try e.prefillChunk(ids, h.depth, step.ids.len);
             },
             .shared => {
@@ -632,6 +638,7 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
                 for (decoded, 0..) |d, i| {
                     parts[i] = .{ .slot = d.slot, .ids = d.ids, .start = d.start, .total_len = d.total_len, .from = d.from, .first = &firsts[i] };
                 }
+                e.taps_symmetric = (h.flags & sp_taps_asymmetric_flag) == 0;
                 try e.prefillMany(parts[0..decoded.len]);
             },
             .mixed => {

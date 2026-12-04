@@ -254,6 +254,7 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
         }
         break :blk try dspark.Drafter.init(gpa, io, own.e, own.dir, dir, null);
     };
+    own.e.taps_split = d.split != null;
     if (d.split) |sp| {
         std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s}, split over {d} ranks (TF_INKLING2_DSPARK_TP2=1: heads, key heads and intermediate rows by rank, draft logits on each rank's resident head rows), {d:.2} GiB fixed and {d:.2} GiB a stream on rank 0", .{ dspark.depth, dir, sp.world, gib(d.fixedBytes()), gib(d.streamBytes()) });
     } else std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s} on rank 0, {s} weights and the whole head, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dspark.depth, dir, if (d.fp8) "fp8" else "bf16", gib(d.fixedBytes()), gib(d.streamBytes()) });

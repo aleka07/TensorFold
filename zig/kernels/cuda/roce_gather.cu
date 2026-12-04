@@ -1189,13 +1189,39 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
     float* wts_r = reinterpret_cast<float*>(dyn_smem + 73728 + 3744);     // [3][9]    = 108 B
     float* rr_s  = reinterpret_cast<float*>(dyn_smem + 73728 + 3852);     // [9]       = 36 B (total 77,616 B)
 
+    // 16 B static SMEM (CTA-uniform metadata): [0]=blk_abort, [1]=local_t, [2]=seg_cnt, [3]=state_slot.
+    __shared__ int blk_meta[4];
     const int tid = threadIdx.x;
-    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const int n_rows = cm.n_rows;
+    const int r = static_cast<int>(blockIdx.x);
+    if (tid == 0) {
+        const int poisoned = (ld_relaxed_gpu(counters + K_POISON) != 0u) ? 1 : 0;
+        blk_meta[0] = poisoned;
+        if (!poisoned) {
+            int row0 = 0, seg_cnt = n_rows, state_slot = 0;
+            if (cm.conv_segs) {
+                const int ns = cm.n_segs > 0 ? cm.n_segs : 1;
+                for (int s = 0; s < ns; ++s) {
+                    const int4 sg = cm.conv_segs[s];
+                    if (r >= sg.x && r < sg.x + sg.y) {
+                        row0 = sg.x;
+                        seg_cnt = sg.y;
+                        state_slot = sg.z;
+                        break;
+                    }
+                }
+            }
+            blk_meta[1] = r - row0;
+            blk_meta[2] = seg_cnt;
+            blk_meta[3] = state_slot;
+        }
+    }
+    __syncthreads();
+    if (blk_meta[0] != 0) return;
+
     const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
     const uint32_t slot = seq & 3u;
-    const int n_rows = cm.n_rows;
     const int total_packs = n_rows * kPacks;
-    const int r = static_cast<int>(blockIdx.x);
 
     const int grp = tid / 96;
     const int ltid = tid - grp * 96;
@@ -1204,24 +1230,6 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
     const int c0 = pack_idx * 8;
     const int w_global = tid >> 5;
     const int lane = tid & 31;
-
-    // Resolve this row's owning stream segment (uniform across all threads in CTA `r`).
-    int row0 = 0, seg_cnt = n_rows, state_slot = 0;
-    if (cm.conv_segs) {
-        const int ns = cm.n_segs > 0 ? cm.n_segs : 1;
-        for (int s = 0; s < ns; ++s) {
-            const int4 sg = cm.conv_segs[s];
-            if (r >= sg.x && r < sg.x + sg.y) {
-                row0 = sg.x;
-                seg_cnt = sg.y;
-                state_slot = sg.z;
-                break;
-            }
-        }
-    }
-    const int local_t = r - row0;
-    const bool is_seg_last = (local_t == seg_cnt - 1);
-    float* st = cm.conv_state + static_cast<size_t>(state_slot) * (3 * kC);
 
     // 1. Stage this CTA's row `r` into send[slot] AND preload conv_state (if local_t < 3) BEFORE K_MR_STAGE
     //    so all readers finish reading conv_state before the segment-last CTA can ever overwrite it.
@@ -1234,7 +1242,9 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
     if (act) {
         self_v = cm.ar_in[p_idx];
         mine[p_idx] = self_v;
+        const int local_t = blk_meta[1];
         if (local_t < 3) {
+            const float* st = cm.conv_state + static_cast<size_t>(blk_meta[3]) * (3 * kC);
             if (local_t == 0) {
                 st0a = *reinterpret_cast<const float4*>(st + c0);
                 st0b = *reinterpret_cast<const float4*>(st + c0 + 4);
@@ -1269,20 +1279,20 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
     // 2. DURING RDMA FLIGHT: boundary copy for row `r` + preload row `r`'s blocks & 24-warp ss/dot into SMEM.
     const int nb_eff = cm.nb_before + (cm.boundary ? 1 : 0);
     const size_t row_off = static_cast<size_t>(r) * kC + c0;
-    uint4 bx_u = make_uint4(0u, 0u, 0u, 0u);
     if (act && cm.boundary) {
-        bx_u = *reinterpret_cast<const uint4*>(cm.bx + row_off);
+        const uint4 bx_u = *reinterpret_cast<const uint4*>(cm.bx + row_off);
         *reinterpret_cast<uint4*>(cm.blocks_base + (static_cast<size_t>(cm.nb_before) * n_rows + r) * kC + c0) = bx_u;
+        sx_u4[cm.nb_before * kPacks + pack_idx] = bx_u;
     }
 
     for (int j = 0; j < nb_eff; ++j) {
         float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (act) {
             const uint4 u = (cm.boundary && j == cm.nb_before)
-                                ? bx_u
+                                ? sx_u4[j * kPacks + pack_idx]
                                 : *reinterpret_cast<const uint4*>(
                                       cm.blocks_base + (static_cast<size_t>(j) * n_rows + r) * kC + c0);
-            sx_u4[j * kPacks + pack_idx] = u;
+            if (!(cm.boundary && j == cm.nb_before)) sx_u4[j * kPacks + pack_idx] = u;
             bf16x8_to_f32(u, x);
         }
         float ss = 0.0f;
@@ -1321,40 +1331,72 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
         }
     }
 
-    // 3. Acquire every peer/stripe RDMA flag (dynamic eff_stripes matching roce.zig post()).
-    const int peers = world - 1;
-    const int eff_stripes = (n_hca > 1 && total_packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
-    if (tid < peers * eff_stripes) {
-        const int p = tid / eff_stripes, h = tid - p * eff_stripes;
-        const uint32_t* flag = reinterpret_cast<const uint32_t*>(
-            flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
-        uint32_t polls = 0;
-        while (ld_acquire_sys(flag) != seq) {
-            if (++polls >= spin_limit) {
-                const uint32_t err_tag = error_tag_u32(seq);
-                st_relaxed_sys(ctrl + C_HCA, static_cast<uint32_t>(h));
-                st_relaxed_sys(ctrl + C_PEER, static_cast<uint32_t>(p < rank ? p : p + 1));
-                st_relaxed_sys(ctrl + C_ERROR, err_tag);
-                st_release_gpu(counters + K_POISON, err_tag);
-                break;
+    // 3. Acquire every peer/stripe RDMA flag with a strictly CTA-uniform poison/timeout decision:
+    //    thread 0 polls all peer/stripe flags and K_POISON (plus the bounded K_MR_STATE_EPOCH WAR guard
+    //    for multi-row segments), writes the single agreed status into `__shared__ int blk_abort`, then
+    //    `__syncthreads()`, so every thread in the CTA branches identically across all subsequent barriers.
+    if (tid == 0) {
+        const int peers = world - 1;
+        const int eff_stripes = (n_hca > 1 && total_packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
+        const int total_flags = peers * eff_stripes;
+        int abort_flag = 0;
+        for (int idx = 0; idx < total_flags; ++idx) {
+            const int p = idx / eff_stripes;
+            const int h = idx - p * eff_stripes;
+            const uint32_t* flag = reinterpret_cast<const uint32_t*>(
+                flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+            uint32_t polls = 0;
+            while (ld_acquire_sys(flag) != seq) {
+                if (ld_relaxed_gpu(counters + K_POISON) != 0u) {
+                    abort_flag = 1;
+                    break;
+                }
+                if (++polls >= spin_limit) {
+                    const uint32_t err_tag = error_tag_u32(seq);
+                    st_relaxed_sys(ctrl + C_HCA, static_cast<uint32_t>(h));
+                    st_relaxed_sys(ctrl + C_PEER, static_cast<uint32_t>(p < rank ? p : p + 1));
+                    st_relaxed_sys(ctrl + C_ERROR, err_tag);
+                    st_release_gpu(counters + K_POISON, err_tag);
+                    abort_flag = 1;
+                    break;
+                }
+            }
+            if (abort_flag) break;
+        }
+        if (!abort_flag && ld_acquire_gpu(counters + K_POISON) != 0u) {
+            abort_flag = 1;
+        }
+        // WAR guard for multi-row segments: ensure every CTA in this launch completed pre-stage conv_state reads,
+        // bounded by spin_limit + K_POISON so a stalled or poisoned launch can never hang.
+        const int seg_cnt_s = blk_meta[2];
+        if (!abort_flag && blk_meta[1] == seg_cnt_s - 1 && seg_cnt_s > 1) {
+            uint32_t polls = 0;
+            while (ld_acquire_gpu(counters + K_MR_STATE_EPOCH) != seq) {
+                if (ld_relaxed_gpu(counters + K_POISON) != 0u) {
+                    abort_flag = 1;
+                    break;
+                }
+                if (++polls >= spin_limit) {
+                    const uint32_t err_tag = error_tag_u32(seq);
+                    st_relaxed_sys(ctrl + C_ERROR, err_tag);
+                    st_release_gpu(counters + K_POISON, err_tag);
+                    abort_flag = 1;
+                    break;
+                }
             }
         }
+        blk_meta[0] = abort_flag;
     }
     __syncthreads();
 
-    // 4. Post-flag parallel per-row conv + mix (skip writes on K_POISON, but still reach tail barrier).
-    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
-        // WAR guard for multi-row segments: ensure every CTA in this launch has completed pre-stage conv_state reads.
-        if (is_seg_last && seg_cnt > 1) {
-            if (tid == 0) {
-                while (ld_acquire_gpu(counters + K_MR_STATE_EPOCH) != seq) {}
-            }
-            __syncthreads();
-        }
-
-        const uint16_t* norms[3] = {cm.mix_norm0, cm.mix_norm1, cm.mix_norm2};
+    // 4. Post-flag parallel per-row conv + mix (CTA-uniform branch on blk_meta[0]; skips writes on abort
+    //    while still reaching the tail barrier identically across all warps).
+    if (blk_meta[0] == 0) {
         float part_f[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (act) {
+            const int local_t = blk_meta[1];
+            const bool is_seg_last = (local_t == blk_meta[2] - 1);
+            float* st = cm.conv_state + static_cast<size_t>(blk_meta[3]) * (3 * kC);
             const auto reduce_row = [&](int rr, float (&out)[8]) {
                 const int rp = rr * kPacks + pack_idx;
                 const uint4 ov = (rr == r) ? self_v : cm.ar_in[rp];
@@ -1475,6 +1517,7 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
         }
         __syncthreads();
 
+        const uint16_t* norms[3] = {cm.mix_norm0, cm.mix_norm1, cm.mix_norm2};
 #pragma unroll
         for (int q = 0; q < NQ; ++q) {
             float h[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1515,7 +1558,7 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
     // 5. Last-arriving CTA reset-on-last tail barrier and K_EPOCH advance iff no error/poison.
     __syncthreads();
     if (gridDim.x == 1) {
-        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u && ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u && ld_acquire_gpu(counters + K_POISON) == 0u) {
             st_release_gpu(counters + K_EPOCH, seq);
         }
     } else {
@@ -1524,7 +1567,7 @@ __device__ __forceinline__ void roce_ar_conv_mix_mr_impl(
         if (tid == 0 && arrive_acq_rel_gpu(counters + K_MR_TAIL) + 1u == gridDim.x) {
             st_relaxed_gpu(counters + K_MR_TAIL, 0u);
             fence_gpu();
-            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u && ld_relaxed_gpu(counters + K_POISON) == 0u) {
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u && ld_acquire_gpu(counters + K_POISON) == 0u) {
                 st_release_gpu(counters + K_EPOCH, seq);
             }
         }

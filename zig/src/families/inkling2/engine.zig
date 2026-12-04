@@ -271,6 +271,8 @@ pub const Engine = struct {
     gen: u64 = 0, // forwards so far: a cut or a tapped view is valid only within its forward's generation
     // taps (rank 0, once prepareTaps): the last prompt call's rows, the last decode call's rows, each slot's own
     taps_on: bool = false,
+    taps_split: bool = false, // rank 0: true iff TP=2 split DSpark opened symmetrically on peer ranks
+    taps_symmetric: bool = true, // follower ranks: synced from rank 0 on chunk/prefill_many steps
     tap_form: fw.Taps = .{ .buf = 0 }, // TF_INKLING2_TAP48_PRENORM, TF_INKLING2_TAP_SHIFT
     taps_p: ?cuda.DeviceBuffer = null,
     taps_d: ?cuda.DeviceBuffer = null,
@@ -685,8 +687,14 @@ pub const Engine = struct {
         try r.spans.appendSlice(e.gpa, spans);
     }
 
+    /// True iff all TP ranks agree on `f.taps != null` (no drafter, or split TP=2 DSpark opened on every rank).
+    pub fn tapsSymmetric(e: *const Engine) bool {
+        if (e.w.share.rank == 0) return !e.taps_on or e.taps_split;
+        return e.taps_symmetric;
+    }
+
     fn forward(e: *Engine, b: *fw.Buffers, shape: fw.Shape) fw.Forward {
-        return .{ .d = e.d, .m = &e.m, .w = &e.w, .b = b, .shape = shape, .stream = e.stream, .exchange = e.exchange };
+        return .{ .d = e.d, .m = &e.m, .w = &e.w, .b = b, .shape = shape, .stream = e.stream, .exchange = e.exchange, .taps_symmetric = e.tapsSymmetric() };
     }
 
     /// Up to `rows` rows (prompt_rows, or pass_rows when no kept mark falls inside) of the bound slot's prompt from

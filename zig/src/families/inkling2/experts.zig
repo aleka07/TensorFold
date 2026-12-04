@@ -169,7 +169,7 @@ pub const Kernels = struct {
     router: grouped.Router,
     fast: ?Fast = null,
     mxfp8: ?Mxfp8 = null,
-    split_pt: bool = true,
+    split_pt: bool = false,
     /// TF_INKLING2_PDL (Modules.load sets it): tf_exl3_grouped_dec_1 launches dependent (it opens with tf_pdl::enter()).
     pdl: bool = false,
 
@@ -179,7 +179,7 @@ pub const Kernels = struct {
         var mod = try cuda.Module.load(d, cuda.kernels.experts);
         errdefer mod.unload();
         const fast = if (try fastFromEnv()) try Fast.resolve(main.mod) else null;
-        const split_pt = try @import("sys").environment.read(bool, "TF_INKLING2_SPLIT_PT", true);
+        const split_pt = try @import("sys").environment.read(bool, "TF_INKLING2_SPLIT_PT", false);
         const mxfp8: ?Mxfp8 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true) and try d.currentCapability() >= 120) blk: {
             var mm = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_mxfp8);
             errdefer mm.unload();
@@ -1044,6 +1044,8 @@ test "experts: safe compact MXFP8 scratch omits xu (576 MiB saved @ 8K), aliases
 }
 
 test "experts: split persistTiles (gu=128, dn=160) uses two non-overlapping plan regions inside 8K compact scratch" {
+    const def_k: Kernels = .{ .main = undefined, .mod = undefined, .router = undefined };
+    try std.testing.expect(!def_k.split_pt);
     try std.testing.expectEqual([2]usize{ 128, 160 }, persistTiles(1152, true));
     try std.testing.expectEqual([2]usize{ 240, 240 }, persistTiles(1152, false));
     try std.testing.expectEqual([2]usize{ 160, 160 }, persistTiles(640, false));

@@ -850,6 +850,7 @@ pub const Buffers = struct {
     async_roce_on: bool = true,
     deslice_global_on: bool = true,
     sp_prefill_on: bool = true,
+    dspark_tp2_on: bool = true,
     moe_band2_on: bool = true,
     moe_fp8_y_on: bool = false,
     expert_rows: usize = expert_rows, // the rows one experts call takes
@@ -975,6 +976,9 @@ pub const Buffers = struct {
         b.async_roce_on = try @import("sys").environment.read(bool, "TF_INKLING2_ASYNC_ROCE", true);
         b.deslice_global_on = try @import("sys").environment.read(bool, "TF_INKLING2_DESLICE_GLOBAL", true);
         b.sp_prefill_on = try @import("sys").environment.read(bool, "TF_INKLING2_SP_PREFILL", true);
+        b.dspark_tp2_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_TP2", w.share.world == 2) and
+            try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true) and
+            w.head != .exl3;
         b.moe_band2_on = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_BAND2", true);
         b.moe_fp8_y_on = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_FP8_Y", false);
         if (f_pre: {
@@ -1458,6 +1462,7 @@ pub const Forward = struct {
     decode_items: usize = 0,
     hist: ?Hist = null, // each conv site's input rows recorded (a window that may be cut)
     taps: ?Taps = null, // rank 0 with a drafter: the tapped layers' rows
+    taps_symmetric: bool = true, // true iff every TP rank agrees on `taps != null` (false on rank-0-only drafting)
 
     fn isExact(f: Forward) bool {
         return f.decode or f.exact_mode;
@@ -1513,6 +1518,11 @@ pub const Forward = struct {
     /// `TF_ROCE=0`, odd `n`, short tails (`q_last < 3`), `ni > 1`, decode/exact, ModelOpt, and `TF_INKLING2_SP_PREFILL=0` stay 100% untouched.
     pub fn canSpPrefill(f: Forward, p: Plan) bool {
         if (!f.b.sp_prefill_on or f.w.share.world != 2 or !f.canAsyncRoce(p)) return false;
+        // Require symmetric cross-rank DSpark tap parity: launchSpPrefill predicates RoCE gathers on `f.taps`.
+        // When rank-0-only drafting is active (`!f.taps_symmetric`, or `f.taps != null and !f.b.dspark_tp2_on`),
+        // both ranks decline SP prefill in lockstep so RoCE collectives never mismatch.
+        if (!f.taps_symmetric) return false;
+        if (f.taps != null and !f.b.dspark_tp2_on) return false;
         if (p.ni != 1 or f.isExact() or f.decode_items != 0 or f.hist != null) return false;
         if (p.n < 1024 or (p.n & 1) != 0 or f.b.expert_rows < p.n) return false;
         const rem_last = p.n % async_slice_rows;

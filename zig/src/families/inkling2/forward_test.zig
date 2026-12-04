@@ -295,6 +295,24 @@ test "forward: canSpPrefill enforces strict fail-closed TP=2 EXL3 RoCE gate and 
     try std.testing.expect(!f.canSpPrefill(p8192));
     w.share.world = 2;
 
+    // Symmetric DSpark TP=2 tap parity gate (Red Gate 2 NOTE-1):
+    // - No drafter (taps == null, taps_symmetric == true) allowed regardless of dspark_tp2_on.
+    // - Symmetric TP=2 drafter (taps != null, taps_symmetric == true, dspark_tp2_on == true) allowed.
+    // - Rank-0-only drafting (taps != null with dspark_tp2_on == false, or taps_symmetric == false on either rank) rejected!
+    bufs.dspark_tp2_on = false;
+    f.taps = null;
+    f.taps_symmetric = true;
+    try std.testing.expect(f.canSpPrefill(p8192));
+    f.taps = .{ .buf = 0x1000 };
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    bufs.dspark_tp2_on = true;
+    try std.testing.expect(f.canSpPrefill(p8192));
+    f.taps_symmetric = false;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    f.taps = null;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    f.taps_symmetric = true;
+
     ex_layer.experts = .{ .modelopt = undefined };
     try std.testing.expect(!f.canSpPrefill(p8192));
 }
