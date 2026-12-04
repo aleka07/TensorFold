@@ -2567,16 +2567,24 @@ __device__ __forceinline__ float sum2_bf16(uint32_t u) {
     return f.x + f.y;
 }
 
-__device__ __forceinline__ uint32_t u4x2_raw_to_bf16x2(uint32_t byte) {
-    // 4-bit unsigned integers 0..15 convert to BF16 with zero rounding error.
-    const float f0 = static_cast<float>(byte & 0xfu);
-    const float f1 = static_cast<float>((byte >> 4) & 0xfu);
-#if __CUDA_ARCH__ >= 800
+// Fragment-native pre-spaced Q4a32 unpack: bits 0..3 hold even K nibble, bits 16..19 hold odd K nibble.
+// Uses bit-exact LOP3 0x43004300 (128.0, ULP=1.0) - 128.0 -> unsigned [0..15] in bf16x2 (0-ULP vs scalar).
+__device__ __forceinline__ uint32_t u4x2_prespaced_to_bf16x2(uint32_t w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t v, out;
+    asm("lop3.b32 %0, %1, 0x000F000F, 0x43004300, 0xEA;" : "=r"(v) : "r"(w));
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(v), "r"(0x43004300u));
+    return out;
+#else
+    const float f0 = static_cast<float>(w & 0xfu);
+    const float f1 = static_cast<float>((w >> 16) & 0xfu);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t out;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(f0), "f"(f1));
     return out;
 #else
     return static_cast<uint32_t>(tobf(f0)) | (static_cast<uint32_t>(tobf(f1)) << 16);
+#endif
 #endif
 }
 
@@ -2584,9 +2592,9 @@ template <bool OUT_BF16, int MT = 1>
 __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, const uint8_t* __restrict__ W,
                                             const uint32_t* __restrict__ ms, void* __restrict__ out,
                                             int rows, int J, int C, int c0, Q8TcSmem<MT>& sh) {
-    // Exact-FP32-scale Q4A32 Tensor Core GEMM for all rows in 1..32 (RT0-1, RT0-2/RT1-2, RT1-1 hardened):
+    // Exact-FP32-scale Q4A32 Tensor Core GEMM for all rows in 1..32 with fragment-native pre-spaced nibble
+    // layout (eliminates sh.wsh roundtrip, __syncwarp, and byte ld.shared) and bit-exact LOP3 0x43004300 unpack:
     //   sum_{k in g32} x_k * (lo + sc * q_k) = lo * sum(x_k) + sc * mma(x_k, q_k)
-    // Cross-lane raw_ms exchange uses __shfl_sync (zero smem WAR race), followed by __syncwarp() before next i.
     // 0-ULP bit-exact across rows == 1 and rows in 2..32 with 0 bytes stack frame and 0 register spills.
     constexpr int WK = 8, NT = 2;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -2609,18 +2617,16 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
     for (int grp = warp; grp < ng128; grp += WK) {
         const int kb = grp * 128;
         if constexpr (MT == 2) {
+            uint4 u_w[NT];
             uint32_t raw_ms[NT];
 #pragma unroll
             for (int i = 0; i < NT; ++i) {
                 const int col = c0 + i * 8 + g;
                 const bool ok = col < J;
                 const uint8_t* wp = ok ? W + static_cast<size_t>(col) * (C >> 1) + grp * 64 : nullptr;
-                const uint4 u = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+                u_w[i] = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
                 raw_ms[i] = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
-                uint4* dst = reinterpret_cast<uint4*>(sh.wsh2[i][warp][g]);
-                dst[t] = u;
             }
-            __syncwarp();
 #pragma unroll 1
             for (int g32 = 0; g32 < 4; ++g32) {
                 uint32_t a[MT][2][4];
@@ -2649,18 +2655,24 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
                 }
 #pragma unroll
                 for (int i = 0; i < NT; ++i) {
-                    const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh2[i][warp][g]);
+                    const uint32_t w = (g32 == 0) ? u_w[i].x : (g32 == 1) ? u_w[i].y : (g32 == 2) ? u_w[i].z : u_w[i].w;
                     float d[MT][4];
 #pragma unroll
                     for (int m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
-#pragma unroll
-                    for (int sub = 0; sub < 2; ++sub) {
-                        const int kt = 2 * g32 + sub;
-                        const uint32_t b0 = u4x2_raw_to_bf16x2(row8[kt * 8 + t]);
-                        const uint32_t b1 = u4x2_raw_to_bf16x2(row8[kt * 8 + 4 + t]);
+                    {
+                        const uint32_t b0 = u4x2_prespaced_to_bf16x2(w);
+                        const uint32_t b1 = u4x2_prespaced_to_bf16x2(w >> 4);
 #pragma unroll
                         for (int m = 0; m < MT; ++m) {
-                            q8_mma16816(d[m], a[m][sub][0], a[m][sub][1], a[m][sub][2], a[m][sub][3], b0, b1);
+                            q8_mma16816(d[m], a[m][0][0], a[m][0][1], a[m][0][2], a[m][0][3], b0, b1);
+                        }
+                    }
+                    {
+                        const uint32_t b0 = u4x2_prespaced_to_bf16x2(w >> 8);
+                        const uint32_t b1 = u4x2_prespaced_to_bf16x2(w >> 12);
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            q8_mma16816(d[m], a[m][1][0], a[m][1][1], a[m][1][2], a[m][1][3], b0, b1);
                         }
                     }
                     const uint32_t ms0 = __shfl_sync(0xffffffffu, raw_ms[i], ((2 * t) << 2) | g32);
@@ -2676,7 +2688,6 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
                     }
                 }
             }
-            __syncwarp();
         } else {
             uint32_t a[MT][8][4];
             float xsum0[MT][4], xsum1[MT][4];
@@ -2711,20 +2722,26 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
                 const uint8_t* wp = ok ? W + static_cast<size_t>(col) * (C >> 1) + grp * 64 : nullptr;
                 const uint4 u = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t raw_ms = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
-                uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
-                dst[t] = u;
-                __syncwarp();
-                const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh[warp][g]);
+                const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
                 for (int g32 = 0; g32 < 4; ++g32) {
+                    const uint32_t w = uw[g32];
                     float d[MT][4];
 #pragma unroll
                     for (int m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
+                    {
+                        const int kt = 2 * g32;
+                        const uint32_t b0 = u4x2_prespaced_to_bf16x2(w);
+                        const uint32_t b1 = u4x2_prespaced_to_bf16x2(w >> 4);
 #pragma unroll
-                    for (int sub = 0; sub < 2; ++sub) {
-                        const int kt = 2 * g32 + sub;
-                        const uint32_t b0 = u4x2_raw_to_bf16x2(row8[kt * 8 + t]);
-                        const uint32_t b1 = u4x2_raw_to_bf16x2(row8[kt * 8 + 4 + t]);
+                        for (int m = 0; m < MT; ++m) {
+                            q8_mma16816(d[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+                        }
+                    }
+                    {
+                        const int kt = 2 * g32 + 1;
+                        const uint32_t b0 = u4x2_prespaced_to_bf16x2(w >> 8);
+                        const uint32_t b1 = u4x2_prespaced_to_bf16x2(w >> 12);
 #pragma unroll
                         for (int m = 0; m < MT; ++m) {
                             q8_mma16816(d[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
@@ -2742,7 +2759,6 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
                         acc[m][i][3] = fmaf(ls1.x, xsum1[m][g32], fmaf(ls1.y, d[m][3], acc[m][i][3]));
                     }
                 }
-                __syncwarp();
             }
         }
     }
@@ -3161,9 +3177,29 @@ tf_ink2_q4a32_rows(const uint16_t* __restrict__ W, uint8_t* __restrict__ codes,
     const float sc_h = ls.y;
     const float inv = (sc_h > 0.0f) ? (1.0f / sc_h) : 0.0f;
     const int q = max(0, min(15, __float2int_rn((v - lo_h) * inv)));
-    const int q_hi = __shfl_down_sync(0xffffffffu, q, 1);
-    if ((lane & 1) == 0) {
-        codes[static_cast<size_t>(r) * (K >> 1) + (grp << 4) + (lane >> 1)] = static_cast<uint8_t>(q | (q_hi << 4));
+    // Pack into fragment-native pre-spaced MMA B-fragment order (K % 128 == 0 enforced by caller):
+    // Within each 128-K group (16 u32s), lane t=0..3 owns u32[t*4 + g32] where bits 0..15 hold low nibbles
+    // and bits 16..31 hold high nibbles for (sub=0 b0, sub=0 b1, sub=1 b0, sub=1 b1).
+    const int t = lane & 3;
+    const uint32_t q_b0_lo0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t));
+    const uint32_t q_b0_hi0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 1));
+    const uint32_t q_b1_lo0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 8));
+    const uint32_t q_b1_hi0 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 9));
+    const uint32_t q_b0_lo1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 16));
+    const uint32_t q_b0_hi1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 17));
+    const uint32_t q_b1_lo1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 24));
+    const uint32_t q_b1_hi1 = static_cast<uint32_t>(__shfl_sync(0xffffffffu, q, 2 * t + 25));
+    if (lane < 4) {
+        const uint32_t word = q_b0_lo0
+                            | (q_b1_lo0 << 4)
+                            | (q_b0_lo1 << 8)
+                            | (q_b1_lo1 << 12)
+                            | (q_b0_hi0 << 16)
+                            | (q_b1_hi0 << 20)
+                            | (q_b0_hi1 << 24)
+                            | (q_b1_hi1 << 28);
+        const size_t base32 = static_cast<size_t>(r) * (K >> 3) + static_cast<size_t>(grp >> 2) * 16;
+        reinterpret_cast<uint32_t*>(codes)[base32 + lane * 4 + (grp & 3)] = word;
     }
     if (lane == 0) {
         ms[static_cast<size_t>(r) * ng + grp] = *reinterpret_cast<const uint32_t*>(&h2);
@@ -3178,18 +3214,21 @@ tf_ink2_q4a32_expand(const uint8_t* __restrict__ codes, const uint32_t* __restri
     const long long e = v * 16;
     const uint32_t raw_ms = __ldg(ms + (e >> 5));
     const float2 ls = __half22float2(*reinterpret_cast<const __half2*>(&raw_ms));
-    const uint2 q = __ldg(reinterpret_cast<const uint2*>(codes + (e >> 1)));
-    const uint32_t w[2] = {q.x, q.y};
+    // Inverse of fragment-native pre-spaced layout (valid for all K % 128 == 0):
+    const long long grp128 = e >> 7;
+    const int g32 = static_cast<int>((e >> 5) & 3);
+    const int sh0 = static_cast<int>((e >> 4) & 1) * 8;
+    const uint32_t* codes32 = reinterpret_cast<const uint32_t*>(codes) + (grp128 << 4) + g32;
     uint32_t o[8];
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const uint32_t ww = w[i];
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const float f0 = fmaf(static_cast<float>((ww >> (p * 8)) & 0xfu), ls.y, ls.x);
-            const float f1 = fmaf(static_cast<float>((ww >> (p * 8 + 4)) & 0xfu), ls.y, ls.x);
-            o[i * 4 + p] = static_cast<uint32_t>(tobf(f0)) | (static_cast<uint32_t>(tobf(f1)) << 16);
-        }
+    for (int t = 0; t < 4; ++t) {
+        const uint32_t w = __ldg(codes32 + t * 4);
+        const float f0 = fmaf(static_cast<float>((w >> sh0) & 0xfu), ls.y, ls.x);
+        const float f1 = fmaf(static_cast<float>((w >> (sh0 + 16)) & 0xfu), ls.y, ls.x);
+        const float f2 = fmaf(static_cast<float>((w >> (sh0 + 4)) & 0xfu), ls.y, ls.x);
+        const float f3 = fmaf(static_cast<float>((w >> (sh0 + 20)) & 0xfu), ls.y, ls.x);
+        o[t] = static_cast<uint32_t>(tobf(f0)) | (static_cast<uint32_t>(tobf(f1)) << 16);
+        o[4 + t] = static_cast<uint32_t>(tobf(f2)) | (static_cast<uint32_t>(tobf(f3)) << 16);
     }
     uint4* dst = reinterpret_cast<uint4*>(out + e);
     dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
@@ -3209,8 +3248,11 @@ tf_ink2_q4a32_to_mxfp8(const uint8_t* __restrict__ codes, const uint32_t* __rest
     const size_t off = static_cast<size_t>(r) * K + kg * 32 + lane;
     const uint32_t raw_ms = __ldg(ms + static_cast<size_t>(r) * k_groups + kg);
     const float2 ls = __half22float2(*reinterpret_cast<const __half2*>(&raw_ms));
-    const uint8_t byte = __ldg(codes + (off >> 1));
-    const int q = (lane & 1) ? ((byte >> 4) & 0xf) : (byte & 0xf);
+    const int t = (lane >> 1) & 3;
+    const int shift = ((lane & 1) << 4) + ((lane >> 3) << 2);
+    const size_t base32 = static_cast<size_t>(r) * (K >> 3) + static_cast<size_t>(kg >> 2) * 16;
+    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(codes) + base32 + t * 4 + (kg & 3));
+    const int q = static_cast<int>((w >> shift) & 0xfu);
     const float v = fmaf(static_cast<float>(q), ls.y, ls.x);
     float m = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));

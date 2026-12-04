@@ -485,9 +485,12 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
             const use_si = f.rot_rows != null and l.shared_gu_in;
             if (use_si) it.rot_rows = f.rot_rows;
             if (use_si and f.dec_w8_si != null and l.dims % 128 == 0 and promptWidth(l.uniform_k2_gu) != null) {
-                // At r <= 2 with width > 512 (e.g. TP4 width=640: 160 CTAs @ r=1, 320 CTAs @ r=2), stock 3-CTA/SM (144/wave)
-                // hits a tail wave; 4-CTA/SM (192/wave, exact same body & 0-ULP bits) fits r=1 in 1 wave and r=2 in 2 waves.
-                const gu_f = if (rows <= 2 and l.width > 512 and f.dec_w8_si_4cta != null) f.dec_w8_si_4cta.? else f.dec_w8_si.?;
+                // Gate 4-CTA/SM (192 CTAs/wave) vs stock 3-CTA/SM (144 CTAs/wave) by GB10 48-SM wave count:
+                // TP=4 width=640 (160/320 CTAs @ r=1/2) and TP=2 width=1152 r=2 (576 CTAs) save a wave with 4-CTA,
+                // while TP=2 width=1152 r=1 (288 CTAs = 2.00 full waves @ 3-CTA vs 1.50 tail wave @ 4-CTA) keeps 3-CTA (-0.33 ms).
+                const ctas_est = rows * 8 * (l.width / 64) * 2;
+                const use_4cta = rows <= 2 and l.width > 512 and ((ctas_est + 191) / 192) < ((ctas_est + 143) / 144);
+                const gu_f = if (use_4cta and f.dec_w8_si_4cta != null) f.dec_w8_si_4cta.? else f.dec_w8_si.?;
                 it.gu = .{ .f = gu_f, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false };
                 it.g_sk_override = 1;
             } else {
