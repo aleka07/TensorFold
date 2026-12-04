@@ -174,3 +174,45 @@ test "K slices as the shapes take them" {
     try std.testing.expectEqual(@as(usize, 1), splitK(12288, 4096)); // 192 column tiles already
     try std.testing.expectEqual(@as(usize, 4), splitK(4096, 2048)); // 64 tiles, 32 groups: 4 slices of 8
 }
+
+/// Host mirror of qmm_frag::tile_of (common/qmm_frag.cuh:101) used by glm_mm{4,6,8}_128 2D CTA swizzling.
+pub fn swizzleTileOf(b: usize, m: usize, n: usize, bm: usize, bn: usize, group: usize) [2]usize {
+    const rows_t = (m + bm - 1) / bm;
+    const cols_t = (n + bn - 1) / bn;
+    const band = group * cols_t;
+    const first = (b / band) * group;
+    const in_band = b % band;
+    const height = @min(group, rows_t - first);
+    return .{ (first + in_band % height) * bm, (in_band / height) * bn };
+}
+
+test "2D CTA swizzle tile_of is a total bijection over live rectangle including ragged M and N" {
+    const gpa = std.testing.allocator;
+    const bm: usize = 128;
+    const bn: usize = 64;
+    const group: usize = 8;
+    for ([_]usize{ 1, 127, 128, 129, 683, 2048, 4096, 4224 }) |m| {
+        const rows_t = (m + bm - 1) / bm;
+        for ([_]usize{ 8, 64, 448, 4096, 12576, 12608 }) |n| {
+            const cols_t = (n + bn - 1) / bn;
+            const total = rows_t * cols_t;
+            const seen = try gpa.alloc(u8, total);
+            defer gpa.free(seen);
+            @memset(seen, 0);
+            for (0..rows_t) |by| {
+                for (0..cols_t) |bx| {
+                    const linear = by * cols_t + bx;
+                    const pos = swizzleTileOf(linear, m, n, bm, bn, group);
+                    try std.testing.expectEqual(@as(usize, 0), pos[0] % bm);
+                    try std.testing.expectEqual(@as(usize, 0), pos[1] % bn);
+                    const mt = pos[0] / bm;
+                    const nt = pos[1] / bn;
+                    try std.testing.expect(mt < rows_t);
+                    try std.testing.expect(nt < cols_t);
+                    seen[mt * cols_t + nt] += 1;
+                }
+            }
+            for (seen) |c| try std.testing.expectEqual(@as(u8, 1), c);
+        }
+    }
+}

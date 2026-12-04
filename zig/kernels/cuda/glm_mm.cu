@@ -85,8 +85,9 @@ struct Tile {
     static constexpr int SMEM = STAGES * STAGE;
 };
 
-// ROWS_FIRST: row blocks fastest, so the blocks reading one weight tile run together and share it in L2 (prompts)
-template <int BITS, int BM, int WM, int STAGES, bool ROWS_FIRST = false>
+// ROWS_FIRST: row blocks fastest, so the blocks reading one weight tile run together and share it in L2 (prompts).
+// SWIZZLE: 2D tile-grouped CTA swizzle (group=8) over (row_blocks, cols) per K slice for packed prompt dispatches.
+template <int BITS, int BM, int WM, int STAGES, bool ROWS_FIRST = false, bool SWIZZLE = false>
 __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, long long ldx,
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
         int f32, int M, int N, int K, int SK) {
@@ -95,7 +96,15 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / T::WN, wn = warp % T::WN;
     const int KG = K >> 6, per = KG / SK, N8 = N >> 3;
-    const int n0 = (ROWS_FIRST ? blockIdx.y : blockIdx.x) * T::BN, m0 = (ROWS_FIRST ? blockIdx.x : blockIdx.y) * BM;
+    int m0, n0;
+    if constexpr (SWIZZLE) {
+        const int2 tile = tile_of((int)blockIdx.y * (int)gridDim.x + (int)blockIdx.x, M, N, BM, T::BN, 8);
+        m0 = tile.x;
+        n0 = tile.y;
+    } else {
+        n0 = (ROWS_FIRST ? blockIdx.y : blockIdx.x) * T::BN;
+        m0 = (ROWS_FIRST ? blockIdx.x : blockIdx.y) * BM;
+    }
     const int slice = blockIdx.z, g0 = slice * per;
     const int t0 = n0 >> 3;                                   // the block's first column tile
     auto stage = [&](int st) { return buf + st * T::STAGE; };
@@ -243,7 +252,7 @@ extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* _
         int f32, int M, int N, int K, int SK) { mm_kernel<B, 64, 2, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }     \
     extern "C" __global__ void __launch_bounds__(256) glm_mm##B##_128(const __nv_bfloat16* __restrict__ x, long long ldx, \
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part, \
-        int f32, int M, int N, int K, int SK) { mm_kernel<B, 128, 2, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
+        int f32, int M, int N, int K, int SK) { mm_kernel<B, 128, 2, 3, false, (B != 16)>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
 // prompts: 128-row blocks, row blocks fastest (one slice: a prompt's rows fill the GPU)
 extern "C" __global__ void __launch_bounds__(256) glm_mm16_rows(const __nv_bfloat16* __restrict__ x, long long ldx,
     const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
