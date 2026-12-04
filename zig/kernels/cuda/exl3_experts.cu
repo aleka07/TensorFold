@@ -935,6 +935,13 @@ extern "C" __global__ void tf_exl3_grouped_dec_w8_1_si(tf_exl3::GroupedArgs a) {
     tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
+// Identical body and accumulation order (0-ULP guaranteed) with 4 CTAs/SM (<=64 regs, 192 CTAs/wave on 48-SM GB10)
+// to eliminate the 16-CTA tail wave at TP4 width=640 for r <= 2 (160 CTAs -> 1 wave instead of 144 + 16).
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_grouped_dec_w8_1_si_4cta(tf_exl3::GroupedArgs a) {
+    tf_pdl::enter();
+    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
 // Swapped 4-warp ring-only mcg decode down (k2 in {4, 6, 8}, grid x=col_block y=item, 0-ULP vs grouped_1 & dec_1).
 extern "C" __global__ void tf_exl3_grouped_dec_dn_1t(tf_exl3::GroupedArgs a) {
     tf_pdl::enter();

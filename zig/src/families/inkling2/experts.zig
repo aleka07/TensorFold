@@ -46,6 +46,7 @@ const Fast = struct {
     combine_nd: ?cuda.Function = null, // TF_INKLING2_EXL3_NO_SLOT_ROWS: tf_exl3_down_combine_nd (no dead slot-row stores)
     combine_nd_bf16: ?cuda.Function = null, // TF_INKLING2_EXL3_COMBINE_BF16: direct BF16 out for RoCE allReduceBf16 (0-ULP)
     dec_w8_si: ?cuda.Function = null, // TF_INKLING2_EXL3_DEC_W8: unified 8-warp ring-only SI gate/up (sk=1, 0-ULP vs g_sk=2)
+    dec_w8_si_4cta: ?cuda.Function = null, // 4-CTA/SM variant of dec_w8_si (0-ULP) eliminating TP4 width=640 r<=2 tail wave
     dec_dn_t: ?cuda.Function = null, // TF_INKLING2_EXL3_DEC_DN: swapped 4-warp ring-only down for all rows (0-ULP vs grouped_1/dec_1)
 
     fn resolve(m: cuda.Module) !Fast {
@@ -64,6 +65,7 @@ const Fast = struct {
             .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", true)) try m.function("tf_exl3_down_combine_nd") else null,
             .combine_nd_bf16 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_COMBINE_BF16", true)) try m.function("tf_exl3_down_combine_nd_bf16") else null,
             .dec_w8_si = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_W8", true)) try m.function("tf_exl3_grouped_dec_w8_1_si") else null,
+            .dec_w8_si_4cta = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_W8", true)) try m.function("tf_exl3_grouped_dec_w8_1_si_4cta") else null,
             .dec_dn_t = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_DN", true)) try m.function("tf_exl3_grouped_dec_dn_1t") else null,
             .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{
                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
@@ -477,7 +479,10 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
             const use_si = f.rot_rows != null and l.shared_gu_in;
             if (use_si) it.rot_rows = f.rot_rows;
             if (use_si and f.dec_w8_si != null and l.dims % 128 == 0 and promptWidth(l.uniform_k2_gu) != null) {
-                it.gu = .{ .f = f.dec_w8_si.?, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false };
+                // At r <= 2 with width > 512 (e.g. TP4 width=640: 160 CTAs @ r=1, 320 CTAs @ r=2), stock 3-CTA/SM (144/wave)
+                // hits a tail wave; 4-CTA/SM (192/wave, exact same body & 0-ULP bits) fits r=1 in 1 wave and r=2 in 2 waves.
+                const gu_f = if (rows <= 2 and l.width > 512 and f.dec_w8_si_4cta != null) f.dec_w8_si_4cta.? else f.dec_w8_si.?;
+                it.gu = .{ .f = gu_f, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false };
                 it.g_sk_override = 1;
             } else {
                 it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };

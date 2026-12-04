@@ -477,6 +477,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
     const u = w.units();
     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
     errdefer w.deinit();
+    // Hold page-cache DONTNEED advice only across the pipelined layer loop (where layer i+1 read-ahead overlaps
+    // layer i's ck.release()). On TP (world > 1), native.zig already holds the outer all-rank barrier Load until
+    // tp_watch.ready; finishing here drops single-rank layer page cache before embed/head allocate without ever
+    // prematurely advising shared TP shards.
     var prefetch_hold = core.checkpoint.cache.Load.begin(io, readers > 0);
     defer prefetch_hold.deinit();
     var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
@@ -494,6 +498,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
         ck.release(); // the pages read so far, before they crowd the device's allocations
         cur = next;
     }
+    cur.deinit();
+    prefetch_hold.finish();
     if (readers > 0) std.log.info("inkling2: {d} readers read {d:.1} GiB ahead of the loader", .{ readers, @as(f64, @floatFromInt(ahead)) / (1 << 30) });
     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
     w.embed_norm = try L.vector("embed_norm.weight", .{}, .bf16, c.hidden);
@@ -508,7 +514,6 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
         w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
     }
     try stream.synchronize();
-    prefetch_hold.finish();
     return w;
 }
 
