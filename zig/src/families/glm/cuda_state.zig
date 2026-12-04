@@ -228,18 +228,41 @@ pub const Buffers = struct {
     mx: u64, // bf16 [rows][dims]: its stream
     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
 
+    pub const Options = struct {
+        exl3_bf16_slots: bool = false,
+    };
+
     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize) !Buffers {
-        return make(d, w, rows, prefill, capacity, rows, prefill, null);
+        return make(d, w, rows, prefill, capacity, rows, prefill, null, .{});
+    }
+
+    pub fn initWith(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, opts: Options) !Buffers {
+        return make(d, w, rows, prefill, capacity, rows, prefill, null, opts);
     }
 
     /// A shared window's scratch: `rows` rows of several streams, each one's attention and KDA chain on `window_rows`.
     pub fn initShared(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, capacity: usize) !Buffers {
-        return make(d, w, rows, false, capacity, window_rows, true, null);
+        return make(d, w, rows, false, capacity, window_rows, true, null, .{});
     }
 
     /// A paired step's second chunk: its own rows across sites and streams, and `of`'s scratch for one site's work.
     pub fn initTwin(d: *const cuda.Driver, w: *const weights.Weights, of: *const Buffers, capacity: usize) !Buffers {
-        return make(d, w, of.rows, of.prefill, capacity, of.rows, of.prefill, of);
+        return make(d, w, of.rows, of.prefill, capacity, of.rows, of.prefill, of, .{});
+    }
+
+    /// Only shrink prompt `moe.ey` to BF16 bytes when every loaded EXL3 MoE layer is prompt-eligible (Red Gate 1).
+    pub fn allPromptBf16Ey(w: *const weights.Weights, prefill: bool, exl3_bf16_slots: bool) bool {
+        if (!prefill or !exl3_bf16_slots) return false;
+        const D: usize = w.config.hidden;
+        const ew: usize = w.share.moe.len();
+        const count: usize = w.config.experts;
+        for (w.layers) |l| if (l.ffn == .moe) if (l.ffn.moe.exl3) |x| {
+            if (!exl3.promptEligible(x, count, D, ew)) return false;
+        };
+        if (w.mtp) |m| if (m.layer.ffn == .moe) if (m.layer.ffn.moe.exl3) |x| {
+            if (!exl3.promptEligible(x, count, D, ew)) return false;
+        };
+        return true;
     }
 
     /// The fields a twin holds apart, by their index in make's sizes (make reads the fields from these indexes too).
@@ -254,7 +277,7 @@ pub const Buffers = struct {
     }
 
     /// `seg`: a stream's most attention rows; `own_proj`: its KDA projection rows are here, not in the state.
-    fn make(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, seg: usize, own_proj: bool, twin: ?*const Buffers) !Buffers {
+    fn make(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, seg: usize, own_proj: bool, twin: ?*const Buffers, opts: Options) !Buffers {
         const c = &w.config;
         const s = &w.share;
         const D: usize = c.hidden;
@@ -284,6 +307,7 @@ pub const Buffers = struct {
         var split = false; // a KDA stack in two parts moves each part's rows through one more buffer
         for (w.layers) |l| split = split or (l.mixer == .kda and l.mixer.kda.proj == .split);
         const hist_len = if (pairs > cuda.grouped.small) (pairs + cuda.grouped.small - 1) / cuda.grouped.small * (count + 1) else 1;
+        const ey_elem_bytes: usize = if (allPromptBf16Ey(w, prefill, opts.exl3_bf16_slots)) 2 else 4;
         const sizes: [twin_checked]usize = .{
             rows * 4,     rows * S * D * 2, rows * D * 2,           rows * (D / 64) * 4,
             rows * S * 4, rows * S * S * 4, glue.hcPartBytes(rows), s.world * rows * D * 4,
@@ -313,7 +337,7 @@ pub const Buffers = struct {
             rows * count * 4, pairs * 4, pairs * 4, pairs * 4, // mlog, pick, wts, members
             experts.maxItems(pairs, count + 1, experts.tile) * 3 * 4, // items (the decode tile's count bounds the prompt's)
             8,              @max(1, pairs) * 4, hist_len * 4, // counts, rank, hist
-            pairs * ew * 2, pairs * D * 4,      rows * 2 * sh * 2,
+            pairs * ew * 2, pairs * D * ey_elem_bytes, rows * 2 * sh * 2,
             rows * sh * 2,
             rows * (sh / 64) * 4, rows * D * 4, // sxs, sy
             rows * D * 2,         rows * D * 2,

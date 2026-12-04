@@ -663,3 +663,98 @@ test "GLM FP8 KV: absorbQ and expandV MMA dispatch strictly on prompt flag and r
         try t.expectEqual(@as(u32, 128), Rec.blocks[1]);
     }
 }
+
+test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is prompt-eligible and skips put_slot in fill" {
+    const glue = @import("cuda_glue.zig");
+    const moe = @import("cuda_moe.zig");
+    const exl3 = @import("cuda_exl3.zig");
+    var d = Fake.driver();
+    var layers: [2]weights.Layer = undefined;
+    var w: weights.Weights = undefined;
+    w.config = .{};
+    w.share = try shard.Share.of(&w.config, 0, 2);
+    w.mtp = null;
+    const eligible_exl3: exl3.Experts = .{ .gt = 0, .ut = 0, .dt = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .k2 = 0, .uniform_gu = 8, .uniform_d = 8, .shx = true };
+    var mixed_exl3 = eligible_exl3;
+    mixed_exl3.uniform_d = 0;
+    for (&layers) |*l| {
+        l.mixer = .{ .kda = .{ .proj = .{ .bf16 = 0 }, .fb = 0, .gb = 0, .o = .{ .bf16 = 0 }, .conv_w = 0, .a_log = 0, .dt_bias = 0, .norm_w = 0, .eps = 1e-6, .lower = -5, .heads = w.share.kda.len(), .dims = w.config.hidden } };
+        l.ffn = .{ .moe = .{ .router = 0, .bias = 0, .routed = .{ .format = .exl3, .up = 0, .down = 0, .dims = w.config.hidden, .width = w.share.moe.len(), .experts = w.config.experts, .limit = 7 }, .exl3 = eligible_exl3, .count = w.config.experts, .shared_gu = .{ .bf16 = 0 }, .shared_down = .{ .bf16 = 0 }, .shared = w.share.shared.len(), .top_k = w.config.topk, .scale = 1, .norm = true } };
+    }
+    w.layers = &layers;
+
+    // Default (exl3_bf16_slots=false): full FP32 ey
+    var bp_fp32 = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .exl3_bf16_slots = false });
+    defer bp_fp32.deinit();
+    // All eligible + exl3_bf16_slots=true: halves bp.moe.ey safely
+    var bp_bf16 = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .exl3_bf16_slots = true });
+    defer bp_bf16.deinit();
+    const ey_delta = 64 * (w.config.topk + 1) * w.config.hidden * 2;
+    try t.expectEqual(ey_delta, bp_fp32.arena.buf.len - bp_bf16.arena.buf.len);
+    // Decode buffer NEVER shrinks ey
+    try t.expect(!state.Buffers.allPromptBf16Ey(&w, false, true));
+
+    // One mixed/ineligible layer: MUST keep full FP32 ey (Red Gate 1 fallback safety)
+    layers[1].ffn.moe.exl3 = mixed_exl3;
+    try t.expect(!state.Buffers.allPromptBf16Ey(&w, true, true));
+    var bp_mixed = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .exl3_bf16_slots = true });
+    defer bp_mixed.deinit();
+    try t.expectEqual(bp_fp32.moe.sgu - bp_fp32.moe.ey, bp_mixed.moe.sgu - bp_mixed.moe.ey);
+    try t.expectEqual(@as(u64, 64 * (w.config.topk + 1) * w.config.hidden * 4), bp_mixed.moe.sgu - bp_mixed.moe.ey);
+    try t.expectEqual(@as(u64, 64 * (w.config.topk + 1) * w.config.hidden * 2), bp_bf16.moe.sgu - bp_bf16.moe.ey);
+
+    // moe.fill piece-offset + combine_bf16_shared verification (skips put_slot!)
+    var ld: cuda.Driver = undefined;
+    var ks: glue.Kernels = undefined;
+    recording(&ld, &ks);
+    Rec.arity[kid(ks.combine_bf16_shared)] = 7;
+    Rec.arity[kid(ks.combine)] = 6;
+    const put_slot: cuda.Function = .{ .d = &ld, .handle = @ptrFromInt(99) };
+    const stream: cuda.Stream = .{ .d = &ld, .handle = null };
+    var sc = std.mem.zeroes(moe.Scratch);
+    sc.ey = 0x10000;
+    sc.sy = 0x80000;
+    sc.wts = 0x90000;
+    sc.sgu = 0xA0000;
+    sc.sact = 0xB0000;
+    sc.sxs = 0xC0000;
+    const mk: moe.Kernels = .{ .set = .{ .glue = &ks, .prompt = true }, .experts = undefined, .exl3 = undefined, .put_slot = put_slot, .exl3_bf16_slots = true };
+    const layer_ok = layers[0].ffn.moe;
+    const lo: usize = 16;
+    const hi: usize = 32;
+    Rec.n = 0;
+    try moe.fill(mk, stream, layer_ok, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
+    var saw_put_slot: usize = 0;
+    var saw_cb_sh: usize = 0;
+    for (0..Rec.n) |i| {
+        if (Rec.ids[i] == 99) saw_put_slot += 1;
+        if (Rec.ids[i] == kid(ks.combine_bf16_shared)) {
+            saw_cb_sh += 1;
+            try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 2), Rec.args[i][0]);
+            try t.expectEqual(@as(u64, sc.sy + lo * 4096 * 4), Rec.args[i][1]);
+            try t.expectEqual(@as(u64, sc.wts + lo * 9 * 4), Rec.args[i][2]);
+            try t.expectEqual(@as(u64, 0xD0000), Rec.args[i][3]);
+            try t.expectEqual(@as(u64, 4096), Rec.args[i][4]);
+            try t.expectEqual(@as(u32, 9), Rec.word(i, 5));
+            try t.expectEqual(@as(u32, 8), Rec.word(i, 6));
+        }
+    }
+    try t.expectEqual(@as(usize, 0), saw_put_slot);
+    try t.expectEqual(@as(usize, 1), saw_cb_sh);
+
+    // Mixed/ineligible layer falls back cleanly to put_slot + FP32 combine
+    Rec.n = 0;
+    try moe.fill(mk, stream, layers[1].ffn.moe, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
+    var saw_put_fb: usize = 0;
+    var saw_cb_fb: usize = 0;
+    for (0..Rec.n) |i| {
+        if (Rec.ids[i] == 99) saw_put_fb += 1;
+        if (Rec.ids[i] == kid(ks.combine)) {
+            saw_cb_fb += 1;
+            try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 4), Rec.args[i][0]);
+            try t.expectEqual(@as(u32, 1), Rec.word(i, 1)); // y_f32 == 1
+        }
+    }
+    try t.expectEqual(@as(usize, 1), saw_put_fb);
+    try t.expectEqual(@as(usize, 1), saw_cb_fb);
+}

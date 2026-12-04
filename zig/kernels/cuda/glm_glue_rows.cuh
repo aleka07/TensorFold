@@ -143,6 +143,36 @@ extern "C" __global__ void tf_glm_combine(
   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
 }
 
+// L3a-2A+ fused combine: reads routed BF16 slots 0..(top_k-1) from y and adds FP32 shared `sy` directly (no put_slot).
+// Preserves `if (w == 0.0f) continue;` BEFORE loading y for L6 pruned-slot NaN/uninit safety.
+extern "C" __global__ void tf_glm_combine_bf16_shared(
+        const __nv_bfloat16* y, const float* sy, const float* wts, float* out, int64_t d, int slots, int top_k) {
+  glm_pdl::enter();
+  const int64_t c = glm_glue::col8();
+  if (c >= d) return;
+  const int64_t r = blockIdx.x;
+  float a[8] = {};
+  for (int k = 0; k < top_k; ++k) {
+    const float w = wts[r * slots + k];
+    if (w == 0.0f) continue;
+    const int64_t i = (r * slots + k) * d + c;
+    float v[8];
+    glm_glue::ld8(y + i, v);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
+  }
+  const float ws = wts[r * slots + top_k];
+  if (ws != 0.0f) {
+    float sv[8];
+    glm_glue::ld8(sy + r * d + c, sv);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(sv[j], ws, a[j]);
+  }
+  float* o = out + r * d + c;
+  *reinterpret_cast<float4*>(o) = make_float4(a[0], a[1], a[2], a[3]);
+  *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
+}
+
 // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
 extern "C" __global__ void tf_glm_slice_sum(const float* part, void* out, int64_t total, int ks, int f32) {
   glm_pdl::enter();

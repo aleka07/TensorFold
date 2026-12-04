@@ -35,6 +35,7 @@ pub const Kernels = struct {
     rank_sum: cuda.Function,
     hc_post: cuda.Function,
     combine: cuda.Function,
+    combine_bf16_shared: cuda.Function,
     slice_sum: cuda.Function,
     top1: cuda.Function,
     top1_sums: cuda.Function,
@@ -218,6 +219,13 @@ pub fn combine(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, wts: u64, out
     var a: cuda.Args = .{};
     inline for (.{ y, @as(c_int, @intFromBool(y_f32)), wts, out, i64of(d), cint(slots) }) |v| a.add(v);
     try rows8Launch(set.glue.combine, stream, &a, rows, d, .{ y, out });
+}
+
+/// L3a-2A+ fused combine: sums routed BF16 slots 0..(top_k-1) from `y` with FP32 shared `sy` (no put_slot).
+pub fn combineBf16Shared(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize, top_k: usize) !void {
+    var a: cuda.Args = .{};
+    inline for (.{ y, sy, wts, out, i64of(d), cint(slots), cint(top_k) }) |v| a.add(v);
+    try rows8Launch(set.glue.combine_bf16_shared, stream, &a, rows, d, .{ y, sy, out });
 }
 
 /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.

@@ -50,6 +50,9 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
     if (comptime @hasField(Forward, "latent_mma") and @hasField(@TypeOf(e.settings), "latent_mma")) {
         f.latent_mma = e.settings.latent_mma;
     }
+    if (comptime @hasField(Forward, "exl3_bf16_slots") and @hasField(@TypeOf(e.settings), "exl3_bf16_slots")) {
+        f.exl3_bf16_slots = e.settings.exl3_bf16_slots;
+    }
     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
         f.kv = e.kvCtx();

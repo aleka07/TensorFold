@@ -64,9 +64,11 @@ fn i(n: usize) i32 {
 pub const Kernels = struct {
     rotate: Function,
     gateup: Function, // 4-bit gate and up
-    down: Function, // 4-bit down
+    down: Function, // 4-bit down (fp32 slots)
     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
-    down_k6: Function, // 3-bit down, down's arguments
+    down_k6: Function, // 3-bit down (fp32 slots), down's arguments
+    down_bf16: Function = undefined, // 4-bit down (bf16 slots, L3a-2A+)
+    down_k6_bf16: Function = undefined, // 3-bit down (bf16 slots, L3a-2A+)
     pub fn resolve(mod: Module) !Kernels {
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
@@ -74,10 +76,16 @@ pub const Kernels = struct {
             .down = try mod.function("tf_exl3_prompt_down"),
             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
+            .down_bf16 = try mod.function("tf_exl3_prompt_down_bf16"),
+            .down_k6_bf16 = try mod.function("tf_exl3_prompt_down_k6_bf16"),
         };
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
     pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
+        return k.runFormat(e, router, s, l, x, stride, picks, rows, sc, p, y, skip, false);
+    }
+    /// `run` selecting either FP32 (`bf16_slots == false`) or BF16 (`bf16_slots == true`) per-slot down outputs.
+    pub fn runFormat(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize, bf16_slots: bool) !void {
         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
         _ = try bytes(l, rows, sc.slots);
         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
@@ -95,7 +103,11 @@ pub const Kernels = struct {
         }
         const items = grouped.maxItems(pairs, count, tile);
         try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
-        try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+        const down_fn = if (bf16_slots)
+            (if (w.d == 6) k.down_k6_bf16 else k.down_bf16)
+        else
+            (if (w.d == 6) k.down_k6 else k.down);
+        try go(down_fn, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
     }
 };
 

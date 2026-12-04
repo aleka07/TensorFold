@@ -51,7 +51,16 @@ pub const Kernels = struct {
     topk_tau: f32 = 0.0,
     topk_min: u8 = 6,
     topk_renorm: bool = true,
+    exl3_bf16_slots: bool = false,
 };
+
+/// Single source of truth binding EXL3 BF16 slot format across producer (`body`), piece byte offsets (`fill`),
+/// and fused FP32-shared reducer (`combineBf16Shared`).
+pub fn bf16SlotsExl3(k: Kernels, l: Layer, prompt: bool) bool {
+    if (!prompt or !k.exl3_bf16_slots) return false;
+    const w = l.exl3 orelse return false;
+    return exl3.promptEligible(w, l.count, l.routed.dims, l.routed.width);
+}
 
 /// forward.moe_block: out [rows][dims] fp32 partial; `prompt`: 64-pair items, the prompt kernels, bf16 slot rows.
 pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool, out: u64) !void {
@@ -72,7 +81,7 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     defer stamp.end();
     if (k.prof) |p| p.mark(stream, .router);
     defer if (k.prof) |p| p.mark(stream, .routed);
-    if (l.exl3) |w| return exl3.run(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact);
+    if (l.exl3) |w| return exl3.runFormat(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact, bf16SlotsExl3(k, l, prompt));
     const plan: experts.Plan = .{ .route = s.plan, .slots = slots, .experts = l.count + 1, .prompt = prompt, .fact = !prompt and k.experts.fact and l.routed.format == .nvfp4 };
     try experts.route(k.experts, stream, s.pick, rows * slots, plan);
     try experts.run(k.experts, stream, .gate_up, l.routed, plan, x, x_stride, rows, s.eact, shared_id);
@@ -86,11 +95,15 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     const d = l.routed.dims;
     const slots = l.top_k + 1;
     const n = hi - lo;
-    const bf16_slots = prompt and l.exl3 == null; // the slot rows: bf16 in an NVFP4 prompt chunk, else fp32
+    const exl3_bf16 = bf16SlotsExl3(k, l, prompt);
+    const bf16_slots = (prompt and l.exl3 == null) or exl3_bf16;
     const eb: usize = if (bf16_slots) 2 else 4;
     try projection.matmul(k.set, stream, l.shared_gu, x + lo * x_stride * 2, x_stride, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
     try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
     try projection.matmul(k.set, stream, l.shared_down, s.sact + lo * l.shared * 2, l.shared, s.sy + lo * d * 4, s.mm_part, n, d, l.shared, true);
+    if (exl3_bf16) {
+        return glue.combineBf16Shared(k.set, stream, s.ey + lo * slots * d * 2, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots, l.top_k);
+    }
     var a: cuda.Args = .{};
     a.add(s.sy + lo * d * 4);
     a.add(s.ey + lo * slots * d * eb);

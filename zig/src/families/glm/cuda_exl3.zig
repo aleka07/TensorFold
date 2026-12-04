@@ -272,20 +272,30 @@ pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx: 
 pub fn mostScratch(most: *[4]usize, rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) void {
     for (most, scratchFor(rows, dims, width, prefill, w)) |*m, v| m.* = @max(m.*, v);
 }
+/// Whether `w`'s EXL3 routed experts are eligible for the transposed prompt kernels (and therefore BF16 prompt slots).
+pub fn promptEligible(w: Experts, count: usize, dims: usize, width: usize) bool {
+    return common.prompt.eligible(layer(w, count, dims, width, 0));
+}
 pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
+    return runFormat(k, ek, stream, w, sc, plan_buf, x, x_stride, picks, slots, rows, count, dims, width, limit, prompt, ey, xd, false);
+}
+pub fn runFormat(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64, bf16_slots: bool) !void {
     _ = xd;
     if (slots != top_k + 1) return error.UnsupportedTopK;
     if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
     const l = layer(w, count, dims, width, limit);
     if (prompt and common.prompt.eligible(l)) {
         const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
+        const eb: usize = if (bf16_slots) 2 else 4;
         var at: usize = 0;
         while (at < rows) : (at += prompt_rows) {
             const n: usize = @min(prompt_rows, rows - at);
-            try k.prompt.run(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, n, scratch, plan_buf, ey + at * slots * dims * 4, count);
+            try k.prompt.runFormat(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, n, scratch, plan_buf, ey + at * slots * dims * eb, count, bf16_slots);
         }
         return;
     }
+    // Red Gate 1 guardrail: groupedDirect writes FP32 slots; refuse any caller attempting BF16 slots on the fallback path.
+    if (bf16_slots) return error.Exl3Shape;
     return groupedDirect(k, stream, l, sc, x, x_stride, picks, slots, rows, dims, ey);
 }
 

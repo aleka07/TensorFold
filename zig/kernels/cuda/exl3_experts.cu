@@ -400,4 +400,60 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
     TF_EXL3_PROMPT_DOWN_HEAD()
     prompt_down<6>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
 }
+
+// L3a-2A+: BF16 slot writer (coalesced 8-byte uint2 store per lane -> 256 B/warp), halving prompt s.ey traffic & bytes.
+template <int K2>
+__device__ __forceinline__ void prompt_down_bf16(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, const half* __restrict__ svh_d,
+        __nv_bfloat16* __restrict__ y, int K, int D, unsigned char* smem_raw, const int* rows_sh, int cb, int e, int cnt, int warp, int lane) {
+    float acc[TMT][TNB][4];
+    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+    float* Ed = reinterpret_cast<float*>(smem_raw);
+    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+        if (hf) __syncthreads();
+        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
+        __syncthreads();
+        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+            const int p = rows_sh[hf * TPH + i];
+#pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                const int n = cb * 256 + blk * 128 + 4 * lane;
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
+                fwht128(v, lane);
+                const half* sh = svh_d + (size_t)e * D + n;
+                const __nv_bfloat162 h0 = __floats2bfloat162_rn(
+                    v[0] * HAD_SCALE * __half2float(sh[0]),
+                    v[1] * HAD_SCALE * __half2float(sh[1]));
+                const __nv_bfloat162 h1 = __floats2bfloat162_rn(
+                    v[2] * HAD_SCALE * __half2float(sh[2]),
+                    v[3] * HAD_SCALE * __half2float(sh[3]));
+                uint2 packed;
+                packed.x = *reinterpret_cast<const uint32_t*>(&h0);
+                packed.y = *reinterpret_cast<const uint32_t*>(&h1);
+                *reinterpret_cast<uint2*>(y + (size_t)p * D + n) = packed;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_bf16(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        __nv_bfloat16* __restrict__ y, int K, int D, int skip) {
+
+    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<8>()];
+    __shared__ int rows_sh[TPM];
+    TF_EXL3_PROMPT_DOWN_HEAD()
+    prompt_down_bf16<8>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_bf16(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        __nv_bfloat16* __restrict__ y, int K, int D, int skip) {
+
+    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<6>()];
+    __shared__ int rows_sh[TPM];
+    TF_EXL3_PROMPT_DOWN_HEAD()
+    prompt_down_bf16<6>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+}
 #undef TF_EXL3_PROMPT_DOWN_HEAD

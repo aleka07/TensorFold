@@ -165,6 +165,7 @@ pub const Forward = struct {
     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
     latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
+    exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: EXL3 BF16 prompt slots + FP32 shared combine
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -264,7 +265,7 @@ pub const Forward = struct {
     }
 
     fn moeKernels(f: *const Forward) moe.Kernels {
-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm };
+        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm, .exl3_bf16_slots = f.exl3_bf16_slots };
     }
 
     pub const Site = enum { mixer, ffn };

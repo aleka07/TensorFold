@@ -9,6 +9,8 @@ const Record = struct {
     var copies: usize = 0;
     var up: usize = 0;
     var down: usize = 0;
+    var down_bf16: usize = 0;
+    var down_k6_bf16: usize = 0;
     var decode: usize = 0;
     var rot_shared: usize = 0;
     var rot_full: usize = 0;
@@ -28,6 +30,8 @@ const Record = struct {
         copies = 0;
         up = 0;
         down = 0;
+        down_bf16 = 0;
+        down_k6_bf16 = 0;
         decode = 0;
         rot_shared = 0;
         rot_full = 0;
@@ -61,6 +65,16 @@ const Record = struct {
                 skip[down] = arg(i32, args, 9);
                 down += 1;
             },
+            26 => {
+                outputs[down_bf16] = arg(u64, args, 6);
+                skip[down_bf16] = arg(i32, args, 9);
+                down_bf16 += 1;
+            },
+            27 => {
+                outputs[down_k6_bf16] = arg(u64, args, 6);
+                skip[down_k6_bf16] = arg(i32, args, 9);
+                down_k6_bf16 += 1;
+            },
             9 => decode += 1,
             14 => {
                 decode_outputs[decode_combines] = arg(u64, args, 3);
@@ -89,7 +103,7 @@ fn run(rows: usize, prompt: bool, shared: bool, count: usize) !void {
     k.grouped_mcg_k8 = Record.function(&d, 23);
     k.grouped_mcg_shx = Record.function(&d, 24);
     k.grouped_mcg_k8_shx = Record.function(&d, 25);
-    k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22) };
+    k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22), .down_bf16 = Record.function(&d, 26), .down_k6_bf16 = Record.function(&d, 27) };
     var ek: glm.experts.Kernels = undefined;
     inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
     const w = glm.exl3.Experts{ .gt = 101, .ut = 102, .dt = 103, .k2 = 104, .suh_g = 105, .suh_u = 106, .svh_g = 107, .svh_u = 108, .suh_d = 109, .svh_d = 110, .shx = shared };
@@ -184,4 +198,41 @@ test "GLM EXL3 prompt: shared-id guards precede payload loads and late-guard con
     try t.expect(!guarded(bad, "tf_exl3_prompt_gu(", "prompt_gu<"));
     try t.expect(!guarded(bad, "tf_exl3_prompt_gu_k6(", "prompt_gu<"));
     try t.expect(!guarded(bad, "#define TF_EXL3_PROMPT_DOWN_HEAD()", "members[first"));
+}
+
+test "GLM EXL3 prompt: L3a-2A+ BF16 slots advances ey by 2B/elem, picks k6/k8 bf16 kernels, and refuses fallback" {
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Record.launch;
+    d.api.cuMemcpy2DAsync_v2 = Record.copy;
+    var k: glm.exl3.Kernels = undefined;
+    inline for (.{ "group", "rot_in", "gateup", "down_combine" }, .{ 9, 5, 13, 14 }) |field, id| @field(k, field) = Record.function(&d, id);
+    k.grouped = .{ Record.function(&d, 10), Record.function(&d, 11), Record.function(&d, 12) };
+    k.grouped_mcg_k8 = Record.function(&d, 23);
+    k.grouped_mcg_shx = Record.function(&d, 24);
+    k.grouped_mcg_k8_shx = Record.function(&d, 25);
+    k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22), .down_bf16 = Record.function(&d, 26), .down_k6_bf16 = Record.function(&d, 27) };
+    var ek: glm.experts.Kernels = undefined;
+    inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
+    const sc = glm.exl3.Scratch{ .picks = 0x100000000, .xg = 0, .xu = 0, .z = 0 };
+    const plan = cuda.grouped.Plan{ .members = 201, .items = 202, .counts = 203, .rank = 204, .hist = 205 };
+
+    // 4-bit across 4096 boundary -> down_bf16 with 2B/elem stride
+    var w = glm.exl3.Experts{ .gt = 101, .ut = 102, .dt = 103, .k2 = 104, .suh_g = 105, .suh_u = 106, .svh_g = 107, .svh_u = 108, .suh_d = 109, .svh_d = 110, .shx = true };
+    Record.reset();
+    try glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 4102, 288, 512, 256, 7, true, 0x400000000, 0, true);
+    try t.expectEqual(@as(usize, 0), Record.down);
+    try t.expectEqual(@as(usize, 2), Record.down_bf16);
+    try t.expectEqual(@as(u64, 0x400000000), Record.outputs[0]);
+    try t.expectEqual(@as(u64, 0x400000000 + 4096 * 9 * 512 * 2), Record.outputs[1]);
+
+    // 3-bit down -> down_k6_bf16
+    w.uniform_d = 6;
+    Record.reset();
+    try glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 64, 288, 512, 256, 7, true, 0x400000000, 0, true);
+    try t.expectEqual(@as(usize, 1), Record.down_k6_bf16);
+
+    // Fallback paths MUST refuse bf16_slots=true (Red Gate 1)
+    try t.expectError(error.Exl3Shape, glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 64, 288, 512, 256, 7, false, 0x400000000, 0, true));
+    w.uniform_d = 0; // mixed-width layer ineligible for prompt kernels
+    try t.expectError(error.Exl3Shape, glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 64, 288, 512, 256, 7, true, 0x400000000, 0, true));
 }
