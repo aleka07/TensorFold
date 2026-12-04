@@ -56,4 +56,5 @@ test {
     _ = follow;
     _ = lanes;
     _ = native_exl3;
+    _ = @import("cow_cache_test.zig");
 }

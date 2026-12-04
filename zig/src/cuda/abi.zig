@@ -40,6 +40,7 @@ pub const DeviceAttribute = enum(c_int) {
     max_shared_memory_per_multiprocessor = 81,
     max_shared_memory_per_block_optin = 97,
     virtual_memory_management_supported = 102,
+    max_persisting_l2_cache_size = 108,
     gpu_direct_rdma_with_cuda_vmm_supported = 110,
 };
 

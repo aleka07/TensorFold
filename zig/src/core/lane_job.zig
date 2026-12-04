@@ -35,6 +35,7 @@ pub const Job = struct {
     entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
     lent: ?u64 = null, // a filling job's kept state (its serial), given back until its first call borrows it again
     cache_promise: @import("prompt_cache_reserve.zig").Room = .{}, // net room for this pass, until kept or ended
+    promise_at: u32 = 0, // highest planned mark whose promise has already been accounted for (exact-once release)
     marks: []const u32 = &.{}, // where the pass keeps states (gpa-owned)
     frame: u32 = 0, // exact family frame, before its compact cache-word hash
     key: []u32 = &.{}, // the request's cache key with its image frame in the first word (gpa-owned); empty: its own
@@ -85,6 +86,8 @@ pub const Job = struct {
         const store = job.host.cache orelse return;
         if (!job.started) return store.release(e);
         job.stream.reuse.saved = null; // the backend restores before its first chunk; a later keep may free it
+        // Busy-slot contention (SnapshotElsewhere): release borrow without expiring the valid snapshot on another slot.
+        if (job.stream.reuse_failed) if (job.stream.reuse_error) |err| if (err == error.SnapshotElsewhere) return store.release(e);
         const ok = !job.stream.reuse_failed and job.stream.cached == e.at;
         if (job.stream.reuse_failed or ok) store.resumedWithReason(e, job.cacheKey(), if (ok) null else job.stream.reuse_error orelse error.RestoreRejected) else store.release(e);
     }

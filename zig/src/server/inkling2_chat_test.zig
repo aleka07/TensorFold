@@ -208,7 +208,8 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
     const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
     defer hf.deinit();
     var script: Script = .{ .a = a, .reply = reply, .stride = stride, .lane = lane };
-    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
+    var tool_key = @import("ids.zig").Key.of(@import("ids.zig").test_key_text);
+    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false, .tool_id_key = &tool_key }, null);
     defer srv.deinit();
     var grammars: Grammars = .{};
     var tool_grammars: Grammars = .{};
@@ -336,7 +337,9 @@ test "Inkling 2 reply: repeated blocks and a native JSON tool call agree whole a
     const got = try probe(arena.allocator(), raw, tools);
     try t.expectEqualStrings("Check ", got.reasoning);
     try t.expectEqualStrings("Before After", got.content);
-    try t.expectEqualStrings("call_0", got.ids);
+    try t.expect(std.mem.startsWith(u8, got.ids, "call_"));
+    try t.expectEqual(@as(usize, 5 + 24), got.ids.len);
+    for (got.ids[5..]) |ch| try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
     try t.expectEqualStrings("lookup", got.names);
     try t.expectEqualStrings("{\"q\":\"x\",\"nested\":{\"ok\":true}}", got.arguments);
 }
@@ -553,4 +556,182 @@ test "Inkling 2 reply: KS50 7, a stop of ten two-byte characters ends the reply 
     try t.expectEqualStrings("A", got.content);
     try t.expectEqualStrings("stop", got.finish);
     try t.expectEqual(@as(i64, 23), got.usage.completion);
+}
+
+fn expectCallIdHex(id: []const u8) !void {
+    try t.expect(std.mem.startsWith(u8, id, "call_"));
+    try t.expectEqual(@as(usize, 5 + 24), id.len);
+    for (id[5..]) |ch| try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+}
+
+test "Inkling 2 reply: PR #5 multi-turn tool calls emit unique deterministic HMAC ids across whole, stream, and replay" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools_extra = ",\"tools\":[" ++
+        "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":{\"type\":\"object\"}}}," ++
+        "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}]";
+    const turn1_raw = "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"cmd\":\"ls\"}}<|end_message|><|content_model_end_sampling|>";
+    const turn1_tokens = try encodeReply(a, turn1_raw);
+    const turn1_req = "\"messages\":[{\"role\":\"user\",\"content\":\"list files\"}]";
+    const t1_whole = try run(a, "release", turn1_tokens, tools_extra, false, 1, turn1_req, true);
+    const t1_replay = try run(a, "release", turn1_tokens, tools_extra, false, 1, turn1_req, true);
+    try expectCallIdHex(t1_whole.ids);
+    try t.expectEqualStrings(t1_whole.ids, t1_replay.ids);
+    for ([_]usize{ 1, 2, 256 }) |stride| {
+        const s = try run(a, "release", turn1_tokens, tools_extra, true, stride, turn1_req, true);
+        try t.expectEqualStrings(t1_whole.ids, s.ids);
+    }
+    // Verify HMAC matches ids.Calls(choice=0, index=0).
+    const key = @import("ids.zig").Key.of(@import("ids.zig").test_key_text);
+    const t1_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":false{s}}}", .{ turn1_req, tools_extra });
+    var t1_calls: @import("ids.zig").Calls = .{ .key = &key, .body = (try json.parseText(a, t1_body)).ok };
+    try t.expectEqualStrings(try t1_calls.id(a, 0, 0), t1_whole.ids);
+
+    // Turn 2 with Turn 1 history + parallel 2-call response: both ids distinct from each other and from Turn 1.
+    const turn2_raw = "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"cmd\":\"pwd\"}}<|end_message|>" ++
+        "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.zig\"}}<|end_message|><|content_model_end_sampling|>";
+    const turn2_tokens = try encodeReply(a, turn2_raw);
+    const turn2_req = try std.fmt.allocPrint(a,
+        \\"messages":[{{"role":"user","content":"list files"}},
+        \\{{"role":"assistant","content":"","tool_calls":[{{"id":"{s}","type":"function","function":{{"name":"shell","arguments":"{{\"cmd\":\"ls\"}}"}}}}]}},
+        \\{{"role":"tool","tool_call_id":"{s}","content":"a.zig"}}]
+    , .{ t1_whole.ids, t1_whole.ids });
+    const t2_whole = try run(a, "release", turn2_tokens, tools_extra, false, 1, turn2_req, true);
+    try t.expectEqual(@as(usize, (5 + 24) * 2), t2_whole.ids.len);
+    const id0 = t2_whole.ids[0..29];
+    const id1 = t2_whole.ids[29..58];
+    try expectCallIdHex(id0);
+    try expectCallIdHex(id1);
+    try t.expect(!std.mem.eql(u8, id0, id1));
+    try t.expect(!std.mem.eql(u8, id0, t1_whole.ids));
+    try t.expect(!std.mem.eql(u8, id1, t1_whole.ids));
+    for ([_]usize{ 1, 2, 256 }) |stride| {
+        const s = try run(a, "release", turn2_tokens, tools_extra, true, stride, turn2_req, true);
+        try t.expectEqualStrings(t2_whole.ids, s.ids);
+    }
+    const t2_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":false{s}}}", .{ turn2_req, tools_extra });
+    var t2_calls: @import("ids.zig").Calls = .{ .key = &key, .body = (try json.parseText(a, t2_body)).ok };
+    try t.expectEqualStrings(try t2_calls.id(a, 0, 0), id0);
+    try t.expectEqualStrings(try t2_calls.id(a, 0, 1), id1);
+}
+
+test "Inkling 2 reply: PR #5 golden-token parity and 4-turn prefix stability without tool name on stock and fixed templates" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prompt_mod = @import("prompt.zig");
+    const errors = @import("errors.zig");
+
+    // Build two fixtures: (0) updated release_chat_template.jinja, (1) unmodified stock HF full-scan concat template.
+    const fixed_block =
+        \\        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
+        \\            {%- set match = namespace(name="") -%}
+        \\            {%- for prev in messages[:loop.index0] -%}
+        \\                {%- if prev.role == "assistant" and prev.tool_calls -%}
+        \\                    {%- for tc in prev.tool_calls -%}
+        \\                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
+        \\                            {%- set match.name = tc.function.name -%}
+        \\                        {%- endif -%}
+        \\                    {%- endfor -%}
+        \\                {%- endif -%}
+        \\            {%- endfor -%}
+        \\            {%- if match.name -%}
+        \\                {%- set header.text = header.text ~ match.name -%}
+        \\            {%- endif -%}
+        \\        {%- endif -%}
+    ;
+    const stock_block =
+        \\        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
+        \\            {%- for prev in messages -%}
+        \\                {%- if prev.role == "assistant" and prev.tool_calls -%}
+        \\                    {%- for tc in prev.tool_calls -%}
+        \\                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
+        \\                            {%- set header.text = header.text ~ tc.function.name -%}
+        \\                        {%- endif -%}
+        \\                    {%- endfor -%}
+        \\                {%- endif -%}
+        \\            {%- endfor -%}
+        \\        {%- endif -%}
+    ;
+
+    const tools_json =
+        \\[{"type":"function","function":{"name":"shell","parameters":{"type":"object"}}},
+        \\ {"type":"function","function":{"name":"read","parameters":{"type":"object"}}},
+        \\ {"type":"function","function":{"name":"edit","parameters":{"type":"object"}}},
+        \\ {"type":"function","function":{"name":"grep","parameters":{"type":"object"}}}]
+    ;
+    const tools = (try json.parseText(a, tools_json)).ok.array;
+
+    const explicit_4 = (try json.parseText(a,
+        \\[{"role":"user","content":"fix bug"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","name":"shell","content":"out1"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","name":"read","content":"out2"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"edit","arguments":"{\"p\":\"a\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","name":"edit","content":"out3"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"grep","arguments":"{\"q\":\"x\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","name":"grep","content":"out4"}]
+    )).ok;
+    const no_name_4 = (try json.parseText(a,
+        \\[{"role":"user","content":"fix bug"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","content":"out1"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","content":"out2"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"edit","arguments":"{\"p\":\"a\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","content":"out3"},
+        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"grep","arguments":"{\"q\":\"x\"}"}}]},
+        \\ {"role":"tool","tool_call_id":"call_0","content":"out4"}]
+    )).ok;
+
+    var golden_explicit_bytes: [2][]const u8 = undefined;
+    var golden_explicit_ids: [2][]const u32 = undefined;
+
+    for ([_]bool{ false, true }, 0..) |use_stock_template, mode_idx| {
+        var fx = try Fixture.init(a, "release");
+        defer fx.deinit();
+        if (use_stock_template) {
+            const cur = try fx.tmp.dir.readFileAlloc(t.io, "chat_template.jinja", a, .limited(1 << 20));
+            const at = std.mem.indexOf(u8, cur, fixed_block) orelse return error.TestUnexpectedResult;
+            const stock = try std.mem.concat(a, u8, &.{ cur[0..at], stock_block, cur[at + fixed_block.len ..] });
+            try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "chat_template.jinja", .data = stock });
+        }
+        var problem: []const u8 = "";
+        const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
+        defer hf.deinit();
+        try t.expect(hf.native_inkling2);
+        var script: Script = .{ .a = a, .reply = &.{}, .stride = 1 };
+        const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
+        defer srv.deinit();
+
+        var cx: errors.Cx = .{ .a = a };
+        golden_explicit_ids[mode_idx] = try prompt_mod.renderStarts(srv, &cx, explicit_4, tools, false, null, false, false, null);
+        golden_explicit_bytes[mode_idx] = try srv.text.decode(a, golden_explicit_ids[mode_idx]);
+
+        // Render Turns 1..4 without `name` (legacy duplicate call_0) and assert strict token & byte prefix invariance.
+        var turn_ids: [4][]const u32 = undefined;
+        var turn_bytes: [4][]const u8 = undefined;
+        const turn_lens = [_]usize{ 3, 5, 7, 9 };
+        for (turn_lens, 0..) |n_msgs, turn| {
+            const slice_val: json.Value = .{ .array = no_name_4.array[0..n_msgs] };
+            var tcx: errors.Cx = .{ .a = a };
+            turn_ids[turn] = try prompt_mod.renderStarts(srv, &tcx, slice_val, tools, false, null, false, false, null);
+            turn_bytes[turn] = try srv.text.decode(a, turn_ids[turn]);
+            if (turn > 0) {
+                try t.expect(turn_ids[turn].len > turn_ids[turn - 1].len);
+                try t.expectEqualSlices(u32, turn_ids[turn - 1], turn_ids[turn][0..turn_ids[turn - 1].len]);
+                try t.expect(std.mem.startsWith(u8, turn_bytes[turn], turn_bytes[turn - 1]));
+            }
+        }
+        // Turn 4 without `name` must be byte-identical & token-identical to explicit-`name` golden!
+        try t.expectEqualSlices(u32, golden_explicit_ids[mode_idx], turn_ids[3]);
+        try t.expectEqualStrings(golden_explicit_bytes[mode_idx], turn_bytes[3]);
+        try t.expect(std.mem.indexOf(u8, turn_bytes[3], "<|message_tool|>shell<|content_text|>out1") != null);
+        try t.expect(std.mem.indexOf(u8, turn_bytes[3], "<|message_tool|>shellread") == null);
+    }
+    // Explicit-`name` prompt on updated template is byte-identical & token-identical to stock template.
+    try t.expectEqualSlices(u32, golden_explicit_ids[0], golden_explicit_ids[1]);
+    try t.expectEqualStrings(golden_explicit_bytes[0], golden_explicit_bytes[1]);
 }

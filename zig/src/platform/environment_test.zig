@@ -17,7 +17,7 @@ const Env = struct {
 test "environment: every strict reader refuses bad text before opening a model, naming value and accepted forms" {
     for (e.rules) |r| {
         try t.expectEqual(@as(?u64, null), try e.parse(r.name, null));
-        const bad: []const []const u8 = if (r.kind == .path) &.{ "key\nfile", "key\x1b[2Kfile", "\x7f" } else if (r.kind == .names) &.{ "a,b,c", ",", "1\nwrong" } else if (e.isReal(r.kind)) &.{ "typo", "nan", "-inf", "1\nwrong" } else &.{ "typo", "-1", "18446744073709551616", "1\nwrong" };
+        const bad: []const []const u8 = if (r.kind == .path) &.{ "key\nfile", "key\x1b[2Kfile", "\x7f" } else if (r.kind == .names) &.{ "a,b,c,d,e", ",", "1\nwrong" } else if (e.isReal(r.kind)) &.{ "typo", "nan", "-inf", "1\nwrong" } else &.{ "typo", "-1", "18446744073709551616", "1\nwrong" };
         for (bad) |raw| {
             try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
             const why = (try e.refusal(a, Env{ .name = r.name, .raw = raw }, all)).?;
@@ -138,6 +138,15 @@ const valid = [_]Case{
     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
+    .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_COPY_BURST", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_COPY_BURST", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_COPY_BURST_MAX", .raw = "32", .n = 32 },
+    .{ .name = "TF_INKLING2_COPY_BURST_MAX", .raw = "256", .n = 256 },
+    .{ .name = "TF_INKLING2_COPY_MATCH", .raw = "24", .n = 24 },
+    .{ .name = "TF_INKLING2_PREEXP_SLAB", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_PREEXP_SLAB", .raw = "1", .n = 1 },
     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
@@ -147,6 +156,8 @@ const valid = [_]Case{
     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "1", .n = 1 },
     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+    .{ .name = "TF_ROCE_RSAG", .raw = "0", .n = 0 },
+    .{ .name = "TF_ROCE_RSAG", .raw = "1", .n = 1 },
     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "0", .n = 0 },
@@ -282,6 +293,16 @@ const valid = [_]Case{
     .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },
     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = " 600000 ", .n = 600000 },
     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_PREFILL_MANY", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_PREFILL_MANY", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "auto", .n = 0 },
+    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "AUTO", .n = 0 },
+    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "0", .n = 1 },
+    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "1", .n = 2 },
+    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "off", .n = 3 },
+    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "on", .n = 4 },
+    .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .raw = "2048", .n = 2048 },
+    .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .raw = "64", .n = 64 },
 };
 
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
@@ -336,7 +357,7 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
         .{ "TF_MINIMAX_GRAPHS", "2" },                 .{ "TF_MINIMAX_GRAPHS", "on" },
         .{ "TF_MTP_TREES", "yes" },                    .{ "TF_MTP_BATCH", "off" },
         .{ "TF_QWEN_POOL_LOG", "true" },               .{ "TF_COST_KEY_TRACE", "on" },
-        .{ "TF_COST_KEY_TRACE", "on" },                .{ "TF_ROCE_HCA", "rocep1s0f0,roceP2p1s0f0,rocep1s0f1" },
+        .{ "TF_COST_KEY_TRACE", "on" },                .{ "TF_ROCE_HCA", "a,b,c,d,e" },
         .{ "GLM_POOL_TOKENS", "0" },                   .{ "GLM_POOL_TOKENS", "1023" },
         .{ "GLM_POOL_TOKENS", "4294967232" },          .{ "GLM_POOL_TOKENS", "2k" },
         .{ "GLM_POOL_TOKENS", "+2000000" },            .{ "GLM_POOL_TOKENS", "-1" },

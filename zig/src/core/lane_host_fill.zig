@@ -217,7 +217,11 @@ fn fillAt(h: *LaneHost, at: usize) void {
     job.fill_began = true;
     load.calling(h, job);
     const cap = capRows(h, remaining(h, job)); // the engine's default caps only past the threshold rows
-    const done = h.core.fillStreamCommitted(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap) catch |e| {
+    const piggy = h.core.canPiggyback() and runnable(h) > 0 and !job.request.promptOnly() and job.request.images.len == 0;
+    const done = (if (piggy)
+        h.core.fillStepWithDecode(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap)
+    else
+        h.core.fillStreamCommitted(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap)) catch |e| {
         if (h.trace != null) line.failed(job.stream.fill_at.load(.monotonic));
         _ = switch (e) {
             error.Cancelled => h.cancel(job),
@@ -227,6 +231,7 @@ fn fillAt(h: *LaneHost, at: usize) void {
             },
             else => ends.dropFailed(h, job, e),
         };
+        if (piggy) ends.deliverPending(h);
         return;
     };
     // a backend restores a kept state in its pass's first call: the store gets it back now, not at the pass's end
@@ -234,14 +239,18 @@ fn fillAt(h: *LaneHost, at: usize) void {
     load.progress(h, job);
     @import("lane_host_status.zig").publish(h); // a reader sees the rows this chunk added
     if (h.trace != null) line.rows_to = if (done) job.stream.prompt_len else job.stream.fill_at.load(.monotonic);
-    if (!done) return;
-    _ = h.filling.orderedRemove(at);
+    if (!done) {
+        if (piggy) ends.deliverPending(h);
+        return;
+    }
+    unfill(h, job);
     h.prefilled(job, job.began);
     if (job.request.promptOnly()) {
         _ = @import("lane_prompt_only.zig").complete(h, job, if (h.trace != null) &line.ok else null);
         return;
     }
     _ = h.deliver(job);
+    if (piggy) ends.deliverPending(h);
 }
 
 pub const restoreSettled = @import("lane_job.zig").restoreSettled;

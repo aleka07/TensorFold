@@ -329,6 +329,14 @@ pub const Store = struct {
 
     /// `lookupUser`; with `disk` false only RAM states (a retry after a refusal must not recall the refused one).
     fn lookupUserAt(s: *Store, a: Allocator, prompt: []const u32, born: u32, history_len: u32, rewind_len: u32, user_end: u32, shared: []const u32, starts: []const u32, spans: []const modes.Span, disk: bool) !Lookup {
+        const prev_resume_carry = s.resume_carry;
+        const prev_active_rewind_at = s.active_rewind_at;
+        const prev_active_rewind_key = s.active_rewind_key;
+        errdefer {
+            s.resume_carry = prev_resume_carry;
+            s.active_rewind_at = prev_active_rewind_at;
+            s.active_rewind_key = prev_active_rewind_key;
+        }
         s.resume_carry = .{};
         s.collectExpired();
         const endpoint = if (s.rules.planned) s.startAt(starts, history_len) else history_len;
@@ -341,19 +349,11 @@ pub const Store = struct {
             s.active_rewind_at = at; // a state kept under min_gap before it is the rewind state: no new copy
         };
         s.active_rewind_key = if (s.active_rewind_at > 0) sharedKey(prompt[0 .. s.active_rewind_at + s.rules.lookahead]) else 0;
-        for (s.entries.items) |kept| if (s.active_rewind_at > 0 and kept.salt == s.salt and kept.at == s.active_rewind_at and kept.tokens.len <= prompt.len and
-            std.mem.eql(u32, kept.tokens, prompt[0..kept.tokens.len]) and modes.equal(kept.decode_spans, spans, kept.at) and images.matches(s, kept))
-        {
-            kept.rewind = true;
-        };
         const e = if (disk)
             rows.read.recall(s, prompt, born, starts, spans, s.recall(prompt, born, starts, spans, s.find(prompt, starts, spans)))
         else
             s.find(prompt, starts, spans);
-        @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
-        if (e == null) s.counts.misses += 1;
         const miss = @import("prompt_cache_miss.zig").derive(s, prompt, starts, spans, e);
-        if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;
         const from = if (e) |x| x.at else 0;
         const ordinary = if (s.active_rewind_at == 0)
             try s.fitting(a, try s.marksRewind(a, prompt, from, history_len, 0, shared, starts, spans, if (e) |x| x.last else &.{}))
@@ -368,16 +368,35 @@ pub const Store = struct {
             a.free(marks_);
             return err;
         };
-        for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
-            const at = if (s.rules.planned) s.startAt(starts, w) else w;
-            for (marked) |m| if (m == at or (m < at and !s.rules.planned and prompt.len < s.rules.min_prompt)) s.noteShared(prompt[0 .. m + s.rules.lookahead]);
-        }
         var primary = @import("prompt_cache_reserve.zig").endpointFor(s, prompt, from, history_len, starts, spans);
         if (history_len == 0 and primary == 0) for (marked) |at| {
             if (at != s.active_rewind_at) primary = @max(primary, at);
         };
+        // Stage rewind flags and reserve/fitting before committing counters so OOM leaves store state consistent.
+        var rewind_marked: ?*Entry = null;
+        var rewind_prev: bool = false;
+        errdefer if (rewind_marked) |kept| {
+            kept.rewind = rewind_prev;
+        };
+        for (s.entries.items) |kept| if (s.active_rewind_at > 0 and kept.salt == s.salt and kept.at == s.active_rewind_at and kept.tokens.len <= prompt.len and
+            std.mem.eql(u32, kept.tokens, prompt[0..kept.tokens.len]) and modes.equal(kept.decode_spans, spans, kept.at) and images.matches(s, kept))
+        {
+            if (rewind_marked == null) {
+                rewind_marked = kept;
+                rewind_prev = kept.rewind;
+            }
+            kept.rewind = true;
+            break;
+        };
         s.reserve(prompt, born, e, marked, spans, primary);
         const fitted = try @import("prompt_cache_reserve.zig").fitting(s, a, prompt, marked, spans, e, born, primary);
+        @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
+        if (e == null) s.counts.misses += 1;
+        if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;
+        for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
+            const at = if (s.rules.planned) s.startAt(starts, w) else w;
+            for (fitted) |m| if (m == at or (m < at and !s.rules.planned and prompt.len < s.rules.min_prompt)) s.noteShared(prompt[0 .. m + s.rules.lookahead]);
+        }
         if (e) |entry| entry.borrowers += 1;
         return .{ .entry = e, .marks = fitted, .miss = miss };
     }
@@ -439,6 +458,7 @@ pub const Store = struct {
         const short = !s.rules.planned and prompt.len < s.rules.min_prompt; // the history's mark only, where the pass cuts a chunk anyway
         if (short and s.rules.chunk == 0) return &.{};
         var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(a);
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         // a warm pass (its history the whole prompt) keeps where a state can be keyed, its lookahead before the end

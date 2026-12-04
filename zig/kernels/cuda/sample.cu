@@ -592,3 +592,721 @@ extern "C" __global__ void __launch_bounds__(256) tf_grammar_mask(__nv_bfloat16*
 }
 #include "sample_penalties.cuh"
 #include "sample_slices.cuh"
+
+// TF_INKLING2_SHARD_SAMPLE (Wave 5 D3): TP-sharded unfiltered keyed Gumbel-max race directly over fp32 logits
+// (rounded to bf16 identically to tf_ink2_tobf), writing 16-byte ShardWinner{score, key, global_id, 0} per row.
+// Reduces RoCE gather payload from 201 KB/row to 16 B/row (6.43 MB -> 512 B at 32 rows), bit-exact vs tf_draw_rows.
+struct ShardWinner {
+    float score;
+    unsigned key;
+    unsigned id;
+    unsigned pad;
+};
+
+extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_race(
+    const float* __restrict__ L, unsigned stride, unsigned n_real, unsigned col_lo,
+    const tf_sample::Rule* __restrict__ rules, const int* __restrict__ metas, int own_rule,
+    ShardWinner* __restrict__ out) {
+    using namespace tf_sample;
+    __shared__ float fsh[NSG];
+    __shared__ unsigned ush[NSG], ush2[NSG];
+    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+    const unsigned row = blockIdx.x;
+    const Rule rl = rules[own_rule ? row : 0u];
+    const unsigned position = static_cast<unsigned>(metas[own_rule ? row : 0u] + static_cast<int>(own_rule ? 0u : row) + 1);
+    const float* L_row = L + static_cast<size_t>(row) * stride;
+
+    float lm = -INFINITY;
+    for (unsigned i = t; i < n_real; i += TG) {
+        const float v = __bfloat162float(__float2bfloat16_rn(L_row[i])) * rl.inv_t;
+        lm = fmaxf(lm, v);
+    }
+    lm = warp_max(lm);
+    if (lane == 0) fsh[sg] = lm;
+    __syncthreads();
+    float m = -INFINITY;
+    for (unsigned g = 0; g < NSG; ++g) m = fmaxf(m, fsh[g]);
+    __syncthreads();
+
+    const float lo = m - NEVER;
+    float bs = -INFINITY;
+    unsigned bk = 0u, bi = 0xFFFFFFFFu;
+    for (unsigned i = t; i < n_real; i += TG) {
+        const float v = __bfloat162float(__float2bfloat16_rn(L_row[i])) * rl.inv_t;
+        if (!(v >= lo)) continue;
+        const unsigned k = key(v);
+        const unsigned gid = col_lo + i;
+        const float score = v - logf(-logf(race_uniform(rl.seed, position, gid)));
+        if (beats(score, k, gid, bs, bk, bi)) {
+            bs = score;
+            bk = k;
+            bi = gid;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float os = __shfl_xor_sync(FULL, bs, off);
+        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
+        if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
+    }
+    __syncthreads();
+    if (lane == 0) { fsh[sg] = bs; ush[sg] = bk; ush2[sg] = bi; }
+    __syncthreads();
+    if (t == 0) {
+        for (unsigned g = 0; g < NSG; ++g) {
+            if (beats(fsh[g], ush[g], ush2[g], bs, bk, bi)) {
+                bs = fsh[g]; bk = ush[g]; bi = ush2[g];
+            }
+        }
+        out[row] = ShardWinner{bs, bk, bi, 0u};
+    }
+}
+
+// Lever #1: Distributed exact top-K (1 <= top_k <= 64) and adaptive filtered (top_k == 0 with top_p/min_p)
+// TP-sharded sampling directly over fp32 logits (rounded to bf16 identically to tf_ink2_tobf).
+// Reduces RoCE gather from 402,048 B/row to K*8 B/row/rank (160 B/row/rank for K=20: 628x TP4, 1256x TP2),
+// bit-exact vs tf_draw / tf_draw_rows.
+namespace tf_sample {
+
+constexpr unsigned SHARD_TOPK_MAX = 64u;
+
+struct ShardCand {
+    unsigned key;
+    unsigned id;
+};
+
+struct ShardAdaptiveRow {
+    float local_max;
+    float local_z;
+    float win_score;
+    unsigned win_key;
+    unsigned win_id;
+    unsigned valid_count;
+    unsigned pad0;
+    unsigned pad1;
+    ShardCand cands[SHARD_TOPK_MAX];
+};
+static_assert(sizeof(ShardCand) == 8, "ShardCand size");
+static_assert(sizeof(ShardAdaptiveRow) == 544, "ShardAdaptiveRow size");
+
+__device__ __forceinline__ float shard_v(const float* __restrict__ L_row, unsigned i, float inv_t) {
+    return __bfloat162float(__float2bfloat16_rn(L_row[i])) * inv_t;
+}
+
+__device__ __forceinline__ bool shard_is_unfiltered(const Rule& rl) {
+    return rl.top_k == 0u && (rl.top_p <= 0.0f || rl.top_p >= 1.0f) && rl.min_log <= -1.0e20f;
+}
+
+__device__ __forceinline__ void bitonic_sort_cands(Shared& s, unsigned sort_n, unsigned t) {
+    for (unsigned k = 2u; k <= sort_n; k <<= 1) {
+        for (unsigned j = k >> 1; j > 0u; j >>= 1) {
+            const unsigned p = t ^ j;
+            if (p > t && p < sort_n) {
+                const unsigned ka = s.ck[t], kb = s.ck[p], ia = s.ci[t], ib = s.ci[p];
+                const bool a_first = ka > kb || (ka == kb && ia < ib);
+                if (a_first != ((t & k) == 0u)) {
+                    s.ck[t] = kb;
+                    s.ck[p] = ka;
+                    s.ci[t] = ib;
+                    s.ci[p] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ Top shard_top_keys(const float* __restrict__ L_row, unsigned n_real, float inv_t, unsigned want, Shared& s) {
+    const unsigned t = threadIdx.x;
+    unsigned prefix = 0u, pmask = 0u, need = want, above = 0u, ties = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256u) s.hist[t] = 0u;
+        __syncthreads();
+        for (unsigned i = t; i < n_real; i += TG) {
+            const float v = shard_v(L_row, i, inv_t);
+            if (isnan(v)) continue;
+            const unsigned k = key(v);
+            if ((k & pmask) == prefix) atomicAdd(&s.hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (t == 0u) {
+            unsigned cum = 0u;
+            int b = 255;
+            for (; b > 0; b--) {
+                const unsigned c = s.hist[b];
+                if (cum + c >= need) break;
+                cum += c;
+            }
+            s.st[0] = static_cast<unsigned>(b);
+            s.st[1] = cum;
+            s.st[2] = s.hist[b];
+        }
+        __syncthreads();
+        prefix |= s.st[0] << shift;
+        pmask |= 255u << shift;
+        above += s.st[1];
+        need -= s.st[1];
+        ties = s.st[2];
+        __syncthreads();
+    }
+    unsigned idcut = 0xFFFFFFFFu;
+    if (ties > need) {
+        unsigned ipre = 0u, imask = 0u, ineed = need;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (t < 256u) s.hist[t] = 0u;
+            __syncthreads();
+            for (unsigned i = t; i < n_real; i += TG) {
+                const float v = shard_v(L_row, i, inv_t);
+                if (isnan(v)) continue;
+                if (key(v) == prefix && (i & imask) == ipre) atomicAdd(&s.hist[(i >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (t == 0u) {
+                unsigned cum = 0u;
+                unsigned b = 0u;
+                for (; b < 255u; b++) {
+                    const unsigned c = s.hist[b];
+                    if (cum + c >= ineed) break;
+                    cum += c;
+                }
+                s.st[0] = b;
+                s.st[1] = cum;
+            }
+            __syncthreads();
+            ipre |= s.st[0] << shift;
+            imask |= 255u << shift;
+            ineed -= s.st[1];
+            __syncthreads();
+        }
+        idcut = ipre;
+    }
+    return Top{prefix, above, need, idcut};
+}
+
+// Extract exact local top-`want` (want <= 64) sorted by (key desc, id asc) into s.ck[0..n-1] / s.ci[0..n-1]
+// (local ids in [0, n_real)); when out_hdr != nullptr, also writes local_max, local_z, valid_count into out_hdr.
+__device__ unsigned shard_extract_topk(const float* __restrict__ L_row, unsigned n_real, float inv_t, unsigned req_k,
+                                       bool need_z, ShardAdaptiveRow* __restrict__ out_hdr, Shared& s) {
+    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+    float lm = -INFINITY;
+    unsigned lcnt = 0u;
+    for (unsigned i = t; i < n_real; i += TG) {
+        const float v = shard_v(L_row, i, inv_t);
+        if (!isnan(v)) {
+            lm = fmaxf(lm, v);
+            lcnt++;
+        }
+    }
+    lm = warp_max(lm);
+    const unsigned wcnt_p1 = warp_sum_u(lcnt);
+    if (lane == 0u) {
+        s.fsh[sg] = lm;
+        s.ush[sg] = wcnt_p1;
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    unsigned valid_count = 0u;
+    for (unsigned g = 0u; g < NSG; g++) {
+        m = fmaxf(m, s.fsh[g]);
+        valid_count += s.ush[g];
+    }
+    __syncthreads();
+    if (out_hdr && t == 0u) {
+        out_hdr->local_max = m;
+        out_hdr->local_z = 0.0f;
+        out_hdr->win_score = -INFINITY;
+        out_hdr->win_key = 0u;
+        out_hdr->win_id = 0xFFFFFFFFu;
+        out_hdr->valid_count = valid_count;
+        out_hdr->pad0 = 0u;
+        out_hdr->pad1 = 0u;
+    }
+
+    if (valid_count == 0u || req_k == 0u) {
+        return 0u;
+    }
+
+    const unsigned want = min(req_k, valid_count);
+    const bool finite_m = isfinite(m);
+    float ls = 0.0f;
+    unsigned near0 = 0u, near1 = 0u, near2 = 0u;
+
+    if (valid_count > want || need_z) {
+        for (unsigned i = t; i < n_real; i += TG) {
+            const float v = shard_v(L_row, i, inv_t);
+            if (isnan(v)) continue;
+            if (finite_m) {
+                const float dm = v - m;
+                if (need_z) ls += expf(dm);
+                if (valid_count > want) {
+                    if (dm >= -2.0f) near0++;
+                    if (dm >= -8.0f) near1++;
+                    if (dm >= -20.0f) near2++;
+                }
+            }
+        }
+        if (need_z && finite_m) {
+            ls = warp_sum(ls);
+            if (lane == 0u) s.fsh[sg] = ls;
+            __syncthreads();
+            if (out_hdr && t == 0u) {
+                float z = 0.0f;
+                for (unsigned g = 0u; g < NSG; g++) z += s.fsh[g];
+                out_hdr->local_z = z;
+            }
+            __syncthreads();
+        }
+    }
+
+    s.ck[t] = 0u;
+    s.ci[t] = 0xFFFFFFFFu;
+    __syncthreads();
+
+    unsigned n_cand = 0u;
+    unsigned sort_n = 32u;
+
+    if (valid_count <= want) {
+        const unsigned before_in_warp = warp_prefix_exclusive(lcnt, lane);
+        const unsigned wc = warp_sum_u(lcnt);
+        if (lane == 0u) s.ush[sg] = wc;
+        __syncthreads();
+        unsigned off = before_in_warp;
+        for (unsigned g = 0u; g < sg; g++) off += s.ush[g];
+        __syncthreads();
+        unsigned at = off;
+        for (unsigned i = t; i < n_real; i += TG) {
+            const float v = shard_v(L_row, i, inv_t);
+            if (!isnan(v)) {
+                s.ck[at] = key(v);
+                s.ci[at] = i;
+                at++;
+            }
+        }
+        n_cand = valid_count;
+        while (sort_n < n_cand) sort_n <<= 1;
+    } else {
+        int window = -1;
+        unsigned offset = 0u, n_near = 0u;
+        if (finite_m) {
+#pragma unroll 1
+            for (int w = 0; w < 3; w++) {
+                const unsigned nc_w = (w == 0) ? near0 : ((w == 1) ? near1 : near2);
+                const unsigned before_in_warp = warp_prefix_exclusive(nc_w, lane);
+                const unsigned wc = warp_sum_u(nc_w);
+                if (lane == 0u) s.ush[sg] = wc;
+                __syncthreads();
+                unsigned off = before_in_warp, count = 0u;
+                for (unsigned g = 0u; g < NSG; g++) {
+                    if (g < sg) off += s.ush[g];
+                    count += s.ush[g];
+                }
+                __syncthreads();
+                if (window < 0 && count >= want && count <= C) {
+                    window = w;
+                    offset = off;
+                    n_near = count;
+                }
+            }
+        }
+        if (window >= 0) {
+            const float floor_v = m - ((window == 0) ? 2.0f : ((window == 1) ? 8.0f : 20.0f));
+            unsigned at = offset;
+            for (unsigned i = t; i < n_real; i += TG) {
+                const float v = shard_v(L_row, i, inv_t);
+                if (!isnan(v) && v >= floor_v) {
+                    s.ck[at] = key(v);
+                    s.ci[at] = i;
+                    at++;
+                }
+            }
+            n_cand = n_near;
+            while (sort_n < n_near) sort_n <<= 1;
+        } else {
+            const Top top = shard_top_keys(L_row, n_real, inv_t, want, s);
+            if (t == 0u) {
+                s.fill[0] = 0u;
+                s.fill[1] = 0u;
+            }
+            __syncthreads();
+            for (unsigned i = t; i < n_real; i += TG) {
+                const float v = shard_v(L_row, i, inv_t);
+                if (isnan(v)) continue;
+                const unsigned k = key(v);
+                if (k > top.key) {
+                    const unsigned at = atomicAdd(&s.fill[0], 1u);
+                    s.ck[at] = k;
+                    s.ci[at] = i;
+                } else if (k == top.key && i <= top.idcut) {
+                    const unsigned at = top.above + atomicAdd(&s.fill[1], 1u);
+                    s.ck[at] = k;
+                    s.ci[at] = i;
+                }
+            }
+            n_cand = top.above + top.need;
+            while (sort_n < want) sort_n <<= 1;
+        }
+    }
+    __syncthreads();
+    bitonic_sort_cands(s, sort_n, t);
+    return min(n_cand, want);
+}
+
+// Race over kept sorted candidates s.ck[0..keep-1], s.ci[0..keep-1] using exact uniform (PLAIN_U=true, matching pick())
+// or race_uniform (PLAIN_U=false, matching sample_full()).
+template <bool PLAIN_U>
+__device__ void shard_race_kept(const Rule& rl, unsigned position, unsigned keep, unsigned* TOK, Shared& s) {
+    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+    float score = -INFINITY;
+    unsigned best = 0xFFFFFFFFu;
+    if (t < keep) {
+        const unsigned gid = s.ci[t];
+        const float u = PLAIN_U ? uniform(rl.seed, position, gid) : race_uniform(rl.seed, position, gid);
+        score = val(s.ck[t]) - logf(-logf(u));
+        best = t;
+    }
+    const float sm = warp_max(score);
+    const unsigned pk = warp_min_u(score == sm ? best : 0xFFFFFFFFu);
+    __syncthreads();
+    if (lane == 0u) {
+        s.fsh[sg] = sm;
+        s.ush[sg] = pk;
+    }
+    __syncthreads();
+    if (t == 0u) {
+        float bs = -INFINITY;
+        unsigned bj = 0xFFFFFFFFu;
+        for (unsigned g = 0u; g < NSG; g++) {
+            if (s.fsh[g] > bs || (s.fsh[g] == bs && s.ush[g] < bj)) {
+                bs = s.fsh[g];
+                bj = s.ush[g];
+            }
+        }
+        *TOK = bj < keep ? s.ci[bj] : s.ci[0];
+    }
+}
+
+}  // namespace tf_sample
+
+// Stage 1 (exact distributed top_k <= 64): extract this rank's local top-K sorted pairs into out[row * slot_k + j].
+extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_topk_local(
+    const float* __restrict__ L, unsigned stride, unsigned n_real, unsigned col_lo,
+    const tf_sample::Rule* __restrict__ rules, int own_rule, unsigned slot_k,
+    tf_sample::ShardCand* __restrict__ out) {
+    using namespace tf_sample;
+    __shared__ Shared s;
+    const unsigned t = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const Rule rl = rules[own_rule ? row : 0u];
+    const float* L_row = L + static_cast<size_t>(row) * stride;
+    const unsigned req_k = min(rl.top_k, slot_k);
+    const unsigned got = shard_extract_topk(L_row, n_real, rl.inv_t, req_k, false, nullptr, s);
+    ShardCand* dst = out + static_cast<size_t>(row) * slot_k;
+    if (t < slot_k) {
+        if (t < got) dst[t] = ShardCand{s.ck[t], col_lo + s.ci[t]};
+        else dst[t] = ShardCand{0u, 0xFFFFFFFFu};
+    }
+}
+
+// Stage 2 (exact distributed top_k <= 64): merge world * slot_k gathered candidates, apply exact norm/top_p/min_p
+// and keyed Gumbel-max race identically to sample.cu's pick().
+extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_topk_merge(
+    const tf_sample::ShardCand* __restrict__ all, unsigned world, unsigned rows, unsigned slot_k,
+    const tf_sample::Rule* __restrict__ rules, const int* __restrict__ metas, int own_rule,
+    unsigned* __restrict__ TOK) {
+    using namespace tf_sample;
+    __shared__ Shared s;
+    const unsigned t = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const Rule rl = rules[own_rule ? row : 0u];
+    const unsigned position = static_cast<unsigned>(metas[own_rule ? row : 0u] + static_cast<int>(own_rule ? 0u : row) + 1);
+    const unsigned total = world * slot_k;
+    if (t < total) {
+        const unsigned q = t / slot_k;
+        const unsigned j = t % slot_k;
+        const ShardCand c = all[(static_cast<size_t>(q) * rows + row) * slot_k + j];
+        s.ck[t] = c.key;
+        s.ci[t] = c.id;
+    } else {
+        s.ck[t] = 0u;
+        s.ci[t] = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    unsigned sort_n = 32u;
+    while (sort_n < total) sort_n <<= 1;
+    bitonic_sort_cands(s, sort_n, t);
+
+    if (t == 0u) {
+        const unsigned cap = min(rl.top_k, total);
+        unsigned n = 0u;
+        while (n < cap && s.ci[n] != 0xFFFFFFFFu) n++;
+        unsigned keep = n;
+        if (n > 0u) {
+            const float m = val(s.ck[0]);
+            float norm = 0.0f;
+            for (unsigned j = 0u; j < n; j++) norm += expf(val(s.ck[j]) - m);
+            if (rl.top_p > 0.0f && rl.top_p < 1.0f) {
+                float cum = 0.0f;
+                for (unsigned j = 0u; j < n; j++) {
+                    cum += expf(val(s.ck[j]) - m) / norm;
+                    if (cum >= rl.top_p) {
+                        keep = j + 1u;
+                        break;
+                    }
+                }
+            }
+            if (rl.min_log > -INFINITY) {
+                const float floor_p = m + rl.min_log;
+                unsigned j = 0u;
+                while (j < keep && val(s.ck[j]) >= floor_p) j++;
+                keep = j > 0u ? j : 1u;
+            }
+        }
+        s.st[0] = keep;
+    }
+    __syncthreads();
+    const unsigned keep = s.st[0];
+    if (keep == 0u) {
+        if (t == 0u) TOK[row] = 0u;
+        return;
+    }
+    shard_race_kept<true>(rl, position, keep, TOK + row, s);
+}
+
+// Stage 1 (adaptive filtered: top_k == 0 with top_p/min_p, or mixed batch with top_k <= 64 / unfiltered):
+// extracts local_max, local_z, valid_count, unfiltered ShardWinner (when needed), and exact local top-64.
+extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_adapt_local(
+    const float* __restrict__ L, unsigned stride, unsigned n_real, unsigned col_lo,
+    const tf_sample::Rule* __restrict__ rules, const int* __restrict__ metas, int own_rule,
+    tf_sample::ShardAdaptiveRow* __restrict__ out) {
+    using namespace tf_sample;
+    __shared__ Shared s;
+    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+    const unsigned row = blockIdx.x;
+    const Rule rl = rules[own_rule ? row : 0u];
+    const float* L_row = L + static_cast<size_t>(row) * stride;
+
+    if (shard_is_unfiltered(rl)) {
+        const unsigned position = static_cast<unsigned>(metas[own_rule ? row : 0u] + static_cast<int>(own_rule ? 0u : row) + 1);
+        float lm = -INFINITY;
+        for (unsigned i = t; i < n_real; i += TG) {
+            const float v = shard_v(L_row, i, rl.inv_t);
+            lm = fmaxf(lm, v);
+        }
+        lm = warp_max(lm);
+        if (lane == 0u) s.fsh[sg] = lm;
+        __syncthreads();
+        float m = -INFINITY;
+        for (unsigned g = 0u; g < NSG; g++) m = fmaxf(m, s.fsh[g]);
+        __syncthreads();
+        const float lo = m - NEVER;
+        float bs = -INFINITY;
+        unsigned bk = 0u, bi = 0xFFFFFFFFu;
+        for (unsigned i = t; i < n_real; i += TG) {
+            const float v = shard_v(L_row, i, rl.inv_t);
+            if (!(v >= lo)) continue;
+            const unsigned k = key(v);
+            const unsigned gid = col_lo + i;
+            const float score = v - logf(-logf(race_uniform(rl.seed, position, gid)));
+            if (beats(score, k, gid, bs, bk, bi)) {
+                bs = score;
+                bk = k;
+                bi = gid;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float os = __shfl_xor_sync(FULL, bs, off);
+            const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
+            if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
+        }
+        __syncthreads();
+        if (lane == 0u) { s.fsh[sg] = bs; s.ush[sg] = bk; s.ush2[sg] = bi; }
+        __syncthreads();
+        ShardAdaptiveRow* dst = out + row;
+        if (t == 0u) {
+            for (unsigned g = 0u; g < NSG; g++) {
+                if (beats(s.fsh[g], s.ush[g], s.ush2[g], bs, bk, bi)) {
+                    bs = s.fsh[g]; bk = s.ush[g]; bi = s.ush2[g];
+                }
+            }
+            dst->local_max = m;
+            dst->local_z = 0.0f;
+            dst->win_score = bs;
+            dst->win_key = bk;
+            dst->win_id = bi;
+            dst->valid_count = n_real;
+            dst->pad0 = 0u;
+            dst->pad1 = 0u;
+        }
+        if (t < SHARD_TOPK_MAX) dst->cands[t] = ShardCand{0u, 0xFFFFFFFFu};
+        return;
+    }
+
+    const bool need_z = (rl.top_k == 0u);
+    const unsigned req_k = (rl.top_k > 0u && rl.top_k <= SHARD_TOPK_MAX) ? rl.top_k : SHARD_TOPK_MAX;
+    ShardAdaptiveRow* dst = out + row;
+    const unsigned got = shard_extract_topk(L_row, n_real, rl.inv_t, req_k, need_z, dst, s);
+    if (t < SHARD_TOPK_MAX) {
+        if (t < got) dst->cands[t] = ShardCand{s.ck[t], col_lo + s.ci[t]};
+        else dst->cands[t] = ShardCand{0u, 0xFFFFFFFFu};
+    }
+}
+
+// Stage 2 (adaptive filtered): merges world * 64 candidates; sets fallback[row] = 1 iff a top_k == 0 filtered row
+// needs more than 64 tokens or lands within 1e-4 of the top_p boundary (triggering lockstep gatherCols fallback).
+extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_adapt_merge(
+    const tf_sample::ShardAdaptiveRow* __restrict__ all, unsigned world, unsigned rows,
+    const tf_sample::Rule* __restrict__ rules, const int* __restrict__ metas, int own_rule,
+    unsigned* __restrict__ TOK, unsigned* __restrict__ FALLBACK) {
+    using namespace tf_sample;
+    __shared__ Shared s;
+    const unsigned t = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const Rule rl = rules[own_rule ? row : 0u];
+    const unsigned position = static_cast<unsigned>(metas[own_rule ? row : 0u] + static_cast<int>(own_rule ? 0u : row) + 1);
+
+    if (shard_is_unfiltered(rl)) {
+        if (t == 0u) {
+            float bs = -INFINITY;
+            unsigned bk = 0u, bi = 0xFFFFFFFFu;
+            for (unsigned q = 0u; q < world; q++) {
+                const ShardAdaptiveRow& r = all[static_cast<size_t>(q) * rows + row];
+                if (beats(r.win_score, r.win_key, r.win_id, bs, bk, bi)) {
+                    bs = r.win_score; bk = r.win_key; bi = r.win_id;
+                }
+            }
+            TOK[row] = bi == 0xFFFFFFFFu ? 0u : bi;
+            FALLBACK[row] = 0u;
+        }
+        return;
+    }
+
+    const unsigned total = world * SHARD_TOPK_MAX;
+    if (t < total) {
+        const unsigned q = t / SHARD_TOPK_MAX;
+        const unsigned j = t % SHARD_TOPK_MAX;
+        const ShardCand c = all[static_cast<size_t>(q) * rows + row].cands[j];
+        s.ck[t] = c.key;
+        s.ci[t] = c.id;
+    } else {
+        s.ck[t] = 0u;
+        s.ci[t] = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    unsigned sort_n = 32u;
+    while (sort_n < total) sort_n <<= 1;
+    bitonic_sort_cands(s, sort_n, t);
+
+    if (rl.top_k > 0u && rl.top_k <= SHARD_TOPK_MAX) {
+        if (t == 0u) {
+            const unsigned cap = min(rl.top_k, total);
+            unsigned n = 0u;
+            while (n < cap && s.ci[n] != 0xFFFFFFFFu) n++;
+            unsigned keep = n;
+            if (n > 0u) {
+                const float m = val(s.ck[0]);
+                float norm = 0.0f;
+                for (unsigned j = 0u; j < n; j++) norm += expf(val(s.ck[j]) - m);
+                if (rl.top_p > 0.0f && rl.top_p < 1.0f) {
+                    float cum = 0.0f;
+                    for (unsigned j = 0u; j < n; j++) {
+                        cum += expf(val(s.ck[j]) - m) / norm;
+                        if (cum >= rl.top_p) {
+                            keep = j + 1u;
+                            break;
+                        }
+                    }
+                }
+                if (rl.min_log > -INFINITY) {
+                    const float floor_p = m + rl.min_log;
+                    unsigned j = 0u;
+                    while (j < keep && val(s.ck[j]) >= floor_p) j++;
+                    keep = j > 0u ? j : 1u;
+                }
+            }
+            s.st[0] = keep;
+            FALLBACK[row] = 0u;
+        }
+        __syncthreads();
+        const unsigned keep = s.st[0];
+        if (keep == 0u) {
+            if (t == 0u) TOK[row] = 0u;
+            return;
+        }
+        shard_race_kept<true>(rl, position, keep, TOK + row, s);
+        return;
+    }
+
+    // rl.top_k == 0 && (top_p < 1.0 || min_p > 0.0): exact adaptive top-64 check matching sample_full().
+    if (t == 0u) {
+        unsigned n = 0u;
+        const unsigned cap = min(SHARD_TOPK_MAX, total);
+        while (n < cap && s.ci[n] != 0xFFFFFFFFu) n++;
+        unsigned total_valid = 0u;
+        float m = -INFINITY;
+        for (unsigned q = 0u; q < world; q++) {
+            const ShardAdaptiveRow& r = all[static_cast<size_t>(q) * rows + row];
+            total_valid += r.valid_count;
+            m = fmaxf(m, r.local_max);
+        }
+        if (n == 0u || !isfinite(m)) {
+            s.st[0] = 0u;
+            s.st[1] = 1u; // fallback on degenerate non-finite row
+        } else {
+            double z_d = 0.0;
+            for (unsigned q = 0u; q < world; q++) {
+                const ShardAdaptiveRow& r = all[static_cast<size_t>(q) * rows + row];
+                if (isfinite(r.local_max) && r.local_z > 0.0f) {
+                    z_d += static_cast<double>(r.local_z) * exp(static_cast<double>(r.local_max) - static_cast<double>(m));
+                }
+            }
+            const float norm = static_cast<float>(z_d);
+            const float lo = fmaxf(m + rl.min_log, m - NEVER);
+            const bool has_top_p = (rl.top_p > 0.0f && rl.top_p < 1.0f);
+            bool need_fb = !(norm > 0.0f && isfinite(norm));
+            unsigned keep = n;
+            if (!need_fb && has_top_p) {
+                float cum = 0.0f;
+                bool found = false;
+                for (unsigned j = 0u; j < n; j++) {
+                    const float next = cum + expf(val(s.ck[j]) - m) / norm;
+                    if (next >= rl.top_p) {
+                        // Guard against tiny float32 sum-order differences between shard Z and full-row group_sum
+                        if (world > 1u && (cum > rl.top_p - 1.0e-4f || next < rl.top_p + 1.0e-4f)) {
+                            need_fb = true;
+                        } else {
+                            keep = j + 1u;
+                            found = true;
+                        }
+                        break;
+                    }
+                    cum = next;
+                }
+                if (!need_fb && !found) {
+                    if (total_valid <= SHARD_TOPK_MAX) keep = n;
+                    else need_fb = true;
+                }
+            } else if (!need_fb) {
+                // min_p only (no top_p cut): exact iff no unseen token can reach >= lo
+                if (total_valid > SHARD_TOPK_MAX && val(s.ck[SHARD_TOPK_MAX - 1u]) >= lo) {
+                    need_fb = true;
+                }
+            }
+            if (!need_fb) {
+                unsigned j = 0u;
+                while (j < keep && val(s.ck[j]) >= lo) j++;
+                if (j == 0u) need_fb = true;
+                else keep = j;
+            }
+            s.st[0] = need_fb ? 0u : keep;
+            s.st[1] = need_fb ? 1u : 0u;
+        }
+        FALLBACK[row] = s.st[1];
+    }
+    __syncthreads();
+    if (s.st[1] != 0u) {
+        if (t == 0u) TOK[row] = 0u;
+        return;
+    }
+    shard_race_kept<false>(rl, position, s.st[0], TOK + row, s);
+}

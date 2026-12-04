@@ -6,6 +6,7 @@ const core = @import("core");
 
 pub const Format = enum(i32) { nvfp4 = 0, mxfp8 = 1 };
 pub const max_slots = 32;
+pub const max_prompt_rows = 16384;
 const max_experts = 512;
 
 pub const Projection = struct {
@@ -46,12 +47,65 @@ pub const Kernels = struct {
     prompt: cuda.Function,
     act: cuda.Function,
     combine: cuda.Function,
+    combine_f32: cuda.Function,
+    combine_bf16_vec8: cuda.Function,
+    // Blackwell sm_121a fused NVFP4 & MXFP8 decode / verify kernels (Patch 0087 + Wave 2A)
+    fast_sm121: bool = false,
+    w13_act_r1: cuda.Function,
+    w2_comb_r1: cuda.Function,
+    w2_comb_r1_k576: cuda.Function,
+    w13_act_grp: cuda.Function,
+    w2_grp: cuda.Function,
+    w2_grp_k576: cuda.Function,
+    mxfp8_w13_act_r1: cuda.Function,
+    mxfp8_w2_comb_r1: cuda.Function,
+    mxfp8_w2_comb_r1_k576: cuda.Function,
+    mxfp8_w13_act_grp: cuda.Function,
+    mxfp8_w2_grp: cuda.Function,
+    mxfp8_w2_grp_k576: cuda.Function,
+    // Lossless BF16-activation NVFP4 BM=64/128 decode-verify kernels (rows > 32, decode; r <= 32 stays 0-ULP unchanged)
+    nvfp4_w13_bm64_act: cuda.Function,
+    nvfp4_w13_bm128_act: cuda.Function,
+    nvfp4_w2_bm64_k576: cuda.Function,
+    nvfp4_w2_bm128_k576: cuda.Function,
+    // Lossless BF16-activation MXFP8 BM=128 (<= 8192 & wide decode-verify) & persistent sub3 (> 8192 prefill) kernels
+    mxfp8_w13_bm128_act: cuda.Function,
+    mxfp8_w2_bm128_k576: cuda.Function,
+    mxfp8_w13_sub3_persist: cuda.Function,
+    mxfp8_w2_sub3_persist: cuda.Function,
     resident: usize,
+    tc: ?Tc = null, // TF_INKLING2_PREFILL_TC=1: listed prompt groups on the block-scaled FP4 mma (lossy)
+
+    /// modelopt_tc.cu: prompt inputs to NVFP4, and the NVFP4 x NVFP4 grouped projection (sm_120a / sm_121a only).
+    pub const Tc = struct {
+        mod: cuda.Module,
+        quant: cuda.Function,
+        experts: cuda.Function,
+        w13_ks8_act: cuda.Function,
+        w2_k576_oneshot: cuda.Function,
+        w13_ks8_cp_persist: cuda.Function,
+        w2_k576_persist: cuda.Function,
+    };
+
+    pub fn loadTc(k: *Kernels, d: *const cuda.Driver) !void {
+        var mod = try cuda.Module.load(d, cuda.kernels.inkling2_modelopt_tc);
+        errdefer mod.unload();
+        k.tc = .{
+            .mod = mod,
+            .quant = try mod.function("tf_ink2tc_quant"),
+            .experts = try mod.function("tf_ink2tc_experts"),
+            .w13_ks8_act = try mod.function("tf_ink2tc_w13_ks8_act"),
+            .w2_k576_oneshot = try mod.function("tf_ink2tc_w2_k576_oneshot"),
+            .w13_ks8_cp_persist = try mod.function("tf_ink2tc_w13_ks8_cp_persist"),
+            .w2_k576_persist = try mod.function("tf_ink2tc_w2_k576_persist"),
+        };
+    }
 
     pub fn load(d: *const cuda.Driver, sms: usize) !Kernels {
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_modelopt);
         errdefer mod.unload();
         const decode = try mod.function("tf_ink2moe_up");
+        const sm = d.currentCapability() catch 0;
         return .{
             .mod = mod,
             .plan = try mod.function("tf_ink2moe_plan"),
@@ -59,11 +113,35 @@ pub const Kernels = struct {
             .prompt = try mod.function("tf_ink2moe_prompt_up"),
             .act = try mod.function("tf_ink2moe_act"),
             .combine = try mod.function("tf_ink2moe_combine"),
+            .combine_f32 = try mod.function("tf_ink2moe_combine_f32"),
+            .combine_bf16_vec8 = try mod.function("tf_ink2moe_combine_bf16_vec8"),
+            .fast_sm121 = sm >= 120,
+            .w13_act_r1 = try mod.function("tf_ink2moe_nvfp4_w13_act_r1"),
+            .w2_comb_r1 = try mod.function("tf_ink2moe_nvfp4_w2_comb_r1"),
+            .w2_comb_r1_k576 = try mod.function("tf_ink2moe_nvfp4_w2_comb_r1_k576"),
+            .w13_act_grp = try mod.function("tf_ink2moe_nvfp4_w13_act_grp"),
+            .w2_grp = try mod.function("tf_ink2moe_nvfp4_w2_grp"),
+            .w2_grp_k576 = try mod.function("tf_ink2moe_nvfp4_w2_grp_k576"),
+            .mxfp8_w13_act_r1 = try mod.function("tf_ink2moe_mxfp8_w13_act_r1"),
+            .mxfp8_w2_comb_r1 = try mod.function("tf_ink2moe_mxfp8_w2_comb_r1"),
+            .mxfp8_w2_comb_r1_k576 = try mod.function("tf_ink2moe_mxfp8_w2_comb_r1_k576"),
+            .mxfp8_w13_act_grp = try mod.function("tf_ink2moe_mxfp8_w13_act_grp"),
+            .mxfp8_w2_grp = try mod.function("tf_ink2moe_mxfp8_w2_grp"),
+            .mxfp8_w2_grp_k576 = try mod.function("tf_ink2moe_mxfp8_w2_grp_k576"),
+            .nvfp4_w13_bm64_act = try mod.function("tf_ink2moe_nvfp4_w13_bm64_act"),
+            .nvfp4_w13_bm128_act = try mod.function("tf_ink2moe_nvfp4_w13_bm128_act"),
+            .nvfp4_w2_bm64_k576 = try mod.function("tf_ink2moe_nvfp4_w2_bm64_k576"),
+            .nvfp4_w2_bm128_k576 = try mod.function("tf_ink2moe_nvfp4_w2_bm128_k576"),
+            .mxfp8_w13_bm128_act = try mod.function("tf_ink2moe_mxfp8_w13_bm128_act"),
+            .mxfp8_w2_bm128_k576 = try mod.function("tf_ink2moe_mxfp8_w2_bm128_k576"),
+            .mxfp8_w13_sub3_persist = try mod.function("tf_ink2moe_mxfp8_w13_sub3_persist"),
+            .mxfp8_w2_sub3_persist = try mod.function("tf_ink2moe_mxfp8_w2_sub3_persist"),
             .resident = @max(1, try decode.occupancy(128, 0)) * sms,
         };
     }
 
     pub fn unload(k: *Kernels) void {
+        if (k.tc) |*t| t.mod.unload();
         k.mod.unload();
     }
 };
@@ -80,6 +158,13 @@ pub const Layout = struct {
     items: u64,
     item_count: u64,
     members: u64,
+    // TF_INKLING2_PREFILL_TC: the prompt rows and the activations as NVFP4 codes, e4m3 scales and amax / 2688 a row
+    xq: u64,
+    xs: u64,
+    xi: u64,
+    aq: u64,
+    as: u64,
+    ai: u64,
     bytes: usize,
 };
 
@@ -95,19 +180,29 @@ pub fn layout(base: u64, rows: usize, slots: usize, hidden: usize, intermediate:
             return r;
         }
     }.f;
-    const gate = take(&at, pairs * intermediate * 2);
-    const up = take(&at, pairs * intermediate * 2);
     const act = take(&at, pairs * intermediate * 2);
-    const down = take(&at, pairs * hidden * 2);
+    const down_bytes = pairs * hidden * 2;
+    const down = take(&at, down_bytes);
+    // gate and up are strictly dead once w2 writes down (and unused altogether by fused w13_act kernels):
+    // alias them inside down whenever down holds both aligned buffers (saves 72/144/288 MiB at 4K/8K/16K).
+    const half_gu = aligned(pairs * intermediate * 2);
+    const gate = if (down_bytes >= 2 * half_gu) down else take(&at, pairs * intermediate * 2);
+    const up = if (down_bytes >= 2 * half_gu) down + half_gu else take(&at, pairs * intermediate * 2);
     const items = take(&at, items_max * 12);
     const item_count = take(&at, 4);
     const members = take(&at, pairs * 4);
-    return .{ .gate = gate, .up = up, .act = act, .down = down, .items = items, .item_count = item_count, .members = members, .bytes = at - base };
+    const xq = take(&at, rows * hidden / 2);
+    const xs = take(&at, rows * hidden / 16);
+    const xi = take(&at, rows * 4);
+    const aq = take(&at, pairs * intermediate / 2);
+    const as = take(&at, pairs * intermediate / 16);
+    const ai = take(&at, pairs * 4);
+    return .{ .gate = gate, .up = up, .act = act, .down = down, .items = items, .item_count = item_count, .members = members, .xq = xq, .xs = xs, .xi = xi, .aq = aq, .as = as, .ai = ai, .bytes = at - base };
 }
 
 /// Gate, up, activation and per-expert outputs, plus the ascending-expert group plan.
 pub fn scratchBytes(rows: usize, slots: usize, hidden: usize, intermediate: usize) !usize {
-    if (rows == 0 or rows > 2048 or slots == 0 or slots > max_slots) return error.BadExperts;
+    if (rows == 0 or rows > max_prompt_rows or slots == 0 or slots > max_slots) return error.BadExperts;
     return layout(0, rows, slots, hidden, intermediate).bytes;
 }
 
@@ -132,7 +227,7 @@ pub fn weight(p: Projection, l: Layer, row0: i32, row_step: i32) Weight {
 }
 
 /// Output columns a decode warp of tf_ink2moe_up owns (modelopt.cu kDecodeTiles n8 tiles); the prompt kernel owns 32.
-const decode_columns: usize = 8;
+const decode_columns: usize = 16;
 
 /// `up` (decode only): w is w13 in row order, gate rows to `out` and up rows to `up`.
 fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize, x: u64, x_stride: usize, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
@@ -151,28 +246,264 @@ fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize,
     a.add(@as(i32, -1));
     if (!prompt) a.add(up);
     const bound = item_bound * nb;
-    const grid = if (prompt) (bound + 3) / 4 else @min((bound + 3) / 4, resident);
+    // every unit its own warp: a persistent grid of `resident` blocks leaves the last wave part empty
+    _ = resident;
+    const grid = (bound + 3) / 4;
     if (grid == 0) return;
     try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 }
 
-/// Run one MoE layer. `pick` is row-major int32 expert IDs; routing `weights` are fp32.
+/// Run one MoE layer. `pick` is row-major int32 expert IDs; routing `weights` are fp32. Writes bf16 `out`.
 pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
-    if (rows == 0 or rows > 2048 or slots == 0 or slots > max_slots or l.experts == 0 or l.experts > max_experts) return error.BadExperts;
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, false, false, true);
+}
+
+/// Run one prefill MoE layer (plan + w13 + act + w2) over all `rows` into `scratch.down` without running combine.
+/// Paired with `combineSliceBf16` to overlap per-slice combine with split-phase async RoCE all-reduce (0-ULP identical).
+pub fn runNoCombine(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, scratch: u64) !void {
+    if (rows <= 32) return error.BadExperts;
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, 0, scratch, false, false, false);
+}
+
+/// Combine row slice `[r0, r0 + slice_rows)` of a `total_rows` `runNoCombine` call into BF16 `out + r0 * hidden * 2`.
+pub fn combineSliceBf16(k: *const Kernels, s: cuda.Stream, l: Layer, pick: u64, weights: u64, scratch: u64, total_rows: usize, r0: usize, slice_rows: usize, slots: usize, out: u64) !void {
+    if (slice_rows == 0 or r0 + slice_rows > total_rows) return error.BadExperts;
+    const hidden: usize = l.w2.n;
+    const intermediate: usize = l.w2.k;
+    var b = layout(scratch, total_rows, slots, hidden, intermediate);
+    b.down += r0 * slots * hidden * 2;
+    return combineRun(
+        k,
+        s,
+        pick + r0 * slots * 4,
+        weights + r0 * slots * 4,
+        b,
+        out + r0 * hidden * 2,
+        slice_rows,
+        hidden,
+        slots,
+        l.experts,
+        false,
+        false,
+    );
+}
+
+/// Run one MoE layer and write fp32 `out` (for TP all-gather partials).
+pub fn runF32(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, true, false, true);
+}
+
+/// runF32 on the decode kernels at any row count: a verify window's rows get a lone decode row's bits (no listed
+/// prompt kernel, no TF_INKLING2_PREFILL_TC).
+pub fn runF32Decode(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
+    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, true, true, true);
+}
+
+/// Decode MoE that writes directly to BF16 when `want_bf16` is true (feeding RoCE `allReduceBf16` directly).
+pub fn runMaybeBf16Decode(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64, want_bf16: bool) !bool {
+    try runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, !want_bf16, true, true);
+    return want_bf16;
+}
+
+fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64, out_f32: bool, decode: bool, do_combine: bool) !void {
+    if (rows == 0 or rows > max_prompt_rows or slots == 0 or slots > max_slots or l.experts == 0 or l.experts > max_experts) return error.BadExperts;
     if (l.w13.n % 64 != 0 or l.w13.k % 32 != 0 or l.w2.n % 32 != 0 or l.w2.k % 32 != 0) return error.BadExperts;
     if (l.w13.k != l.w2.n or l.w13.n / 2 != l.w2.k or x_stride < l.w13.k) return error.BadExperts;
     const hidden: usize = l.w2.n;
     const intermediate: usize = l.w2.k;
     const pairs = rows * slots;
     const b = layout(scratch, rows, slots, hidden, intermediate);
-    const listed = rows >= 32;
+
+    // Blackwell sm_121a fast lossless NVFP4 & MXFP8 decode / verify dispatch (Patch 0087 + Wave 2A):
+    // - rows == 1: 2-kernel fused w13+act + retiled w2+combine (0 spills, direct BF16 or FP32)
+    // - rows in 2..32: grouped tile=4 FP32 kernels (0-ULP bit-exact to rows == 1 across 1x-4x conc spec verify)
+    // Requires 16-byte BF16 row alignment (x % 16 == 0, x_stride % 8 == 0) for uint4 activation loads.
+    if (decode and k.fast_sm121 and rows <= 32 and pairs <= max_experts and x_stride % 8 == 0 and x % 16 == 0) {
+        const w13 = weight(l.w13, l, 0, 1);
+        const w2 = weight(l.w2, l, 0, 1);
+        const is_mxfp8 = l.format == .mxfp8;
+        if (rows == 1) {
+            var a1: cuda.Args = .{};
+            a1.add(x);
+            a1.add(pick);
+            a1.add(w13);
+            a1.add(b.act);
+            a1.add(i32d(slots));
+            a1.add(i32d(intermediate));
+            a1.add(caps.gate);
+            a1.add(caps.up);
+            const f_w13_r1 = if (is_mxfp8) k.mxfp8_w13_act_r1 else k.w13_act_r1;
+            try cuda.launch.launch(f_w13_r1, .{ .grid = .{ .x = @intCast((slots * intermediate + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a1);
+
+            var a2: cuda.Args = .{};
+            a2.add(b.act);
+            a2.add(pick);
+            a2.add(weights);
+            a2.add(w2);
+            a2.add(out);
+            a2.add(i32d(slots));
+            a2.add(@as(i32, if (out_f32) 1 else 0));
+            if (intermediate == 576 and slots <= 8 and ((!is_mxfp8 and hidden % 16 == 0) or (is_mxfp8 and hidden % 8 == 0))) {
+                const f_w2_k576 = if (is_mxfp8) k.mxfp8_w2_comb_r1_k576 else k.w2_comb_r1_k576;
+                const rows_per_cta: usize = if (is_mxfp8) 8 else 16;
+                try cuda.launch.launch(f_w2_k576, .{ .grid = .{ .x = @intCast(hidden / rows_per_cta), .y = 1, .z = 1 }, .block = .{ .x = 288 } }, s, &a2);
+            } else {
+                const f_w2_r1 = if (is_mxfp8) k.mxfp8_w2_comb_r1 else k.w2_comb_r1;
+                try cuda.launch.launch(f_w2_r1, .{ .grid = .{ .x = @intCast((hidden + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a2);
+            }
+            return;
+        }
+        const tile: usize = 4;
+        const item_bound = @min(pairs, (pairs + tile - 1) / tile + @min(pairs, @as(usize, l.experts)));
+        var g: cuda.Args = .{};
+        for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| g.add(v);
+        for ([_]usize{ rows, slots, l.experts, tile }) |v| g.add(i32d(v));
+        try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &g);
+
+        var a1: cuda.Args = .{};
+        a1.add(x);
+        a1.add(i32d(x_stride));
+        a1.add(i32d(slots));
+        a1.add(w13);
+        for ([_]u64{ b.items, b.item_count, b.members, b.act }) |v| a1.add(v);
+        a1.add(i32d(intermediate));
+        a1.add(caps.gate);
+        a1.add(caps.up);
+        const f_w13_grp = if (is_mxfp8) k.mxfp8_w13_act_grp else k.w13_act_grp;
+        try cuda.launch.launch(f_w13_grp, .{ .grid = .{ .x = @intCast((item_bound * intermediate + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a1);
+
+        var a2: cuda.Args = .{};
+        a2.add(b.act);
+        a2.add(w2);
+        for ([_]u64{ b.items, b.item_count, b.members, b.down }) |v| a2.add(v);
+        if (intermediate == 576 and ((!is_mxfp8 and hidden % 16 == 0) or (is_mxfp8 and hidden % 8 == 0))) {
+            const f_w2_grp_k576 = if (is_mxfp8) k.mxfp8_w2_grp_k576 else k.w2_grp_k576;
+            const rows_per_cta: usize = if (is_mxfp8) 8 else 16;
+            try cuda.launch.launch(f_w2_grp_k576, .{ .grid = .{ .x = @intCast(item_bound * (hidden / rows_per_cta)), .y = 1, .z = 1 }, .block = .{ .x = 288 } }, s, &a2);
+        } else {
+            const f_w2_grp = if (is_mxfp8) k.mxfp8_w2_grp else k.w2_grp;
+            try cuda.launch.launch(f_w2_grp, .{ .grid = .{ .x = @intCast((item_bound * hidden + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a2);
+        }
+
+        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+    }
+
+    // Lossless BF16-act NVFP4 BM=64/128 decode-verify fast path (rows > 32, decode):
+    // 0 activation quant, exact E2M1*E4M3 -> BF16 Table::look, FP32 outer in epilogue; r <= 32 stays strictly untouched.
+    // BM=64 for rows in 33..64 (32 KiB smem, 220-222 GB/s), BM=128 for rows > 64 (avoids splitting hot Zipfian experts).
+    if (canFastNvfp4DecodeVerify(l, caps, x, x_stride, b, rows, decode)) {
+        const use_bm128 = rows > 64;
+        const tile_nv: usize = if (use_bm128) 128 else 64;
+        const item_bound_nv = (pairs + tile_nv - 1) / tile_nv + @min(pairs, @as(usize, l.experts));
+        var g_nv: cuda.Args = .{};
+        for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| g_nv.add(v);
+        for ([_]usize{ rows, slots, l.experts, tile_nv }) |v| g_nv.add(i32d(v));
+        try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &g_nv);
+
+        var a1: cuda.Args = .{};
+        a1.add(x);
+        a1.add(i32d(x_stride));
+        a1.add(i32d(slots));
+        a1.add(weight(l.w13, l, 0, 1));
+        for ([_]u64{ b.items, b.item_count, b.members, b.act }) |v| a1.add(v);
+        a1.add(caps.gate);
+        a1.add(caps.up);
+        const grid1 = item_bound_nv * @as(usize, @intCast(@divExact(l.w13.n, tc_n)));
+        const f_w13_nv = if (use_bm128) k.nvfp4_w13_bm128_act else k.nvfp4_w13_bm64_act;
+        if (grid1 > 0) try cuda.launch.launch(f_w13_nv, .{ .grid = .{ .x = @intCast(grid1), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a1);
+
+        var a2: cuda.Args = .{};
+        a2.add(b.act);
+        a2.add(weight(l.w2, l, 0, 1));
+        for ([_]u64{ b.items, b.item_count, b.members, b.down }) |v| a2.add(v);
+        const grid2 = item_bound_nv * @as(usize, @intCast(@divExact(l.w2.n, tc_n)));
+        const f_w2_nv = if (use_bm128) k.nvfp4_w2_bm128_k576 else k.nvfp4_w2_bm64_k576;
+        if (grid2 > 0) try cuda.launch.launch(f_w2_nv, .{ .grid = .{ .x = @intCast(grid2), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a2);
+
+        if (!do_combine) return;
+        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+    }
+
+    // Lossless BF16-act MXFP8 fast path (rows > 32, prefill or wide decode-verify): 0 activation quant, 0 bit diffs vs stock.
+    // rows <= 8192 (or decode-verify): BM=128 (tile=128); prefill rows > 8192: 0-spill sub3 persistent (tile=192).
+    if (canFastMxfp8Prefill(l, caps, x, x_stride, b, rows, decode) or canFastMxfp8DecodeVerify(l, caps, x, x_stride, b, rows, decode)) {
+        const use_sub3 = !decode and rows > 8192;
+        const tile_mx: usize = if (use_sub3) 192 else 128;
+        const item_bound_mx = (pairs + tile_mx - 1) / tile_mx + @min(pairs, @as(usize, l.experts));
+        var g_mx: cuda.Args = .{};
+        for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| g_mx.add(v);
+        for ([_]usize{ rows, slots, l.experts, tile_mx }) |v| g_mx.add(i32d(v));
+        try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &g_mx);
+
+        var a1: cuda.Args = .{};
+        a1.add(x);
+        a1.add(i32d(x_stride));
+        a1.add(i32d(slots));
+        a1.add(weight(l.w13, l, 0, 1));
+        for ([_]u64{ b.items, b.item_count, b.members, b.act }) |v| a1.add(v);
+        a1.add(caps.gate);
+        a1.add(caps.up);
+        const grid1 = item_bound_mx * @as(usize, @intCast(@divExact(l.w13.n, tc_n)));
+        const f_w13_mx = if (use_sub3) k.mxfp8_w13_sub3_persist else k.mxfp8_w13_bm128_act;
+        if (grid1 > 0) try cuda.launch.launch(f_w13_mx, .{ .grid = .{ .x = @intCast(grid1), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a1);
+
+        var a2: cuda.Args = .{};
+        a2.add(b.act);
+        a2.add(weight(l.w2, l, 0, 1));
+        for ([_]u64{ b.items, b.item_count, b.members, b.down }) |v| a2.add(v);
+        const grid2 = item_bound_mx * @as(usize, @intCast(@divExact(l.w2.n, tc_n)));
+        const f_w2_mx = if (use_sub3) k.mxfp8_w2_sub3_persist else k.mxfp8_w2_bm128_k576;
+        if (grid2 > 0) try cuda.launch.launch(f_w2_mx, .{ .grid = .{ .x = @intCast(grid2), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a2);
+
+        if (!do_combine) return;
+        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+    }
+
+    const listed = rows >= 32 and !decode;
+    const tc_ok = listed and l.format == .nvfp4 and l.w13.k % tc_k == 0 and l.w2.k % tc_k == 0 and l.w13.n % tc_n == 0 and l.w2.n % tc_n == 0;
+    // Persistent M-loop NVFP4 TC fast path for wide chunks (rows > 4096):
+    // 0-spill sub3 cp w13 (tile=576 @ 8K, 384 @ 16K) + B-pinned w2 persist (0 bit diffs vs exp0100; <= 4096 untouched).
+    if (tc_ok and rows > 4096 and canFastTcW13(l, caps, b, rows, decode) and canFastTcW2(l, b, rows, decode)) if (k.tc) |*tc| {
+        const tile_p: usize = if (rows > 12288) 384 else 576;
+        const item_bound_p = (pairs + tile_p - 1) / tile_p + @min(pairs, @as(usize, l.experts));
+        var gp: cuda.Args = .{};
+        for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| gp.add(v);
+        for ([_]usize{ rows, slots, l.experts, tile_p }) |v| gp.add(i32d(v));
+        try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &gp);
+
+        try tcQuant(tc, s, x, x_stride, rows, hidden, b.xq, b.xs, b.xi);
+        try tcW13Ks8CpPersist(tc, s, b.xq, b.xs, b.xi, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.act, caps, item_bound_p);
+        try tcQuant(tc, s, b.act, intermediate, pairs, intermediate, b.aq, b.as, b.ai);
+        try tcW2K576Persist(tc, s, b.aq, b.as, b.ai, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, item_bound_p);
+        if (!do_combine) return;
+        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+    };
+
     const tile: usize = if (listed) 64 else 16;
     const item_bound = (pairs + tile - 1) / tile + @min(pairs, @as(usize, l.experts));
 
     var g: cuda.Args = .{};
     for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| g.add(v);
     for ([_]usize{ rows, slots, l.experts, tile }) |v| g.add(i32d(v));
-    try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &g);
+    try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &g); // modelopt.cu kPlanThreads
+
+    if (tc_ok) if (k.tc) |*tc| {
+        try tcQuant(tc, s, x, x_stride, rows, hidden, b.xq, b.xs, b.xi);
+        if (canFastTcW13(l, caps, b, rows, decode)) {
+            try tcW13Ks8Act(tc, s, b.xq, b.xs, b.xi, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.act, caps, item_bound);
+        } else {
+            try tcProjection(tc, s, b.xq, b.xs, b.xi, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.gate, b.up, item_bound);
+            try actRun(k, s, b, pairs * intermediate, caps);
+        }
+        try tcQuant(tc, s, b.act, intermediate, pairs, intermediate, b.aq, b.as, b.ai);
+        if (canFastTcW2(l, b, rows, decode)) {
+            try tcW2K576Oneshot(tc, s, b.aq, b.as, b.ai, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, item_bound);
+        } else {
+            try tcProjection(tc, s, b.aq, b.as, b.ai, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+        }
+        if (!do_combine) return;
+        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+    };
 
     const fn_ = if (listed) k.prompt else k.decode;
     if (listed) {
@@ -182,19 +513,165 @@ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
         try projection(s, fn_, false, k.resident, x, x_stride, slots, weight(l.w13, l, 0, 1), b.items, b.item_count, b.members, b.gate, b.up, item_bound);
     }
 
+    try actRun(k, s, b, pairs * intermediate, caps);
+    try projection(s, fn_, listed, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+    if (!do_combine) return;
+    try combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+}
+
+fn actRun(k: *const Kernels, s: cuda.Stream, b: Layout, n: usize, caps: experts.Caps) !void {
     var aa: cuda.Args = .{};
     for ([_]u64{ b.gate, b.up, b.act }) |v| aa.add(v);
-    aa.add(i32d(pairs * intermediate));
+    aa.add(i32d(n));
     aa.add(caps.gate);
     aa.add(caps.up);
-    try cuda.launch.launch(k.act, .{ .grid = .{ .x = @intCast((pairs * intermediate + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &aa);
-    try projection(s, fn_, listed, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+    try cuda.launch.launch(k.act, .{ .grid = .{ .x = @intCast((n + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &aa);
+}
 
+fn combineRun(k: *const Kernels, s: cuda.Stream, pick: u64, weights: u64, b: Layout, out: u64, rows: usize, hidden: usize, slots: usize, experts_n: u32, out_f32: bool, decode: bool) !void {
     var ca: cuda.Args = .{};
     for ([_]u64{ pick, weights, b.down, out }) |v| ca.add(v);
-    for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), i32d(l.experts) }) |v| ca.add(v);
+    for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), @intCast(experts_n) }) |v| ca.add(v);
+    if (!out_f32 and rows > 32 and hidden % 8 == 0 and b.down % 16 == 0 and out % 16 == 0) {
+        _ = decode;
+        const vec_count = rows * (hidden / 8);
+        try cuda.launch.launch(k.combine_bf16_vec8, .{ .grid = .{ .x = @intCast((vec_count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+        return;
+    }
     const count = rows * hidden;
-    try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+    try cuda.launch.launch(if (out_f32) k.combine_f32 else k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+}
+
+/// modelopt_tc.cu's tiles: k192 stages, 64 weight rows a block.
+const tc_k = 192;
+const tc_n = 64;
+
+/// Guard for lossless BF16-act NVFP4 BM=64/128 wide decode-verify fast path (strictly rows > 32, decode).
+fn canFastNvfp4DecodeVerify(l: Layer, caps: experts.Caps, x: u64, x_stride: usize, b: Layout, rows: usize, decode: bool) bool {
+    return decode and rows > 32 and l.format == .nvfp4 and
+        l.w13.k % 256 == 0 and l.w13.n % tc_n == 0 and
+        l.w2.k == 576 and l.w2.n % tc_n == 0 and
+        caps.gate > 0 and caps.up > 0 and
+        x % 16 == 0 and x_stride % 8 == 0 and
+        l.w13.codes % 16 == 0 and l.w2.codes % 16 == 0 and
+        l.w13.scales % 2 == 0 and l.w2.scales % 2 == 0 and
+        l.w13.amax != 0 and l.w13.denominator != 0 and
+        l.w2.amax != 0 and l.w2.denominator != 0 and
+        b.act % 16 == 0 and b.down % 4 == 0;
+}
+
+/// Guard for lossless BF16-act MXFP8 BM=128 wide decode-verify fast path (strictly rows > 32, decode; 0 bit diffs vs body).
+fn canFastMxfp8DecodeVerify(l: Layer, caps: experts.Caps, x: u64, x_stride: usize, b: Layout, rows: usize, decode: bool) bool {
+    return decode and rows > 32 and l.format == .mxfp8 and
+        l.w13.k % 128 == 0 and l.w13.n % tc_n == 0 and
+        l.w2.k == 576 and l.w2.n % tc_n == 0 and
+        caps.gate > 0 and caps.up > 0 and
+        x % 16 == 0 and x_stride % 8 == 0 and
+        l.w13.codes % 16 == 0 and l.w2.codes % 16 == 0 and
+        b.act % 16 == 0 and b.down % 4 == 0;
+}
+
+/// RTG1-5 guard: lossless BF16-act MXFP8 BM=128 prefill fast path (strictly rows > 32, !decode).
+fn canFastMxfp8Prefill(l: Layer, caps: experts.Caps, x: u64, x_stride: usize, b: Layout, rows: usize, decode: bool) bool {
+    return !decode and rows > 32 and l.format == .mxfp8 and
+        l.w13.k % 128 == 0 and l.w13.n % tc_n == 0 and
+        l.w2.k == 576 and l.w2.n % tc_n == 0 and
+        caps.gate > 0 and caps.up > 0 and
+        x % 16 == 0 and x_stride % 8 == 0 and
+        l.w13.codes % 16 == 0 and l.w2.codes % 16 == 0 and
+        b.act % 16 == 0 and b.down % 4 == 0;
+}
+
+/// RTG1-5 guard: NVFP4 TC fused w13+SwiGLU KS=8 fast path (strictly rows > 32, !decode).
+fn canFastTcW13(l: Layer, caps: experts.Caps, b: Layout, rows: usize, decode: bool) bool {
+    return !decode and rows > 32 and l.format == .nvfp4 and
+        l.w13.k % 512 == 0 and l.w13.n % tc_n == 0 and
+        caps.gate > 0 and caps.up > 0 and
+        l.w13.codes % 16 == 0 and l.w13.scales % 16 == 0 and
+        b.xq % 16 == 0 and b.xs % 16 == 0;
+}
+
+/// RTG1-5 guard: NVFP4 TC single-shot K=576 w2 fast path (strictly rows > 32, !decode).
+fn canFastTcW2(l: Layer, b: Layout, rows: usize, decode: bool) bool {
+    return !decode and rows > 32 and l.format == .nvfp4 and
+        l.w2.k == 576 and l.w2.n % tc_n == 0 and
+        l.w2.codes % 16 == 0 and l.w2.scales % 4 == 0 and
+        b.aq % 16 == 0 and b.as % 4 == 0 and b.down % 4 == 0;
+}
+
+/// Rows bf16 [rows][x_stride] to NVFP4 codes [rows][k / 2], e4m3 scales [rows][k / 16] and amax / 2688 a row.
+fn tcQuant(tc: *const Kernels.Tc, s: cuda.Stream, x: u64, x_stride: usize, rows: usize, k: usize, codes: u64, scales: u64, inv: u64) !void {
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(i32d(x_stride));
+    a.add(i32d(rows));
+    a.add(i32d(k));
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    try cuda.launch.launch(tc.quant, .{ .grid = .{ .x = @intCast((rows + 7) / 8), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// One grouped projection on the FP4 mma; `up` set (w13): even weight rows to `out`, odd ones to `up`.
+fn tcProjection(tc: *const Kernels.Tc, s: cuda.Stream, codes: u64, scales: u64, inv: u64, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, up: u64, item_bound: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    a.add(i32d(slots));
+    a.add(w);
+    for ([_]u64{ items, item_count, members, out, up }) |v| a.add(v);
+    const grid = item_bound * @as(usize, @intCast(@divExact(w.n, tc_n)));
+    if (grid == 0) return;
+    try cuda.launch.launch(tc.experts, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+}
+
+/// Fast NVFP4 TC fused w13 + softcap SwiGLU (KS=8 256B ld.global.nc.v4, BM=64, BN=64, 256 threads).
+fn tcW13Ks8Act(tc: *const Kernels.Tc, s: cuda.Stream, codes: u64, scales: u64, inv: u64, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, act_out: u64, caps: experts.Caps, item_bound: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    a.add(i32d(slots));
+    a.add(w);
+    for ([_]u64{ items, item_count, members, act_out }) |v| a.add(v);
+    a.add(caps.gate);
+    a.add(caps.up);
+    const grid = item_bound * @as(usize, @intCast(@divExact(w.n, tc_n)));
+    if (grid == 0) return;
+    try cuda.launch.launch(tc.w13_ks8_act, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Fast NVFP4 TC single-shot K=576 w2 projection (BM=64, BN=64, 128 threads).
+fn tcW2K576Oneshot(tc: *const Kernels.Tc, s: cuda.Stream, codes: u64, scales: u64, inv: u64, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, item_bound: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    a.add(i32d(slots));
+    a.add(w);
+    for ([_]u64{ items, item_count, members, out }) |v| a.add(v);
+    const grid = item_bound * @as(usize, @intCast(@divExact(w.n, tc_n)));
+    if (grid == 0) return;
+    try cuda.launch.launch(tc.w2_k576_oneshot, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+}
+
+/// Persistent M-loop NVFP4 TC fused w13 + softcap SwiGLU (0-spill sub3 cp, BM_STEP=192, BN=64, 256 threads).
+fn tcW13Ks8CpPersist(tc: *const Kernels.Tc, s: cuda.Stream, codes: u64, scales: u64, inv: u64, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, act_out: u64, caps: experts.Caps, item_bound: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    a.add(i32d(slots));
+    a.add(w);
+    for ([_]u64{ items, item_count, members, act_out }) |v| a.add(v);
+    a.add(caps.gate);
+    a.add(caps.up);
+    const grid = item_bound * @as(usize, @intCast(@divExact(w.n, tc_n)));
+    if (grid == 0) return;
+    try cuda.launch.launch(tc.w13_ks8_cp_persist, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// Persistent M-loop NVFP4 TC K=576 w2 projection (B pinned in SMEM, BM=64, BN=64, 128 threads).
+fn tcW2K576Persist(tc: *const Kernels.Tc, s: cuda.Stream, codes: u64, scales: u64, inv: u64, slots: usize, w: Weight, items: u64, item_count: u64, members: u64, out: u64, item_bound: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ codes, scales, inv }) |v| a.add(v);
+    a.add(i32d(slots));
+    a.add(w);
+    for ([_]u64{ items, item_count, members, out }) |v| a.add(v);
+    const grid = item_bound * @as(usize, @intCast(@divExact(w.n, tc_n)));
+    if (grid == 0) return;
+    try cuda.launch.launch(tc.w2_k576_persist, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
 }
 
 fn put(e: anytype, bytes: []const u8) !u64 {
@@ -242,7 +719,8 @@ pub fn load(e: anytype, ck: *core.Checkpoint, prefix: []const u8, format: Format
 test "Mini's expert scratch holds all tensor-core stages and the group plan" {
     const bytes = try scratchBytes(2048, 8, 2304, 1152);
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(Weight));
-    try std.testing.expect(bytes > 2048 * 8 * (3 * 1152 + 2304) * 2);
+    // gate+up alias onto down when hidden >= 2*intermediate, so live BF16 payload is act + down (+ plan & TC quant)
+    try std.testing.expect(bytes > 2048 * 8 * (1152 + 2304) * 2);
     try std.testing.expectEqual(@as(i32, 0), @backingInt(Format.nvfp4));
     try std.testing.expectEqual(@as(i32, 1), @backingInt(Format.mxfp8));
     try std.testing.expectError(error.BadExperts, scratchBytes(0, 8, 2304, 1152));
@@ -460,4 +938,127 @@ const FragmentHostProbe = struct {
 
 test "one token: m16n8k16 fragment pipeline matches independent BF16 dequantization" {
     try FragmentHostProbe.check();
+}
+
+test "modelopt: scratchBytes supports up to 16384 rows, aliases gate+up onto down, and rejects 0 or >16384" {
+    try std.testing.expectError(error.BadExperts, scratchBytes(0, 8, 4608, 576));
+    try std.testing.expectError(error.BadExperts, scratchBytes(max_prompt_rows + 1, 8, 4608, 576));
+    const b2048 = try scratchBytes(2048, 8, 4608, 576);
+    const b4096 = try scratchBytes(4096, 8, 4608, 576);
+    const b8192 = try scratchBytes(8192, 8, 4608, 576);
+    const b16384 = try scratchBytes(16384, 8, 4608, 576);
+    try std.testing.expect(b4096 > b2048 and b8192 > b4096 and b16384 > b8192);
+    // Must exceed global pre-expansion slab size even for TP1 (8 kv_heads * 16384 * 256 = 32 MiB)
+    try std.testing.expect(b4096 >= 8 * 16384 * 256);
+    const l8 = layout(0, 8192, 8, 4608, 576);
+    try std.testing.expectEqual(@as(usize, 0), l8.down % 16);
+    // gate+up alias onto down when hidden >= 2*intermediate (saves 144 MiB @ 8192) and stay disjoint
+    try std.testing.expectEqual(l8.down, l8.gate);
+    try std.testing.expect(l8.up >= l8.gate + 8192 * 8 * 576 * 2);
+    try std.testing.expect(l8.up + 8192 * 8 * 576 * 2 <= l8.down + 8192 * 8 * 4608 * 2);
+    // Fallback when hidden < 2*intermediate allocates separate gate+up
+    const l_narrow = layout(0, 64, 8, 512, 512);
+    try std.testing.expect(l_narrow.gate != l_narrow.down and l_narrow.up != l_narrow.down);
+}
+
+test "modelopt RTG1-5: prefill fast-path guards enforce rows>32, !decode, shapes, caps, and alignment" {
+    const b = layout(256, 4096, 8, 4608, 576);
+    const caps: experts.Caps = .{ .gate = 7.0, .up = 7.0 };
+    const nv: Layer = .{
+        .format = .nvfp4,
+        .experts = 384,
+        .w13 = .{ .codes = 256, .scales = 512, .n = 1152, .k = 4608 },
+        .w2 = .{ .codes = 1024, .scales = 1280, .n = 4608, .k = 576 },
+    };
+    const mx: Layer = .{
+        .format = .mxfp8,
+        .experts = 384,
+        .w13 = .{ .codes = 256, .scales = 512, .n = 1152, .k = 4608 },
+        .w2 = .{ .codes = 1024, .scales = 1280, .n = 4608, .k = 576 },
+    };
+    // Happy paths (prefill rows > 32, !decode)
+    try std.testing.expect(canFastTcW13(nv, caps, b, 2048, false));
+    try std.testing.expect(canFastTcW2(nv, b, 4096, false));
+    try std.testing.expect(canFastMxfp8Prefill(mx, caps, 256, 4608, b, 4096, false));
+
+    // Must NEVER activate on decode or rows <= 32
+    try std.testing.expect(!canFastTcW13(nv, caps, b, 32, false));
+    try std.testing.expect(!canFastTcW13(nv, caps, b, 2048, true));
+    try std.testing.expect(!canFastTcW2(nv, b, 32, false));
+    try std.testing.expect(!canFastTcW2(nv, b, 2048, true));
+    try std.testing.expect(!canFastMxfp8Prefill(mx, caps, 256, 4608, b, 32, false));
+    try std.testing.expect(!canFastMxfp8Prefill(mx, caps, 256, 4608, b, 2048, true));
+
+    // Shape, cap, and alignment guardrails fall back cleanly
+    var bad_k = nv;
+    bad_k.w13.k = 4800; // not divisible by 512
+    try std.testing.expect(!canFastTcW13(bad_k, caps, b, 2048, false));
+    try std.testing.expect(!canFastTcW13(nv, .{ .gate = 0, .up = 7.0 }, b, 2048, false));
+    var bad_w2 = nv;
+    bad_w2.w2.k = 768; // != 576
+    try std.testing.expect(!canFastTcW2(bad_w2, b, 2048, false));
+    var bad_align = nv;
+    bad_align.w13.scales = 520; // % 16 != 0
+    try std.testing.expect(!canFastTcW13(bad_align, caps, b, 2048, false));
+    try std.testing.expect(!canFastMxfp8Prefill(mx, caps, 258, 4608, b, 2048, false)); // x % 16 != 0
+    try std.testing.expect(!canFastMxfp8Prefill(mx, .{ .gate = 7.0, .up = 0 }, 256, 4608, b, 2048, false));
+    var bad_mx_k = mx;
+    bad_mx_k.w2.k = 640; // != 576
+    try std.testing.expect(!canFastMxfp8Prefill(bad_mx_k, caps, 256, 4608, b, 2048, false));
+}
+
+test "modelopt wide burst: NVFP4 & MXFP8 decode-verify guards enforce rows>32, decode, shapes, caps, outer ptrs, and alignment" {
+    const b = layout(256, 256, 8, 4608, 576);
+    const caps: experts.Caps = .{ .gate = 7.0, .up = 7.0 };
+    const nv: Layer = .{
+        .format = .nvfp4,
+        .experts = 384,
+        .w13 = .{ .codes = 256, .scales = 512, .amax = 768, .denominator = 800, .n = 1152, .k = 4608 },
+        .w2 = .{ .codes = 1024, .scales = 1280, .amax = 1536, .denominator = 1568, .n = 4608, .k = 576 },
+    };
+    const mx: Layer = .{
+        .format = .mxfp8,
+        .experts = 384,
+        .w13 = .{ .codes = 256, .scales = 512, .n = 1152, .k = 4608 },
+        .w2 = .{ .codes = 1024, .scales = 1280, .n = 4608, .k = 576 },
+    };
+
+    // Happy paths: decode=true, rows in 33..256
+    for ([_]usize{ 33, 64, 65, 128, 256 }) |r| {
+        try std.testing.expect(canFastNvfp4DecodeVerify(nv, caps, 256, 4608, b, r, true));
+        try std.testing.expect(canFastMxfp8DecodeVerify(mx, caps, 256, 4608, b, r, true));
+    }
+
+    // Strict invariant: NEVER activate on rows <= 32 (preserves 0-ULP grp_t4/r1 path) or !decode (prefill)
+    for ([_]usize{ 1, 8, 16, 32 }) |r| {
+        try std.testing.expect(!canFastNvfp4DecodeVerify(nv, caps, 256, 4608, b, r, true));
+        try std.testing.expect(!canFastMxfp8DecodeVerify(mx, caps, 256, 4608, b, r, true));
+    }
+    try std.testing.expect(!canFastNvfp4DecodeVerify(nv, caps, 256, 4608, b, 64, false));
+    try std.testing.expect(!canFastMxfp8DecodeVerify(mx, caps, 256, 4608, b, 64, false));
+    try std.testing.expect(!canFastNvfp4DecodeVerify(mx, caps, 256, 4608, b, 64, true));
+    try std.testing.expect(!canFastMxfp8DecodeVerify(nv, caps, 256, 4608, b, 64, true));
+
+    // Shape, cap, alignment, and outer-scale pointer guardrails fall back cleanly
+    var bad_k = nv;
+    bad_k.w13.k = 4736; // % 256 != 0
+    try std.testing.expect(!canFastNvfp4DecodeVerify(bad_k, caps, 256, 4736, b, 128, true));
+    var bad_w2 = nv;
+    bad_w2.w2.k = 640; // != 576
+    try std.testing.expect(!canFastNvfp4DecodeVerify(bad_w2, caps, 256, 4608, b, 128, true));
+    try std.testing.expect(!canFastNvfp4DecodeVerify(nv, .{ .gate = 0, .up = 7.0 }, 256, 4608, b, 128, true));
+    try std.testing.expect(!canFastNvfp4DecodeVerify(nv, caps, 258, 4608, b, 128, true)); // x % 16 != 0
+    try std.testing.expect(!canFastNvfp4DecodeVerify(nv, caps, 256, 4612, b, 128, true)); // x_stride % 8 != 0
+    var bad_sc = nv;
+    bad_sc.w2.scales = 1281; // % 2 != 0
+    try std.testing.expect(!canFastNvfp4DecodeVerify(bad_sc, caps, 256, 4608, b, 128, true));
+    var bad_amax = nv;
+    bad_amax.w13.amax = 0;
+    try std.testing.expect(!canFastNvfp4DecodeVerify(bad_amax, caps, 256, 4608, b, 128, true));
+    var bad_den = nv;
+    bad_den.w2.denominator = 0;
+    try std.testing.expect(!canFastNvfp4DecodeVerify(bad_den, caps, 256, 4608, b, 128, true));
+    var bad_mx = mx;
+    bad_mx.w2.k = 512;
+    try std.testing.expect(!canFastMxfp8DecodeVerify(bad_mx, caps, 256, 4608, b, 128, true));
 }

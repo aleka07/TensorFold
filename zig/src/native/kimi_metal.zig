@@ -74,7 +74,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.tp != 1 or o.rank != 0) return "Kimi: this native adapter serves one Metal device, --tp 1 and --rank 0";
     if (o.device) |id| if (id != 0) return "Kimi: this native adapter serves the default Metal device only";
     if (o.vision != null) return "Kimi: image input is not supported by this text adapter";
-    if (o.kv8 or o.prompt_int8) return "Kimi: this adapter retains bf16 activations and the exact latent cache";
+    if (o.kv8 or o.kv4 or o.prompt_int8) return "Kimi: this adapter retains bf16 activations and the exact latent cache";
     if (o.precision) |p| if (p != .full) return "Kimi: --precision checkpoint is unsupported; use full";
     if (o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null) return "Kimi: external draft heads are not implemented; exact context-copy drafts remain available";
     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off) return "Kimi: learned states and on-disk prompt states are not implemented";

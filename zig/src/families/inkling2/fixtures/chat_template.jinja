@@ -52,15 +52,19 @@
         {%- if message.name is defined and message.name -%}
             {%- set header.text = header.text ~ message.name -%}
         {%- elif message.tool_call_id is defined and message.tool_call_id -%}
-            {%- for prev in messages -%}
+            {%- set match = namespace(name="") -%}
+            {%- for prev in messages[:loop.index0] -%}
                 {%- if prev.role == "assistant" and prev.tool_calls -%}
                     {%- for tc in prev.tool_calls -%}
                         {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
-                            {%- set header.text = header.text ~ tc.function.name -%}
+                            {%- set match.name = tc.function.name -%}
                         {%- endif -%}
                     {%- endfor -%}
                 {%- endif -%}
             {%- endfor -%}
+            {%- if match.name -%}
+                {%- set header.text = header.text ~ match.name -%}
+            {%- endif -%}
         {%- endif -%}
     {%- elif message.role == "assistant" and message.name is defined and message.name -%}
         {%- set header.text = header.text ~ message.name -%}

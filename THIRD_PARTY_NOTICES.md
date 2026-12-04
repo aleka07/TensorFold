@@ -590,6 +590,20 @@ from `Inkling2L2Clip` and `Inkling2ScaledL2Clip`, the relative-position logits f
 sinks and sigmoid output gate from `Inkling2SlidingAttention` and `Inkling2FullAttention`. The kernels, their chunked
 layout and their rounding points are TensorFold's own.
 
+## Inkling 2 int4 attention caches
+
+`zig/kernels/cuda/inkling2/kv4.cuh` and the `--kv-cache int4` paths of `zig/kernels/cuda/inkling2/attention.cu`,
+`zig/kernels/cuda/inkling2/prompt_attention.cu` and `zig/src/families/inkling2/kernels.zig` adapt the int4 KV row of
+[gr8](https://github.com/kindlingai/gr8), MIT License, Copyright (c) 2026 gr8 engine contributors
+([`LICENSES/gr8-MIT.txt`](LICENSES/gr8-MIT.txt)). [Matt Mastracci](https://github.com/mmastrac) authored gr8's 4-bit
+KV latent (`--kv-format int4`, [gr8 #42](https://github.com/kindlingai/gr8/pull/42), commit
+[`ad2adcc`](https://github.com/kindlingai/gr8/commit/ad2adccfa9d60255eaf399907897b9ead4896fb5)): the orthonormal
+Sylvester Hadamard rotation before int4 codes -7..7 stored as q + 8 with an fp16 scale (amax / 7) per 32 dims.
+Chuck ([adapt-ai-systems](https://github.com/adapt-ai-systems)) authored gr8's group-32 int4 Inkling 2 global KV cache
+([gr8 #682](https://github.com/kindlingai/gr8/pull/682), commit
+[`166e29a`](https://github.com/kindlingai/gr8/commit/166e29a)). The kernels, the scale planes and the rotated-basis
+attention and merge are TensorFold's own.
+
 ## Inkling 2 glue kernels
 
 `zig/kernels/cuda/inkling2/ops.cu`, `zig/kernels/cuda/inkling2/rows.cu` and `zig/src/families/inkling2/ops.zig` compute
