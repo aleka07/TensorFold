@@ -164,10 +164,10 @@ pub const Forward = struct {
     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled
     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
-    latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
+    latent_mma: bool = false, // TF_GLM_LATENT_MMA: opt-in batched BF16 MMA absorb_q/expand_v on prompt (default off: bit-exact)
     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: EXL3 BF16 prompt slots + FP32 shared combine
     w8a8: bool = false, // TF_GLM_W8A8: opt-in W8A8 INT8-IMMA prompt GEMMs for q8 linears
-    kda_wy: bool = true, // TF_GLM_KDA_WY: L7b chunkwise WY KDA prefill (1: on, 0: stock prep/step/out)
+    kda_wy: bool = false, // TF_GLM_KDA_WY: opt-in L7b chunkwise WY KDA prefill (default off: bit-exact)
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {

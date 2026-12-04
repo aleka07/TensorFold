@@ -36,10 +36,10 @@ pub const Settings = struct {
     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled (1..8)
     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
     mla_fused: bool = true, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
-    latent_mma: bool = true, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
+    latent_mma: bool = false, // TF_GLM_LATENT_MMA: 1 (opt-in batched BF16 MMA absorb_q/expand_v on prompt) or 0 (default off: bit-exact)
     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: 1 (L3a-2A+ BF16 prompt slots + FP32 shared combine) or 0 (default off)
     w8a8: bool = false, // TF_GLM_W8A8: 1 (L7a W8A8 INT8-IMMA prompt GEMMs for q8 linears) or 0 (default off)
-    kda_wy: bool = true, // TF_GLM_KDA_WY: 1 (L7b chunkwise WY KDA prefill) or 0 (stock prep/step/out)
+    kda_wy: bool = false, // TF_GLM_KDA_WY: 1 (opt-in L7b chunkwise WY KDA prefill) or 0 (default off: bit-exact)
 
     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
@@ -309,10 +309,10 @@ pub const Fingerprint = extern struct {
     topk_tau_bits: u32 = 0, // TF_GLM_TOPK_TAU IEEE-754 f32 bits (0: off, stock exact)
     topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
     mla_fused: u32 = 1, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
-    latent_mma: u32 = 1, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
+    latent_mma: u32 = 0, // TF_GLM_LATENT_MMA: 1 (opt-in batched BF16 MMA absorb_q/expand_v on prompt) or 0 (default off)
     exl3_bf16_slots: u32 = 0, // TF_GLM_EXL3_BF16_SLOTS: 1 (EXL3 BF16 prompt slots + FP32 shared combine) or 0
     w8a8: u32 = 0, // TF_GLM_W8A8: 1 (W8A8 INT8-IMMA prompt GEMMs for q8 linears) or 0
-    kda_wy: u32 = 1, // TF_GLM_KDA_WY: 1 (L7b chunkwise WY KDA prefill) or 0 (stock)
+    kda_wy: u32 = 0, // TF_GLM_KDA_WY: 1 (opt-in L7b chunkwise WY KDA prefill) or 0 (default off)
     capacity: u64, // tokens a sequence holds
     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
     heat_low: f64,

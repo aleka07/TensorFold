@@ -85,13 +85,13 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are 
     try std.testing.expectEqual(Mismatch{ .field = .topk_cfg, .rank = 1 }, mismatch(&all).?);
     all[1] = Fingerprint.of(2, 1, .{ .mla_fused = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .mla_fused, .rank = 1 }, mismatch(&all).?);
-    all[1] = Fingerprint.of(2, 1, .{ .latent_mma = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+    all[1] = Fingerprint.of(2, 1, .{ .latent_mma = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .latent_mma, .rank = 1 }, mismatch(&all).?);
     all[1] = Fingerprint.of(2, 1, .{ .exl3_bf16_slots = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .exl3_bf16_slots, .rank = 1 }, mismatch(&all).?);
     all[1] = Fingerprint.of(2, 1, .{ .w8a8 = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .w8a8, .rank = 1 }, mismatch(&all).?);
-    all[1] = Fingerprint.of(2, 1, .{ .kda_wy = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+    all[1] = Fingerprint.of(2, 1, .{ .kda_wy = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .kda_wy, .rank = 1 }, mismatch(&all).?);
 }
 
@@ -180,7 +180,7 @@ test "TF_GLM_MLA_FUSED: on by default, 0 or 1, bad value refused" {
     try std.testing.expectEqualStrings("TF_GLM_MLA_FUSED: 0 or 1", problem);
 }
 
-test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
+test "TF_GLM_LATENT_MMA: off by default, 0 or 1, bad value refused" {
     const Env = struct {
         fn empty(_: [:0]const u8) ?[]const u8 {
             return null;
@@ -196,7 +196,7 @@ test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
         }
     };
     var problem: []const u8 = "";
-    try std.testing.expect((try Settings.read(&Env.empty, &problem)).latent_mma);
+    try std.testing.expect(!(try Settings.read(&Env.empty, &problem)).latent_mma);
     try std.testing.expect(!(try Settings.read(&Env.off, &problem)).latent_mma);
     try std.testing.expect((try Settings.read(&Env.on, &problem)).latent_mma);
     try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
@@ -256,7 +256,7 @@ test "TF_GLM_W8A8: off by default, 0 or 1, requires TF_GLM_MM=1, bad value refus
     try std.testing.expectEqualStrings("TF_GLM_W8A8=1 requires TF_GLM_MM=1", problem);
 }
 
-test "TF_GLM_KDA_WY: on by default, 0 or 1, bad value refused" {
+test "TF_GLM_KDA_WY: off by default, 0 or 1, bad value refused" {
     const Env = struct {
         fn empty(_: [:0]const u8) ?[]const u8 {
             return null;
@@ -272,7 +272,7 @@ test "TF_GLM_KDA_WY: on by default, 0 or 1, bad value refused" {
         }
     };
     var problem: []const u8 = "";
-    try std.testing.expect((try Settings.read(&Env.empty, &problem)).kda_wy);
+    try std.testing.expect(!(try Settings.read(&Env.empty, &problem)).kda_wy);
     try std.testing.expect(!(try Settings.read(&Env.off, &problem)).kda_wy);
     try std.testing.expect((try Settings.read(&Env.on, &problem)).kda_wy);
     try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
