@@ -50,6 +50,119 @@ pub const Layer = struct {
     parity_mode: i32 = 0,
 };
 
+/// C ABI mirror of `tf_exl3::GroupedArgs` (`zig/kernels/cuda/exl3_grouped.cuh`).
+pub const GroupedArgs = extern struct {
+    x0: u64,
+    x1: u64,
+    tp0: u64,
+    tp1: u64,
+    k2_0: u64,
+    k2_1: u64,
+    uids: u64,
+    ucount: u64,
+    members: u64,
+    z: u64,
+    k: i32,
+    n: i32,
+    p: i32,
+    sk: i32,
+    maxm: i32,
+    slots: i32,
+    nexp_max: i32,
+    mats: i32,
+    ns: i32,
+    standard: i32,
+    skip: i32,
+};
+
+/// C ABI mirror of `GateUpArgs` (`zig/kernels/cuda/exl3_experts.cu`).
+pub const GateUpArgs = extern struct {
+    z: u64,
+    pick: u64,
+    svh_g: u64,
+    svh_u: u64,
+    suh_d: u64,
+    xd: u64,
+    p: i32,
+    n: i32,
+    sk: i32,
+    experts: i32,
+    limit: f32,
+    act_mode: i32,
+};
+
+/// C ABI mirror of `CappedArgs` (`zig/kernels/cuda/exl3_experts.cu`).
+pub const CappedArgs = extern struct {
+    g: GateUpArgs,
+    gate_cap: f32,
+    up_cap: f32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(GroupedArgs) == 128);
+    std.debug.assert(@alignOf(GroupedArgs) == 8);
+    std.debug.assert(@offsetOf(GroupedArgs, "x0") == 0);
+    std.debug.assert(@offsetOf(GroupedArgs, "x1") == 8);
+    std.debug.assert(@offsetOf(GroupedArgs, "tp0") == 16);
+    std.debug.assert(@offsetOf(GroupedArgs, "tp1") == 24);
+    std.debug.assert(@offsetOf(GroupedArgs, "k2_0") == 32);
+    std.debug.assert(@offsetOf(GroupedArgs, "k2_1") == 40);
+    std.debug.assert(@offsetOf(GroupedArgs, "uids") == 48);
+    std.debug.assert(@offsetOf(GroupedArgs, "ucount") == 56);
+    std.debug.assert(@offsetOf(GroupedArgs, "members") == 64);
+    std.debug.assert(@offsetOf(GroupedArgs, "z") == 72);
+    std.debug.assert(@offsetOf(GroupedArgs, "k") == 80);
+    std.debug.assert(@offsetOf(GroupedArgs, "n") == 84);
+    std.debug.assert(@offsetOf(GroupedArgs, "p") == 88);
+    std.debug.assert(@offsetOf(GroupedArgs, "sk") == 92);
+    std.debug.assert(@offsetOf(GroupedArgs, "maxm") == 96);
+    std.debug.assert(@offsetOf(GroupedArgs, "slots") == 100);
+    std.debug.assert(@offsetOf(GroupedArgs, "nexp_max") == 104);
+    std.debug.assert(@offsetOf(GroupedArgs, "mats") == 108);
+    std.debug.assert(@offsetOf(GroupedArgs, "ns") == 112);
+    std.debug.assert(@offsetOf(GroupedArgs, "standard") == 116);
+    std.debug.assert(@offsetOf(GroupedArgs, "skip") == 120);
+
+    std.debug.assert(@sizeOf(GateUpArgs) == 72);
+    std.debug.assert(@alignOf(GateUpArgs) == 8);
+    std.debug.assert(@offsetOf(GateUpArgs, "z") == 0);
+    std.debug.assert(@offsetOf(GateUpArgs, "pick") == 8);
+    std.debug.assert(@offsetOf(GateUpArgs, "svh_g") == 16);
+    std.debug.assert(@offsetOf(GateUpArgs, "svh_u") == 24);
+    std.debug.assert(@offsetOf(GateUpArgs, "suh_d") == 32);
+    std.debug.assert(@offsetOf(GateUpArgs, "xd") == 40);
+    std.debug.assert(@offsetOf(GateUpArgs, "p") == 48);
+    std.debug.assert(@offsetOf(GateUpArgs, "n") == 52);
+    std.debug.assert(@offsetOf(GateUpArgs, "sk") == 56);
+    std.debug.assert(@offsetOf(GateUpArgs, "experts") == 60);
+    std.debug.assert(@offsetOf(GateUpArgs, "limit") == 64);
+    std.debug.assert(@offsetOf(GateUpArgs, "act_mode") == 68);
+
+    std.debug.assert(@sizeOf(CappedArgs) == 80);
+    std.debug.assert(@alignOf(CappedArgs) == 8);
+    std.debug.assert(@offsetOf(CappedArgs, "g") == 0);
+    std.debug.assert(@offsetOf(CappedArgs, "gate_cap") == 72);
+    std.debug.assert(@offsetOf(CappedArgs, "up_cap") == 76);
+}
+
+fn groupedLaunchArgs(a: GroupedArgs, takes_parity: bool, parity_mode: i32) launch_.Args {
+    var args: launch_.Args = .{};
+    args.add(a);
+    if (takes_parity) args.add(parity_mode);
+    return args;
+}
+
+fn epilogueLaunchArgs(g: GateUpArgs, caps: [2]f32, parity_mode: i32) launch_.Args {
+    var args: launch_.Args = .{};
+    if (g.act_mode == 3) {
+        args.add(CappedArgs{ .g = g, .gate_cap = caps[0], .up_cap = caps[1] });
+        if (parity_mode != 0) args.add(parity_mode);
+    } else {
+        args.add(g);
+    }
+    return args;
+}
+
 /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
 /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
 pub const Proj = struct { f: Function, cols: usize, threads: u32 = 128, pdl: bool = false, swap: bool = false, takes_parity: bool = false }; // swap: grid x the column block, y the item
@@ -302,74 +415,73 @@ pub const Experts = struct {
             try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
         }
 
-        var g: launch_.Args = .{};
-        g.add(sc.xg);
-        g.add(sc.xu);
-        g.add(l.gate);
-        g.add(l.up);
-        g.add(l.gate_k2);
-        g.add(l.up_k2);
-        g.add(uids);
-        g.add(ucount);
-        g.add(members);
-        g.add(sc.z);
-        g.add(i32d(d));
-        g.add(i32d(w));
-        g.add(i32d(p));
-        g.add(i32d(g_sk));
-        g.add(maxm_a);
-        g.add(i32d(slots));
-        g.add(i32d(nx));
-        g.add(@as(i32, 2));
-        g.add(i32d(l.gu_stride));
-        g.add(std_a);
-        g.add(skip_a);
-        if (pg.takes_parity) g.add(l.parity_mode);
+        var g = groupedLaunchArgs(.{
+            .x0 = sc.xg,
+            .x1 = sc.xu,
+            .tp0 = l.gate,
+            .tp1 = l.up,
+            .k2_0 = l.gate_k2,
+            .k2_1 = l.up_k2,
+            .uids = uids,
+            .ucount = ucount,
+            .members = members,
+            .z = sc.z,
+            .k = i32d(d),
+            .n = i32d(w),
+            .p = i32d(p),
+            .sk = i32d(g_sk),
+            .maxm = maxm_a,
+            .slots = i32d(slots),
+            .nexp_max = i32d(nx),
+            .mats = 2,
+            .ns = i32d(l.gu_stride),
+            .standard = std_a,
+            .skip = skip_a,
+        }, pg.takes_parity, l.parity_mode);
         const gx: u32 = @intCast(nx);
         const gy: u32 = @intCast(w / pg.cols);
         try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = pg.threads, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
 
-        var ep: launch_.Args = .{};
-        ep.add(sc.z);
-        ep.add(pick);
-        ep.add(l.svh_g);
-        ep.add(l.svh_u);
-        ep.add(l.suh_d);
-        ep.add(sc.xd);
-        ep.add(i32d(p));
-        ep.add(i32d(w));
-        ep.add(i32d(g_sk));
-        ep.add(i32d(l.experts));
-        ep.add(l.limit);
-        ep.add(l.act_mode);
-        if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
-        if (l.act_mode == 3 and l.parity_mode != 0) ep.add(l.parity_mode);
+        var ep = epilogueLaunchArgs(.{
+            .z = sc.z,
+            .pick = pick,
+            .svh_g = l.svh_g,
+            .svh_u = l.svh_u,
+            .suh_d = l.suh_d,
+            .xd = sc.xd,
+            .p = i32d(p),
+            .n = i32d(w),
+            .sk = i32d(g_sk),
+            .experts = i32d(l.experts),
+            .limit = l.limit,
+            .act_mode = l.act_mode,
+        }, l.caps, l.parity_mode);
         const ep_fn = if (l.act_mode == 3) (if (l.parity_mode != 0) e.capped_parity else e.capped) else e.gateup;
         try launch_.launch(ep_fn, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
-        var dn: launch_.Args = .{};
-        dn.add(sc.xd);
-        dn.add(sc.xd);
-        dn.add(l.down);
-        dn.add(l.down);
-        dn.add(l.down_k2);
-        dn.add(l.down_k2);
-        dn.add(uids);
-        dn.add(ucount);
-        dn.add(members);
-        dn.add(sc.z);
-        dn.add(i32d(w));
-        dn.add(i32d(d));
-        dn.add(i32d(p));
-        dn.add(i32d(d_sk));
-        dn.add(maxm_a);
-        dn.add(i32d(slots));
-        dn.add(i32d(nx));
-        dn.add(@as(i32, 1));
-        dn.add(@as(i32, 0));
-        dn.add(std_a);
-        dn.add(skip_a);
-        if (pd.takes_parity) dn.add(l.parity_mode);
+        var dn = groupedLaunchArgs(.{
+            .x0 = sc.xd,
+            .x1 = sc.xd,
+            .tp0 = l.down,
+            .tp1 = l.down,
+            .k2_0 = l.down_k2,
+            .k2_1 = l.down_k2,
+            .uids = uids,
+            .ucount = ucount,
+            .members = members,
+            .z = sc.z,
+            .k = i32d(w),
+            .n = i32d(d),
+            .p = i32d(p),
+            .sk = i32d(d_sk),
+            .maxm = maxm_a,
+            .slots = i32d(slots),
+            .nexp_max = i32d(nx),
+            .mats = 1,
+            .ns = 0,
+            .standard = std_a,
+            .skip = skip_a,
+        }, pd.takes_parity, l.parity_mode);
         const dx: u32 = @intCast(nx);
         const dy: u32 = @intCast(d / pd.cols);
         try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = pd.threads, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
@@ -431,4 +543,84 @@ test "the scratch layout is 256-aligned and covered by scratchBytes" {
     try std.testing.expectEqual(@as(u64, 0), sc.count % 256);
     try std.testing.expectEqual(@as(u64, 0), sc.members % 256);
     try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + bytes), sc.members + @as(usize, 9) * 64 * 4);
+}
+
+test "GroupedArgs and CappedArgs pack as single struct params with parity_mode at ptrs[1]" {
+    const ga: GroupedArgs = .{
+        .x0 = 0x1000,
+        .x1 = 0x2000,
+        .tp0 = 0x3000,
+        .tp1 = 0x4000,
+        .k2_0 = 0x5000,
+        .k2_1 = 0x6000,
+        .uids = 0x7000,
+        .ucount = 0x8000,
+        .members = 0x9000,
+        .z = 0xa000,
+        .k = 4608,
+        .n = 640,
+        .p = 8,
+        .sk = 1,
+        .maxm = 16,
+        .slots = 8,
+        .nexp_max = 8,
+        .mats = 2,
+        .ns = 0,
+        .standard = 1,
+        .skip = 384,
+    };
+    for ([_]i32{ 0, 1, 2 }) |pm| {
+        var g = groupedLaunchArgs(ga, true, pm);
+        try std.testing.expectEqual(@as(usize, 2), g.count);
+        try std.testing.expectEqual(@as(u16, 128), g.sizes[0]);
+        try std.testing.expectEqual(@as(u16, 4), g.sizes[1]);
+        const ptrs = g.pointers().?;
+        const got_ga = @as(*const GroupedArgs, @ptrCast(@alignCast(ptrs[0].?))).*;
+        try std.testing.expectEqual(ga, got_ga);
+        const got_pm = @as(*const i32, @ptrCast(@alignCast(ptrs[1].?))).*;
+        try std.testing.expectEqual(pm, got_pm);
+        try std.testing.expectEqual(@as(?u64, @intCast(pm)), g.integer(1));
+    }
+    const g_no_parity = groupedLaunchArgs(ga, false, 1);
+    try std.testing.expectEqual(@as(usize, 1), g_no_parity.count);
+    try std.testing.expectEqual(@as(u16, 128), g_no_parity.sizes[0]);
+
+    const gua: GateUpArgs = .{
+        .z = 0xb000,
+        .pick = 0xc000,
+        .svh_g = 0xd000,
+        .svh_u = 0xe000,
+        .suh_d = 0xf000,
+        .xd = 0x10000,
+        .p = 8,
+        .n = 640,
+        .sk = 1,
+        .experts = 384,
+        .limit = 0,
+        .act_mode = 3,
+    };
+    const caps = [2]f32{ 20.0, 20.0 };
+    for ([_]i32{ 1, 2 }) |pm| {
+        var ep = epilogueLaunchArgs(gua, caps, pm);
+        try std.testing.expectEqual(@as(usize, 2), ep.count);
+        try std.testing.expectEqual(@as(u16, 80), ep.sizes[0]);
+        try std.testing.expectEqual(@as(u16, 4), ep.sizes[1]);
+        const ptrs = ep.pointers().?;
+        const got_ca = @as(*const CappedArgs, @ptrCast(@alignCast(ptrs[0].?))).*;
+        try std.testing.expectEqual(gua, got_ca.g);
+        try std.testing.expectEqual(caps[0], got_ca.gate_cap);
+        try std.testing.expectEqual(caps[1], got_ca.up_cap);
+        const got_pm = @as(*const i32, @ptrCast(@alignCast(ptrs[1].?))).*;
+        try std.testing.expectEqual(pm, got_pm);
+        try std.testing.expectEqual(@as(?u64, @intCast(pm)), ep.integer(1));
+    }
+    const ep_no_parity = epilogueLaunchArgs(gua, caps, 0);
+    try std.testing.expectEqual(@as(usize, 1), ep_no_parity.count);
+    try std.testing.expectEqual(@as(u16, 80), ep_no_parity.sizes[0]);
+
+    var gua_std = gua;
+    gua_std.act_mode = 0;
+    const ep_std = epilogueLaunchArgs(gua_std, caps, 0);
+    try std.testing.expectEqual(@as(usize, 1), ep_std.count);
+    try std.testing.expectEqual(@as(u16, 72), ep_std.sizes[0]);
 }
