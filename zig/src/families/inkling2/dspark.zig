@@ -1443,8 +1443,13 @@ pub const Drafter = struct {
         const sp = x.split.?;
         if (w.codes == 0 or rows > max_rows or w.n != hidden) return error.DSparkSplitShape;
         if (x.ops_k.roce_ar_bf16 and sp.group.canRoceAllReduce(rows * hidden * 2)) {
+            const bytes_bf16 = rows * hidden * 2;
             try x.matmul(in, rows, w, x.y, true);
-            try sp.group.allReduceBf16(x.s, x.y, x.y, rows * hidden * 2);
+            if (bytes_bf16 <= 1536 * 1024) {
+                try sp.group.allReduceBf16OneRound(x.s, x.y, x.y, bytes_bf16);
+            } else {
+                try sp.group.allReduceBf16(x.s, x.y, x.y, bytes_bf16);
+            }
             return x.resnorm(x.y, resid, wn, new_resid, out, false, rows);
         }
         const bytes = rows * hidden * 4;

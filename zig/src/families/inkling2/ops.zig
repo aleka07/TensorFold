@@ -282,9 +282,17 @@ pub fn mixWith(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64) !void {
     return mixWithExact(k, s, m, pre, false);
 }
 
-/// Like `mixWith`, with `exact = true` (decode/verify passes) skipping `mix_rows_pre_v` (18-warp / reversed-partial
-/// accumulation order) so `rows > mix_cl_rows` stays 0-ULP bit-exact with `tf_ink2_mix` / `tf_ink2_mix_cl_c4608`.
+/// Like `mixWith`, with `exact = true` (decode/verify and short-prompt `exact_mode` passes) staying on the
+/// 24-warp `mix_cl_c4608_v2` tree across all row counts when available (so `rows <= 32` and `rows > 32` match
+/// 0-ULP bit-for-bit) and skipping `mix_rows_pre_v` otherwise.
 pub fn mixWithExact(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64, exact: bool) !void {
+    if (exact and m.query != 0 and k.mix_cluster) {
+        if (k.mix_cl_c4608_v2) |f2| if (m.c == 4608) {
+            var a: cuda.Args = .{};
+            a.add(m);
+            return goDep(k, f2, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 96, &a);
+        };
+    }
     if (pre == 0 or !wideMix(@intCast(m.rows)) or m.query == 0 or m.n_blocks == 0) return mix(k, s, m);
     if (m.c > 10 * 512 or @rem(m.c, 128) != 0) return error.Inkling2MixWidth;
     var a: cuda.Args = .{};
