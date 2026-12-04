@@ -869,15 +869,27 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_slots_combine_bf16(
 // Launch with blockDim.x = 192 (6 warps = exact multiple of sub_cbs in {1, 2, 3, 6}, zero idle warps).
 extern "C" __global__ void __launch_bounds__(192) tf_exl3_combine_band_bf16_sp_direct(
     const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts, char* __restrict__ roce_send,
-    long long slot_bytes, const uint32_t* __restrict__ counters, int y_stride, int y_col0, int sub_cbs,
-    int n_rows, int q_tot_ext) {
-    uint32_t poison;
-    asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(poison) : "l"(counters + 1));
-    if (poison != 0u) return;
-    uint32_t prev_seq;
-    asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(prev_seq) : "l"(counters + 0));
-    const uint32_t seq = (prev_seq + 1u == 0u) ? 1u : (prev_seq + 1u);
-    const uint32_t slot = seq & 3u;
+    long long slot_bytes, const uint32_t* __restrict__ counters, const uint32_t* __restrict__ ctrl,
+    int y_stride, int y_col0, int sub_cbs, int n_rows, int q_tot_ext) {
+    __shared__ uint32_t s_poison;
+    __shared__ uint32_t s_slot;
+    if (threadIdx.x == 0) {
+        uint32_t poison;
+        asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(poison) : "l"(counters + 1) : "memory");
+        s_poison = poison;
+        if (poison == 0u) {
+            // Read ctrl[C_SEQ] (updated on main stream by previous rsDirectDoorbell) rather than counters[K_EPOCH]
+            // (updated asynchronously on Side.hi by previous rsBandWaitReduce) so combine(b) safely writes
+            // send[(seq + 1) & 3] in parallel with RS(b - 1) on send[seq & 3] with zero data race.
+            uint32_t prev_seq;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(prev_seq) : "l"(ctrl + 0) : "memory");
+            const uint32_t seq = (prev_seq + 1u == 0u) ? 1u : (prev_seq + 1u);
+            s_slot = seq & 3u;
+        }
+    }
+    __syncthreads();
+    if (s_poison != 0u) return;
+    const uint32_t slot = s_slot;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -893,21 +905,25 @@ extern "C" __global__ void __launch_bounds__(192) tf_exl3_combine_band_bf16_sp_d
     const int D_sub = sub_cbs * 256;
     const int sl = r >> 11;
     const int r0_sl = sl << 11;
-    const int rem = n_rows - r0_sl;
-    const int m_sl = rem < 2048 ? rem : 2048;
-    const int q_sl = m_sl >> 2;
+    const int rem_tot = n_rows - r0_sl;
+    const int m_sl = rem_tot < 2048 ? rem_tot : 2048;
+    const int q_base = m_sl >> 2;
+    const int q_rem = m_sl & 3;
     const int loc = r - r0_sl;
-    const int own_r = loc / q_sl;
-    const int off_in_q = loc - own_r * q_sl;
+    const int cut = q_rem * (q_base + 1);
+    const int own_r = (loc < cut) ? (loc / (q_base + 1)) : (q_rem + (loc - cut) / q_base);
+    const int r_start = own_r * q_base + (own_r < q_rem ? own_r : q_rem);
+    const int off_in_q = loc - r_start;
+    const int q_own = q_base + (own_r < q_rem ? 1 : 0);
     const int sl_q_base = sl * 515;
     const size_t q_elems = static_cast<size_t>(q_tot_ext) * D_sub;
 
     __nv_bfloat16* send_slot = reinterpret_cast<__nv_bfloat16*>(roce_send + static_cast<long long>(slot) * slot_bytes);
     __nv_bfloat16* own_dst = send_slot + static_cast<size_t>(own_r) * q_elems +
                              static_cast<size_t>(sl_q_base + 3 + off_in_q) * D_sub;
-    const bool is_halo = (off_in_q >= q_sl - 3);
+    const bool is_halo = (off_in_q >= q_own - 3);
     const int next_r = (own_r + 1) & 3;
-    const int halo_row = sl_q_base + (off_in_q - (q_sl - 3));
+    const int halo_row = sl_q_base + (off_in_q - (q_own - 3));
     __nv_bfloat16* halo_dst = is_halo
         ? (send_slot + static_cast<size_t>(next_r) * q_elems + static_cast<size_t>(halo_row) * D_sub)
         : nullptr;

@@ -63,7 +63,7 @@ pub const ConvArgs = extern struct {
     mode: i32,
 };
 
-/// ops.cu's ConvSpArgs, field for field (TP4 SP prefill uint4 static-tap conv with +3 halo & partial-column support).
+/// ops.cu's ConvSpArgs, field for field (TP4 SP prefill multi-slice uint4 static-tap conv with +3 halo & column slicing).
 pub const ConvSpArgs = extern struct {
     x: u64,
     state: u64,
@@ -72,7 +72,9 @@ pub const ConvSpArgs = extern struct {
     resid: u64,
     out: u64 = 0,
     c: i32,
-    rows: i32,
+    q_stride: i32,
+    q_last: i32,
+    num_slices: i32,
     col0: i32 = 0,
     cols: i32,
     mode: i32,
@@ -711,7 +713,7 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
     a.add(c);
     // a stream's rows in blocks of 32 (blocks past a stream's rows return at once)
     const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
-    if (c.rows >= 128 and c.parts == 1 and c.dyn == 0 and c.hist == 0 and @rem(c.c, 8) == 0 and @rem(c.state_stride, 4) == 0 and
+    if (c.rows >= 128 and c.c >= 1536 and c.parts == 1 and c.dyn == 0 and c.hist == 0 and @rem(c.c, 8) == 0 and @rem(c.state_stride, 4) == 0 and
         c.x % 16 == 0 and c.state % 16 == 0 and c.w % 16 == 0 and c.base % 16 == 0 and c.resid % 16 == 0 and c.out % 16 == 0)
     {
         const gx: u32 = @intCast(std.math.divCeil(i32, @divExact(c.c, 8), 192) catch unreachable);
@@ -721,14 +723,16 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
     try goDep(k, k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
 }
 
-/// TP4 SP prefill uint4 static-tap short convolution with +3 causal overlap halo and optional column slicing.
+/// TP4 SP prefill multi-slice uint4 static-tap short convolution with +3 causal overlap halo and optional column slicing.
 pub fn convVec8Sp(k: *const Kernels, s: cuda.Stream, c: ConvSpArgs) !void {
-    if (c.rows <= 0 or c.cols <= 0 or @rem(c.c, 8) != 0 or @rem(c.col0, 8) != 0 or @rem(c.cols, 8) != 0) return error.Inkling2SplitWidth;
+    if (c.q_stride <= 0 or c.q_last <= 0 or c.num_slices <= 0 or c.cols <= 0 or
+        @rem(c.c, 8) != 0 or @rem(c.col0, 8) != 0 or @rem(c.cols, 8) != 0) return error.Inkling2SplitWidth;
+    const max_rows = if (c.num_slices > 1) @max(c.q_stride, c.q_last) else c.q_last;
     var a: cuda.Args = .{};
     a.add(c);
     const gx: u32 = @intCast(std.math.divCeil(i32, @divExact(c.cols, 8), 192) catch unreachable);
-    const gz: u32 = @intCast(std.math.divCeil(i32, c.rows, 128) catch unreachable);
-    try go(k.conv_vec8_sp, s, .{ .x = gx, .y = 1, .z = gz }, 192, &a);
+    const gz: u32 = @intCast(std.math.divCeil(i32, max_rows, 32) catch unreachable);
+    try go(k.conv_vec8_sp, s, .{ .x = gx, .y = @intCast(c.num_slices), .z = gz }, 192, &a);
 }
 
 /// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.
@@ -866,7 +870,7 @@ pub fn putWords(k: *const Kernels, s: cuda.Stream, dst: u64, n: usize, words: Wo
 test "ops: the argument structs keep ops.cu's layouts" {
     try std.testing.expectEqual(@as(usize, 8 * 8 + 8 + 8 + 3 * 8 + 8 + 6 * 4), @sizeOf(MixArgs));
     try std.testing.expectEqual(@as(usize, 9 * 8 + 2 * 8 + 7 * 4 + 4), @sizeOf(ConvArgs));
-    try std.testing.expectEqual(@as(usize, 6 * 8 + 8 * 4), @sizeOf(ConvSpArgs));
+    try std.testing.expectEqual(@as(usize, 6 * 8 + 10 * 4), @sizeOf(ConvSpArgs));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(RewindSite));
 }
 

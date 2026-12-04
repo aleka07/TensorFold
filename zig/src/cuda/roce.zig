@@ -82,11 +82,19 @@ fn gridFor(bytes: usize) GridClass {
     return .{ .grid = grid, .klass = klass };
 }
 
+/// Grid choice capped at `max_ctas` (0 = full `gridFor`, else rounded down to power of two in 1..max_blocks)
+/// so hidden Side.hi collectives take only 2-4 SMs while exposed tails retain 8 SMs.
+fn gridForAsyncCap(bytes: usize, max_ctas: u32) GridClass {
+    const gc = gridFor(bytes);
+    if (max_ctas == 0) return gc;
+    const cap: u32 = @min(std.math.floorPowerOfTwo(u32, max_ctas), max_blocks);
+    const grid = @min(gc.grid, cap);
+    return .{ .grid = grid, .klass = @intCast(std.math.log2_int(u32, grid)) };
+}
+
 /// Grid choice capped at `max_async_blocks` for Side.hi overlapped wait_reduce / async collectives.
 fn gridForAsync(bytes: usize) GridClass {
-    const gc = gridFor(bytes);
-    const grid = @min(gc.grid, max_async_blocks);
-    return .{ .grid = grid, .klass = @intCast(std.math.log2_int(u32, grid)) };
+    return gridForAsyncCap(bytes, max_async_blocks);
 }
 
 fn monotonicNs() u64 {
@@ -207,6 +215,7 @@ pub const Gather = struct {
     f_rs_halo_stage: Function,
     f_rs_halo_wait_reduce: Function,
     f_ag_bytes: Function,
+    f_ag_rows: Function,
     f_ag_bytes_stage: Function,
     f_ag_bytes_wait_gather: Function,
     f_ag_xq_stage: Function,
@@ -394,7 +403,7 @@ pub const Gather = struct {
 
     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
         const rsag_want = platform.environment.read(bool, "TF_ROCE_RSAG", true) catch true;
-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .f_rs_halo_stage = undefined, .f_rs_halo_wait_reduce = undefined, .f_ag_bytes = undefined, .f_ag_bytes_stage = undefined, .f_ag_bytes_wait_gather = undefined, .f_ag_xq_stage = undefined, .f_ag_xq_wait_unpack = undefined, .f_rs_direct_doorbell = undefined, .f_rs_band_wait_reduce = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
+        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .f_rs_halo_stage = undefined, .f_rs_halo_wait_reduce = undefined, .f_ag_bytes = undefined, .f_ag_rows = undefined, .f_ag_bytes_stage = undefined, .f_ag_bytes_wait_gather = undefined, .f_ag_xq_stage = undefined, .f_ag_xq_wait_unpack = undefined, .f_rs_direct_doorbell = undefined, .f_rs_band_wait_reduce = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
         errdefer g.lib.close();
         const info = @typeInfo(verbs.Api).@"struct";
@@ -430,6 +439,7 @@ pub const Gather = struct {
         g.f_rs_halo_stage = try g.module.function("roce_rs_bf16_halo_stage");
         g.f_rs_halo_wait_reduce = try g.module.function("roce_rs_bf16_halo_wait_reduce");
         g.f_ag_bytes = try g.module.function("roce_ag_bytes");
+        g.f_ag_rows = try g.module.function("roce_ag_rows");
         g.f_ag_bytes_stage = try g.module.function("roce_ag_bytes_stage");
         g.f_ag_bytes_wait_gather = try g.module.function("roce_ag_bytes_wait_gather");
         g.f_ag_xq_stage = try g.module.function("roce_ag_xq_stage");
@@ -1994,10 +2004,11 @@ pub const Gather = struct {
         g.gathers += 1;
     }
 
-    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 1 (stage + ring RS_ONLY doorbell).
-    pub fn rsBf16HaloStage(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, row_packs: usize, q_rows: usize, halo_rows: usize) !void {
-        if (!g.canDecoupledRsAg() or in % 16 != 0) return error.Misaligned;
-        const q_packs = (q_rows + halo_rows) * row_packs;
+    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 1 (stage + ring RS_ONLY doorbell). Supports arbitrary m_sl >= 4*halo.
+    pub fn rsBf16HaloStage(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, row_packs: usize, m_sl: usize, halo_rows: usize) !void {
+        if (!g.canDecoupledRsAg() or in % 16 != 0 or m_sl < 4 or m_sl < 4 * halo_rows) return error.Misaligned;
+        const q_max = (m_sl + 3) / 4;
+        const q_packs = (q_max + halo_rows) * row_packs;
         const total_bytes = 4 * q_packs * 16;
         if (q_packs < 4 or (q_packs & 1) != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
         const gc = gridFor(total_bytes);
@@ -2005,7 +2016,7 @@ pub const Gather = struct {
         var a: launch.Args = .{};
         a.add(in);
         a.add(@as(i32, @intCast(row_packs)));
-        a.add(@as(i32, @intCast(q_rows)));
+        a.add(@as(i32, @intCast(m_sl)));
         a.add(@as(i32, @intCast(halo_rows)));
         a.add(@as(i32, g.rank));
         a.add(base + g.layout.send);
@@ -2019,6 +2030,7 @@ pub const Gather = struct {
     }
 
     /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 2 (wait + canonical (0+1+2+3) FP32->BF16 reduce + advance epoch).
+    /// `async_ctas` caps the Side.hi grid (0 = full `gridFor`, else 2/4/8 CTAs).
     pub fn rsBf16HaloWaitReduce(
         g: *Gather,
         stream: abi.Stream,
@@ -2026,22 +2038,23 @@ pub const Gather = struct {
         out: abi.DevicePtr,
         out_row_stride_packs: usize,
         row_packs: usize,
-        q_rows: usize,
+        m_sl: usize,
         halo_rows: usize,
-        low_cta: bool,
+        async_ctas: u32,
     ) !void {
-        if (!g.canDecoupledRsAg() or in % 16 != 0 or out % 16 != 0 or out_row_stride_packs < row_packs) return error.Misaligned;
-        const q_packs = (q_rows + halo_rows) * row_packs;
+        if (!g.canDecoupledRsAg() or in % 16 != 0 or out % 16 != 0 or out_row_stride_packs < row_packs or m_sl < 4 or m_sl < 4 * halo_rows) return error.Misaligned;
+        const q_max = (m_sl + 3) / 4;
+        const q_packs = (q_max + halo_rows) * row_packs;
         const total_bytes = 4 * q_packs * 16;
         if (q_packs < 4 or (q_packs & 1) != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
-        const gc = if (low_cta) gridForAsync(total_bytes) else gridFor(total_bytes);
+        const gc = gridForAsyncCap(total_bytes, async_ctas);
         const base = g.region_dev;
         var a: launch.Args = .{};
         a.add(in);
         a.add(out);
         a.add(@as(i32, @intCast(out_row_stride_packs)));
         a.add(@as(i32, @intCast(row_packs)));
-        a.add(@as(i32, @intCast(q_rows)));
+        a.add(@as(i32, @intCast(m_sl)));
         a.add(@as(i32, @intCast(halo_rows)));
         a.add(@as(i32, g.rank));
         a.add(base + g.layout.recv);
@@ -2057,10 +2070,39 @@ pub const Gather = struct {
     }
 
     /// Monolithic decoupled AG-only (0.75N, 0.375N/rail): gathers each rank's contiguous `shard_bytes` into rank order.
-    pub fn agBytes(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, shard_bytes: usize, low_cta: bool) !void {
+    pub fn agBytes(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, shard_bytes: usize, async_ctas: u32) !void {
         if (!g.canDecoupledRsAg() or shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
-        const gc = if (low_cta) gridForAsync(shard_bytes) else gridFor(shard_bytes);
+        const gc = gridForAsyncCap(shard_bytes, async_ctas);
         return g.launchOp(g.f_ag_bytes, stream, in, out, shard_bytes, g.layout.rsag_flags, gc);
+    }
+
+    /// Monolithic block-distributed decoupled AG-only for arbitrary `m_sl >= 4`: gathers every rank's real rows
+    /// contiguously into `out[0 .. m_sl * row_packs)` with zero OOB reads/writes.
+    pub fn agRows(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, row_packs: usize, m_sl: usize, async_ctas: u32) !void {
+        if (!g.canDecoupledRsAg() or in % 16 != 0 or out % 16 != 0 or row_packs == 0 or m_sl < 4) return error.Misaligned;
+        const q_max = (m_sl + 3) / 4;
+        const shard_packs = q_max * row_packs;
+        const shard_bytes = shard_packs * 16;
+        if (shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = gridForAsyncCap(shard_bytes, async_ctas);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(m_sl)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.rsag_flags);
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_ag_rows, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
     }
 
     /// Split-phase decoupled AG-only Phase 1 (stage + ring AG_ONLY doorbell).
@@ -2070,9 +2112,9 @@ pub const Gather = struct {
     }
 
     /// Split-phase decoupled AG-only Phase 2 (wait + gather in rank order + advance epoch).
-    pub fn agBytesWaitGather(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, shard_bytes: usize, low_cta: bool) !void {
+    pub fn agBytesWaitGather(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, shard_bytes: usize, async_ctas: u32) !void {
         if (!g.canDecoupledRsAg() or shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
-        const gc = if (low_cta) gridForAsync(shard_bytes) else gridFor(shard_bytes);
+        const gc = gridForAsyncCap(shard_bytes, async_ctas);
         return g.launchOp(g.f_ag_bytes_wait_gather, stream, in, out, shard_bytes, g.layout.rsag_flags, gc);
     }
 
@@ -2098,14 +2140,14 @@ pub const Gather = struct {
     }
 
     /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 2 (wait + unpack to global row order + advance epoch).
-    pub fn agXqWaitUnpack(g: *Gather, stream: abi.Stream, args: AgXqArgs, low_cta: bool) !void {
+    pub fn agXqWaitUnpack(g: *Gather, stream: abi.Stream, args: AgXqArgs, async_ctas: u32) !void {
         comptime std.debug.assert(@sizeOf(AgXqArgs) == 80);
         if (!g.canDecoupledRsAg() or args.row_packs <= 0 or args.m_sub_sp <= 0 or (args.m_sub_sp & 31) != 0) return error.Misaligned;
         if (args.xq_in % 16 != 0 or args.xsc_in % 16 != 0 or args.pick_in % 16 != 0 or args.wts_in % 16 != 0 or
             args.xq_out % 16 != 0 or args.xsc_out % 16 != 0 or args.pick_out % 16 != 0 or args.wts_out % 16 != 0) return error.Misaligned;
         const shard_bytes = agXqShardBytes(@intCast(args.row_packs), @intCast(args.m_sub_sp));
         if (shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
-        const gc = if (low_cta) gridForAsync(shard_bytes) else gridFor(shard_bytes);
+        const gc = gridForAsyncCap(shard_bytes, async_ctas);
         const base = g.region_dev;
         var a: launch.Args = .{};
         a.add(args);
@@ -2137,6 +2179,11 @@ pub const Gather = struct {
         return g.counters.ptr;
     }
 
+    /// GPU device pointer to pinned `ctrl` (`C_SEQ = 0`) for race-free pipelined next-slot lookup while Side.hi finishes `seq`.
+    pub fn ctrlPtr(g: *const Gather) u64 {
+        return g.region_dev + g.layout.ctrl;
+    }
+
     /// Direct-to-send RS-only Phase 1 doorbell: flushes GPU stores written directly into `send[slot]` and rings P1(0)+P1(1).
     pub fn rsDirectDoorbell(g: *Gather, stream: abi.Stream, total_bytes: usize) !void {
         if (!g.canDecoupledRsAg() or total_bytes < 256 or total_bytes % 128 != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
@@ -2153,7 +2200,7 @@ pub const Gather = struct {
 
     /// Direct-to-send band-pipelined RS-only Phase 2: waits RDMA flags, canonically reduces `send[slot][rank]` + 3 peers
     /// in `recv[slot]`, scatters multi-slice +3-row causal halo rows into `out[:, col0_packs .. col0_packs + sub_row_packs)`,
-    /// and advances `K_RSAG_GEN` + `K_EPOCH`.
+    /// and advances `K_RSAG_GEN` + `K_EPOCH`. `q_last` is this rank's real row count in the final slice (`sl = num_slices - 1`).
     pub fn rsBandWaitReduce(
         g: *Gather,
         stream: abi.Stream,
@@ -2164,13 +2211,13 @@ pub const Gather = struct {
         q_tot_ext: usize,
         q_last: usize,
         num_slices: usize,
-        low_cta: bool,
+        async_ctas: u32,
     ) !void {
         if (!g.canDecoupledRsAg() or out % 16 != 0 or sub_row_packs == 0 or col0_packs + sub_row_packs > out_row_stride_packs) return error.Misaligned;
         const q_packs = q_tot_ext * sub_row_packs;
         const total_bytes = 4 * q_packs * 16;
         if (q_packs < 4 or (q_packs & 1) != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
-        const gc = if (low_cta) gridForAsync(total_bytes) else gridFor(total_bytes);
+        const gc = gridForAsyncCap(total_bytes, async_ctas);
         const base = g.region_dev;
         var a: launch.Args = .{};
         a.add(out);
@@ -2542,6 +2589,7 @@ const FakeRing4 = struct {
                 .f_rs_halo_stage = undefined,
                 .f_rs_halo_wait_reduce = undefined,
                 .f_ag_bytes = undefined,
+                .f_ag_rows = undefined,
                 .f_ag_bytes_stage = undefined,
                 .f_ag_bytes_wait_gather = undefined,
                 .f_ag_xq_stage = undefined,
@@ -3679,6 +3727,10 @@ test "RoCE split-phase async: gridForAsync caps at 8 CTAs, stage+wait_reduce bit
     try std.testing.expectEqual(GridClass{ .grid = 4, .klass = 2 }, gridForAsync(64 * 1024));
     try std.testing.expectEqual(GridClass{ .grid = 8, .klass = 3 }, gridForAsync(512 * 1024));
     try std.testing.expectEqual(GridClass{ .grid = 8, .klass = 3 }, gridForAsync(2048 * 4608 * 2));
+    try std.testing.expectEqual(GridClass{ .grid = 2, .klass = 1 }, gridForAsyncCap(2048 * 4608 * 2, 2));
+    try std.testing.expectEqual(GridClass{ .grid = 4, .klass = 2 }, gridForAsyncCap(2048 * 4608 * 2, 4));
+    try std.testing.expectEqual(GridClass{ .grid = 8, .klass = 3 }, gridForAsyncCap(2048 * 4608 * 2, 8));
+    try std.testing.expectEqual(gridFor(2048 * 4608 * 2), gridForAsyncCap(2048 * 4608 * 2, 0));
     try std.testing.expectEqual(GridClass{ .grid = 32, .klass = 5 }, gridFor(2048 * 4608 * 2));
 
     // 2. Verify canSplitAllReduce gating.

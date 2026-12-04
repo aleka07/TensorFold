@@ -25,8 +25,10 @@ const prompt_tile = 64;
 const prompt_persist_tile = 240;
 const prompt_persist_tile_tp4 = 160;
 
-fn persistTile(width: usize) usize {
-    return if (width <= 640) prompt_persist_tile_tp4 else prompt_persist_tile;
+fn persistTile(width: usize, k2_gu: u32) usize {
+    // GB10 sweep (n=8192, W=640): gu2 (k2=4, BM_STEP=80) peaks at tile=160 (2x80), while gu3 (k2=6, BM_STEP=128)
+    // peaks at tile=240 (11.54 vs 12.65 ms, -10.4 ms/9L SKEW and -1.2 ms UNIFORM).
+    return if (width <= 640 and k2_gu == 4) prompt_persist_tile_tp4 else prompt_persist_tile;
 }
 
 /// TF_INKLING2_EXL3_PROMPT_128 (default 0): calls of at least this many rows take the 128-member kernels
@@ -477,7 +479,7 @@ fn runMxfp8NoCombineImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     const p = planAt(l, sc);
     const pairs = rows * sc.slots;
     const count = l.experts + 1;
-    const tile: usize = persistTile(l.width);
+    const tile: usize = persistTile(l.width, l.uniform_k2_gu);
     const items = grouped.maxItems(pairs, count, tile);
     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts;
     try e.router.route(s, pick, pairs, count, tile, p);
@@ -527,7 +529,7 @@ pub fn runMxfp8GuPreQuant(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: 
     const p = planAt(l, sc);
     const pairs = rows * sc.slots;
     const count = l.experts + 1;
-    const tile: usize = persistTile(l.width);
+    const tile: usize = persistTile(l.width, l.uniform_k2_gu);
     const items = grouped.maxItems(pairs, count, tile);
     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts;
     try e.router.route(s, pick, pairs, count, tile, p);
@@ -569,6 +571,7 @@ pub fn combineBandDirectToSend(
     roce_send: u64,
     slot_bytes: usize,
     counters: u64,
+    ctrl: u64,
     band_cbs: usize,
     sub_cb0: usize,
     sub_cbs: usize,
@@ -576,7 +579,9 @@ pub fn combineBandDirectToSend(
     q_tot_ext: usize,
 ) !void {
     const mx = e.mxfp8 orelse return error.BadExperts;
-    if (sub_cbs == 0 or sub_cb0 + sub_cbs > band_cbs or n_rows == 0 or n_rows % 128 != 0) return error.BadExperts;
+    if (sub_cbs == 0 or sub_cb0 + sub_cbs > band_cbs or n_rows < 12) return error.BadExperts;
+    const m_last = ((n_rows - 1) % 2048) + 1;
+    if (m_last < 12) return error.BadExperts;
     const nwarps: usize = 6;
     const rows_per_cta: usize = if (sub_cbs <= nwarps) nwarps / sub_cbs else 1;
     const grid_x = (n_rows + rows_per_cta - 1) / rows_per_cta;
@@ -586,6 +591,7 @@ pub fn combineBandDirectToSend(
         roce_send,
         @as(i64, @intCast(slot_bytes)),
         counters,
+        ctrl,
         int(band_cbs * 256),
         int(sub_cb0 * 256),
         int(sub_cbs),
@@ -696,8 +702,8 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     // Compact scratch (sc.xu == 0) is strictly valid only on the fused_rot_q + use_mx_dn path (xq/xsc alias sc.xg,
     // dead before mx_dn writes BF16 sc.y into sc.xg; sc.xu is never read or written). Fail closed otherwise.
     if (sc.xu == 0 and !(fused_rot_q and use_mx_dn)) return error.BadExperts;
-    // Persistent M-loop tile (240 = 3 x 80) when both gu and dn run the persistent MXFP8 kernels; 64/128 otherwise.
-    const tile: usize = if (use_mx_dn) persistTile(l.width) else if (wide != null) prompt128_tile else prompt_tile;
+    // Persistent M-loop tile: 160 for TP4 gu2 (k2=4, BM_STEP=80), 240 for gu3 (k2=6, BM_STEP=128) & TP2; 64/128 otherwise.
+    const tile: usize = if (use_mx_dn) persistTile(l.width, l.uniform_k2_gu) else if (wide != null) prompt128_tile else prompt_tile;
     const items = grouped.maxItems(pairs, count, tile);
     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
     try e.router.route(s, pick, pairs, count, tile, p);

@@ -477,8 +477,11 @@ pub const Lanes = struct {
 
     fn passRowsWith(self: *const Lanes, s: *const lanes.Stream, at: usize, limit: usize) usize {
         const marks: []const u32 = if (s.reuse.hook != null) s.reuse.marks else &.{};
-        if (self.x.e.tail_merge) return engine.tailAt(limit, at, marks, s.prompt_len);
-        return engine.passAt(limit, at, marks);
+        const base = if (self.x.e.tail_merge) engine.tailAt(limit, at, marks, s.prompt_len) else engine.passAt(limit, at, marks);
+        if (self.x.e.bp.sp_prefill_on and self.x.e.w.share.world == 4 and self.x.e.w.config.hidden == 4608) {
+            return engine.spRebalance(base, at, marks, s.prompt_len);
+        }
+        return base;
     }
 
     fn cancelPrefillFn(ptr: *anyopaque, s: *lanes.Stream) !void {
