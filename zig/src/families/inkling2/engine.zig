@@ -296,7 +296,15 @@ pub const Engine = struct {
         errdefer e.m.deinit(); // e's copy: it holds the prompt projections and the scratch reserve grows
         const env = @import("sys").environment;
         e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
-        const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .dense_q4 = try env.read(bool, "TF_INKLING2_DENSE_Q4", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+        const f8: weights.Fp8Load = .{
+            .k = &e.m.ops,
+            .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false),
+            .dense_q4 = try env.read(bool, "TF_INKLING2_DENSE_Q4", false),
+            .kvr_q4 = try env.read(bool, "TF_INKLING2_KVR_Q4", false),
+            .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false),
+            .head_q4_cert = try env.read(bool, "TF_INKLING2_HEAD_Q4_CERT", false),
+            .router_q8 = try env.read(bool, "TF_INKLING2_ROUTER_Q8", false),
+        };
         e.w = try weights.loadWith(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8, o.load);
         errdefer e.w.deinit();
         const lp = e.m.launches;
@@ -364,7 +372,11 @@ pub const Engine = struct {
             if (e.w.dense_fp8) {
                 // the projections are 8-bit already: TF_INKLING2_ATTN_FP8's e4m3 copies would duplicate them
                 if (e.w.dense_q4) {
-                    std.log.info("inkling2: TF_INKLING2_DENSE_Q4=1, q, gate and o are asym group-32 INT4 (5.0 bpw), k, v and r stay 8-bit, bf16 freed (lossy)", .{});
+                    if (e.w.kvr_q4) {
+                        std.log.info("inkling2: TF_INKLING2_DENSE_Q4=1 TF_INKLING2_KVR_Q4=1, q, k, v, r, gate and o are asym group-32 INT4 (5.0 bpw), bf16 freed (lossy)", .{});
+                    } else {
+                        std.log.info("inkling2: TF_INKLING2_DENSE_Q4=1, q, gate and o are asym group-32 INT4 (5.0 bpw), k, v and r stay 8-bit, bf16 freed (lossy)", .{});
+                    }
                 } else {
                     std.log.info("inkling2: TF_INKLING2_DENSE_FP8=1, q, k, v, r, gate and o are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
                 }
@@ -372,7 +384,14 @@ pub const Engine = struct {
                 try e.w.quantizeAttention(&e.m.ops, stream);
                 std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
             }
-            if (e.w.head_fp8) std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1, the head's rows are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
+            if (e.w.router_q8) std.log.info("inkling2: TF_INKLING2_ROUTER_Q8=1, 48L router weights are 8-bit (int8 g128), bf16 freed (lossy)", .{});
+            if (e.w.head_fp8) {
+                if (e.w.head_q4 != null) {
+                    std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1 TF_INKLING2_HEAD_Q4_CERT=1, certified g128 INT4 pre-screen + bit-exact Q8 rescore + predicated Q8 fallback for greedy decode", .{});
+                } else {
+                    std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1, the head's rows are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
+                }
+            }
             e.m.bf16_gemm = fw.Bf16Prompt.init(gpa, d) catch |err| blk: {
                 std.log.warn("inkling2: bf16 prompt projections on rowdot ({s})", .{@errorName(err)});
                 break :blk null;

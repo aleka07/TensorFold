@@ -338,6 +338,12 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_MOE_BAND2", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_MOE_FP8_Y", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_MOE_FP8_Y", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_HEAD_Q4_CERT", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_HEAD_Q4_CERT", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_ROUTER_Q8", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_ROUTER_Q8", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_KVR_Q4", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_KVR_Q4", .raw = "1", .n = 1 },
 };
 
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {

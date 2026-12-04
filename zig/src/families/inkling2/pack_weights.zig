@@ -32,7 +32,10 @@ pub const Fp8Load = struct {
     k: ?*const ops.Kernels = null,
     dense: bool = false,
     dense_q4: bool = false,
+    kvr_q4: bool = false,
     head: bool = false,
+    head_q4_cert: bool = false,
+    router_q8: bool = false,
 };
 
 pub const LoadNccl = exl3.LoadNccl;
@@ -91,7 +94,8 @@ pub const Layer = struct {
     attn_conv: u64, // bf16 [hidden][4]
     mlp_conv: u64,
     attn: Attention,
-    router: u64, // bf16 [experts][hidden]
+    router: u64, // bf16 [experts][hidden] (0 when router_q8 != null)
+    router_q8: ?ops.Q8Linear = null, // TF_INKLING2_ROUTER_Q8=1 (opt-in): int8 g128 router, bf16 freed at load
     bias: u64, // fp32 [experts]
     experts: LayerExperts,
 };
@@ -105,7 +109,10 @@ pub const Weights = struct {
     bf16_dense: bool = false, // attention projections and head BF16: ModelOpt, or EXL3 experts alone
     dense_fp8: bool = false, // TF_INKLING2_DENSE_FP8: the layers' projections are 8-bit (Linear.q8), no bf16 copy
     dense_q4: bool = false, // TF_INKLING2_DENSE_Q4: q, gate and o use asymmetric group-32 INT4 (5.0 bpw)
+    kvr_q4: bool = false, // TF_INKLING2_KVR_Q4 (opt-in with DENSE_Q4): k, v and r also use asym group-32 INT4
     head_fp8: bool = false, // TF_INKLING2_HEAD_FP8: the head is 8-bit (Linear.q8), no bf16 copy
+    router_q8: bool = false, // TF_INKLING2_ROUTER_Q8 (opt-in): 48L router weights quantized to INT8 g128, bf16 freed
+    head_q4: ?ops.HeadQ4Cert = null, // TF_INKLING2_HEAD_Q4_CERT (opt-in): target-owned g128 INT4 head + exact bounds (shared with DSpark)
     padded_vocab: usize = 0,
     embed: u64 = 0, // bf16 [vocab][hidden], whole on every rank
     embed_norm: u64 = 0,
@@ -224,7 +231,7 @@ pub const Weights = struct {
             for (old_ptrs[0..n_old]) |p| w.drop(p);
         }
         inline for (q8_order) |name| {
-            const use_q4 = w.dense_q4 and (comptime (std.mem.eql(u8, name, "q") or std.mem.eql(u8, name, "gate") or std.mem.eql(u8, name, "o")));
+            const use_q4 = w.dense_q4 and (w.kvr_q4 or (comptime (std.mem.eql(u8, name, "q") or std.mem.eql(u8, name, "gate") or std.mem.eql(u8, name, "o"))));
             const res = if (use_q4) try w.toQ4Queued(k, s, @field(a, name)) else try w.toQ8Queued(k, s, @field(a, name));
             @field(a, name) = res.out;
             old_ptrs[n_old] = res.old;
@@ -233,6 +240,55 @@ pub const Weights = struct {
         try s.synchronize();
         for (old_ptrs[0..n_old]) |p| w.drop(p);
         n_old = 0;
+    }
+
+    /// Quantize `l.router` BF16 [experts, hidden] -> Q8 g128 and free the BF16 buffer (TF_INKLING2_ROUTER_Q8=1).
+    fn routerToQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, l: *Layer) !void {
+        const res = try w.toQ8Queued(k, s, .{ .bf16 = .{ .ptr = l.router, .n = w.config.experts, .k = w.config.hidden } });
+        try s.synchronize();
+        w.drop(res.old);
+        l.router = 0;
+        l.router_q8 = res.out.q8;
+    }
+
+    /// Build target-owned symmetric g128 INT4 head + exact outward bounds from resident Q8 head (`TF_INKLING2_HEAD_Q4_CERT=1`).
+    fn buildHeadQ4Cert(w: *Weights, k: *const ops.Kernels, s: cuda.Stream) !void {
+        const q = switch (w.head) {
+            .q8 => |x| x,
+            else => return,
+        };
+        if (q.q4 or q.k % ops.q8_group != 0 or q.k > 4608) return;
+        const ng: usize = @as(usize, q.k) / ops.q8_group;
+        const real: usize = @min(@as(usize, q.n), @as(usize, w.config.real_vocab) -| w.share.vocab.lo);
+        const codes_len = std.mem.alignForward(usize, @as(usize, q.n) * (@as(usize, q.k) / 2), 256);
+        const scale_len = std.mem.alignForward(usize, @as(usize, q.n) * ng * 4, 256);
+        const e2_len = std.mem.alignForward(usize, @as(usize, q.n) * 4, 256);
+        const smax_len = std.mem.alignForward(usize, ng * 4, 256);
+        const alpha_len: usize = 256;
+        var buf = try cuda.DeviceBuffer.alloc(w.d, codes_len + scale_len + e2_len + smax_len + alpha_len);
+        errdefer {
+            s.synchronize() catch {};
+            buf.free();
+        }
+        const codes = buf.ptr;
+        const scale = codes + codes_len;
+        const e2_row = scale + scale_len;
+        const s_max = e2_row + e2_len;
+        const alpha_err = s_max + smax_len;
+        try ops.headQ4QuantQ8(k, w.d, s, q, codes, scale, e2_row, s_max, alpha_err, real);
+        try w.buffers.append(w.gpa, buf);
+        w.bytes += buf.len;
+        w.head_q4 = .{
+            .codes = codes,
+            .scale = scale,
+            .e2_row = e2_row,
+            .s_max = s_max,
+            .alpha_err = alpha_err,
+            .n = q.n,
+            .k = q.k,
+            .real = @intCast(real),
+            .vlo = @intCast(w.share.vocab.lo),
+        };
     }
 
     fn allocTracked(ctx: *anyopaque, len: usize) anyerror!u64 {
@@ -468,6 +524,7 @@ const Loader = struct {
         l.mlp_conv = try L.put((try L.expect("layers.{d}.mlp_sconv.weight", .{i}, .bf16, &.{ h, 1, c.conv })).bytes);
         l.attn = try L.attention(i);
         l.router = try L.put((try L.expect("layers.{d}.mlp.gate.weight", .{i}, .bf16, &.{ c.experts, h })).bytes);
+        l.router_q8 = null;
         l.bias = try L.vector("layers.{d}.mlp.gate.bias", .{i}, .f32, c.experts);
         return l;
     }
@@ -644,8 +701,10 @@ pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense
             std.log.warn("inkling2: TF_INKLING2_DENSE_Q4=1 requires TF_INKLING2_Q8_TC=1 (sm_80+); falling back to Q8", .{});
         }
         w.dense_q4 = f8.dense and f8.dense_q4 and f8.k.?.q8_tc;
+        w.kvr_q4 = w.dense_q4 and f8.kvr_q4;
         w.head_fp8 = f8.head;
     }
+    w.router_q8 = f8.router_q8 and bf16_dense and f8.k != null and c.hidden % ops.q8_group == 0 and c.experts <= 512;
     const u = w.units();
     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
     errdefer w.deinit();
@@ -691,6 +750,7 @@ pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense
             errdefer next_d.deinit();
             l.* = try L.layerDense(@intCast(i));
             if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+            if (w.router_q8) try w.routerToQ8(f8.k.?, stream, l);
             cur_d = next_d;
         }
         cur_d.deinit();
@@ -759,6 +819,7 @@ pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense
                 l.experts = .{ .exl3 = .{ .layer = ex.layer, .bits = ex.bits } };
             }
             if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+            if (w.router_q8) try w.routerToQ8(f8.k.?, stream, l);
             if (opts.drop_immediate) {
                 pending_drops[i] = true;
                 dropped_files += flushExpertDrops(&ck, pending_drops, opts.identity);
@@ -782,7 +843,12 @@ pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense
     if (bf16_dense) {
         const head_t = try L.expect("unembed.weight", .{}, .bf16, &.{ padded, c.hidden });
         w.head = .{ .bf16 = .{ .ptr = try L.rows(head_t, v.lo, v.hi), .n = @intCast(v.len()), .k = c.hidden } };
-        if (w.head_fp8) w.head = try w.toQ8(f8.k.?, stream, w.head);
+        if (w.head_fp8) {
+            w.head = try w.toQ8(f8.k.?, stream, w.head);
+            if (f8.head_q4_cert and f8.k != null and f8.k.?.q8_tc and f8.k.?.q8_top1) {
+                try w.buildHeadQ4Cert(f8.k.?, stream);
+            }
+        }
     } else {
         w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
     }

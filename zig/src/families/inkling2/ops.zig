@@ -123,6 +123,10 @@ pub const Kernels = struct {
     q8_tc_f32: [2]cuda.Function,
     q8_tc_f32_cap: [2]cuda.Function,
     q8_tc_top1_cap: [2]cuda.Function,
+    q8_tc_top1_cap_pred: [2]cuda.Function,
+    head_q4_quant_q8: cuda.Function,
+    head_q4_cert_screen: [2]cuda.Function,
+    head_q4_cert_rescore: cuda.Function,
     q8_tc_set: [2]cuda.Function,
     q4a32_rows: cuda.Function,
     q4a32_expand: cuda.Function,
@@ -135,6 +139,7 @@ pub const Kernels = struct {
     q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
     route_v2: ?cuda.Function = null, // TF_INKLING2_ROUTE_V2 (default on): 96-CTA x 128t float4-ldcg topk r=1..4 router (0-ULP with route_batch)
+    route_q8_v2: cuda.Function, // TF_INKLING2_ROUTER_Q8 (opt-in): 96-CTA x 128t INT8 g128 router + float4-ldcg topk (r=1..32)
     route_vec: ?cuda.Function = null, // TF_INKLING2_ROUTE_VEC (default off): uint4 vectorized router (rows <= 32)
     route_batch: ?[2]cuda.Function = null, // TF_INKLING2_ROUTE_BATCH (default on, sm_80+): 0-ULP 2D cp.async multi-row router (rows 5..32)
     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
@@ -216,6 +221,10 @@ pub const Kernels = struct {
             .q8_tc_f32 = .{ try mod.function("tf_ink2_q8_tc_f32"), try mod.function("tf_ink2_q8_tc_f32_m2") },
             .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
             .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
+            .q8_tc_top1_cap_pred = .{ try mod.function("tf_ink2_q8_tc_top1_cap_pred"), try mod.function("tf_ink2_q8_tc_top1_cap_pred_m2") },
+            .head_q4_quant_q8 = try mod.function("tf_ink2_head_q4_quant_q8"),
+            .head_q4_cert_screen = .{ try mod.function("tf_ink2_head_q4_cert_screen_r1"), try mod.function("tf_ink2_head_q4_cert_screen_r4") },
+            .head_q4_cert_rescore = try mod.function("tf_ink2_head_q4_cert_rescore"),
             .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
             .q4a32_rows = try mod.function("tf_ink2_q4a32_rows"),
             .q4a32_expand = try mod.function("tf_ink2_q4a32_expand"),
@@ -226,6 +235,7 @@ pub const Kernels = struct {
             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
             .route = try mod.function("tf_ink2_route"),
             .route_v2 = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_V2", true)) try mod.function("tf_ink2_route_v2") else null,
+            .route_q8_v2 = try mod.function("tf_ink2_route_q8_v2"),
             .route_vec = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_VEC", false)) try mod.function("tf_ink2_route_vec") else null,
             .route_batch = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_BATCH", true) and try d.currentCapability() >= 80) .{ try mod.function("tf_ink2_route_batch_r4"), try mod.function("tf_ink2_route_batch_r8") } else null,
             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
@@ -406,6 +416,24 @@ pub fn fp8Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, scale: u64
 /// group-32 INT4: packed uint8 codes [n, k / 2] and __half2 {lo, scale} [n, k / 32]. k % 128 == 0.
 pub const Q8Linear = struct { codes: u64, scale: u64, n: u32, k: u32, q4: bool = false };
 
+/// Target-owned symmetric group-128 INT4 copy of the Q8 lm_head + exact outward error bounds for certified greedy top-1
+/// (`TF_INKLING2_HEAD_Q4_CERT=1`, opt-in). `codes` and `scale` match DSpark's `tf_ink2s_q4_quant_q8` byte-for-byte so
+/// DSpark can borrow them directly with 0 B duplicate VRAM.
+pub const HeadQ4Cert = struct {
+    codes: u64,
+    scale: u64,
+    e2_row: u64, // f32 [n]: exact outward ||W_q8[v] - W_q4[v]||_2
+    s_max: u64, // f32 [k / 128]: exact outward max_{v < real} delta[v, g]
+    alpha_err: u64, // f32 [1]: exact outward max_{v < real, g} delta[v, g] / |s4[v, g]|
+    n: u32,
+    k: u32,
+    real: u32,
+    vlo: u32,
+};
+
+pub const head_cert_ctas: usize = 192;
+pub const head_cert_cand_per_cta: usize = 2;
+
 pub const q8_group = 128;
 pub const q4_group = 32;
 
@@ -494,6 +522,120 @@ pub fn top1PartsCount(n: usize) usize {
 
 pub fn top1PartIdsOff(rows: usize, n: usize) usize {
     return std.mem.alignForward(usize, rows * top1PartsCount(n) * 4, 256);
+}
+
+/// Scratch offsets carved inside `b.logits` past `part_ids` for `TF_INKLING2_HEAD_Q4_CERT` (0 B extra VRAM).
+pub const HeadCertScratch = struct {
+    cert_ok: usize,
+    cand_ub: usize,
+    cand_id: usize,
+    cta_excl: usize,
+    end: usize,
+};
+
+pub fn headQ4CertScratch(rows: usize, n: usize) HeadCertScratch {
+    const part_ids_off = top1PartIdsOff(rows, n);
+    const cert_ok = std.mem.alignForward(usize, part_ids_off + rows * top1PartsCount(n) * 4, 256);
+    const cand_ub = std.mem.alignForward(usize, cert_ok + rows * 4, 256);
+    const cand_bytes = rows * head_cert_ctas * head_cert_cand_per_cta * 4;
+    const cand_id = std.mem.alignForward(usize, cand_ub + cand_bytes, 256);
+    const cta_excl = std.mem.alignForward(usize, cand_id + cand_bytes, 256);
+    const end = std.mem.alignForward(usize, cta_excl + rows * head_cert_ctas * 4, 256);
+    return .{ .cert_ok = cert_ok, .cand_ub = cand_ub, .cand_id = cand_id, .cta_excl = cta_excl, .end = end };
+}
+
+/// Load-time symmetric g128 INT4 quantization of Q8 head + exact outward certification bounds (`e2_row`, `s_max`, `alpha_err`).
+pub fn headQ4QuantQ8(
+    k: *const Kernels,
+    d: *const cuda.Driver,
+    s: cuda.Stream,
+    q8: Q8Linear,
+    codes: u64,
+    scale: u64,
+    e2_row: u64,
+    s_max: u64,
+    alpha_err: u64,
+    real: usize,
+) !void {
+    if (q8.q4 or q8.k % q8_group != 0 or q8.k > 4608) return error.Inkling2Fp8Rows;
+    const ng = q8.k / q8_group;
+    try d.check(d.api.cuMemsetD8Async(s_max, 0, ng * 4, s.handle), "cuMemsetD8Async(head_q4 s_max)");
+    try d.check(d.api.cuMemsetD8Async(alpha_err, 0, 4, s.handle), "cuMemsetD8Async(head_q4 alpha_err)");
+    var a: cuda.Args = .{};
+    for ([_]u64{ q8.codes, q8.scale, codes, scale, e2_row, s_max, alpha_err }) |v| a.add(v);
+    for ([_]i32{ int(q8.n), int(q8.k), int(real) }) |v| a.add(v);
+    try go(k.head_q4_quant_q8, s, .{ .x = q8.n }, 256, &a);
+}
+
+/// Exact certified Q4 pre-screen + bit-exact Q8 rescore + device-predicated graph-static Q8 fallback (`TF_INKLING2_HEAD_Q4_CERT`).
+/// Produces 0-ULP bit-identical greedy `(val, id)` to `q8dotTop1Cap` + `top1Parts` (0 host syncs, 0 B extra VRAM).
+pub fn q8dotTop1CapCert(
+    k: *const Kernels,
+    s: cuda.Stream,
+    x: u64,
+    w: Q8Linear,
+    hq: HeadQ4Cert,
+    buf: u64,
+    dst_bytes: usize,
+    rows: usize,
+    real: usize,
+    base: usize,
+    cap: f32,
+) !void {
+    if (w.q4 or rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0 or w.k > 4608) return error.Inkling2Fp8Rows;
+    if (hq.n != w.n or hq.k != w.k or hq.real != real) return error.Inkling2Fp8Rows;
+    const sc = headQ4CertScratch(rows, w.n);
+    if (sc.end > dst_bytes) return error.Inkling2Logits;
+    const part_ids = buf + top1PartIdsOff(rows, w.n);
+    const cert_ok = buf + sc.cert_ok;
+    const cand_ub = buf + sc.cand_ub;
+    const cand_id = buf + sc.cand_id;
+    const cta_excl = buf + sc.cta_excl;
+    // 1. Q4 certified pre-screen (G=192 CTAs x 2 cands, BR=1 for rows==1, BR=4 chunks for rows>1).
+    if (rows == 1) {
+        var sa: cuda.Args = .{};
+        for ([_]u64{ x, hq.codes, hq.scale, hq.e2_row, hq.s_max, hq.alpha_err, cand_ub, cand_id, cta_excl }) |v| sa.add(v);
+        for ([_]i32{ int(rows), int(real), int(w.k), 0 }) |v| sa.add(v);
+        try goDep(k, k.head_q4_cert_screen[0], s, .{ .x = @intCast(head_cert_ctas) }, 256, &sa);
+    } else {
+        var r_base: usize = 0;
+        while (r_base < rows) : (r_base += 4) {
+            var sa: cuda.Args = .{};
+            for ([_]u64{ x, hq.codes, hq.scale, hq.e2_row, hq.s_max, hq.alpha_err, cand_ub, cand_id, cta_excl }) |v| sa.add(v);
+            for ([_]i32{ int(rows), int(real), int(w.k), int(r_base) }) |v| sa.add(v);
+            try goDep(k, k.head_q4_cert_screen[1], s, .{ .x = @intCast(head_cert_ctas) }, 256, &sa);
+        }
+    }
+    // 2. Global top-64 merge + bit-identical Q8 TC rescore + sound certification + part fill on certify.
+    const n_blocks = top1PartsCount(w.n);
+    var ra: cuda.Args = .{};
+    for ([_]u64{ x, w.codes, w.scale, cand_ub, cand_id, cta_excl }) |v| ra.add(v);
+    for ([_]i32{ int(head_cert_ctas), int(w.k), int(real) }) |v| ra.add(v);
+    ra.add(@as(u32, @intCast(base)));
+    ra.add(cap);
+    ra.add(int(n_blocks));
+    for ([_]u64{ buf, part_ids, cert_ok }) |v| ra.add(v);
+    try go(k.head_q4_cert_rescore, s, .{ .x = @intCast(rows) }, 256, &ra);
+    // 3. Device-predicated graph-static full-Q8 fallback (exits in ~20 ns when all rows certified).
+    var fa: cuda.Args = .{};
+    for ([_]u64{ x, w.codes, w.scale, buf, part_ids, cert_ok }) |v| fa.add(v);
+    for ([_]i32{ int(rows), int(w.n), int(w.k), int(real) }) |v| fa.add(v);
+    fa.add(@as(u32, @intCast(base)));
+    fa.add(cap);
+    try goDep(k, k.q8_tc_top1_cap_pred[@intFromBool(rows > 16)], s, .{ .x = @intCast(n_blocks), .y = 1 }, 256, &fa);
+}
+
+/// Opt-in TF_INKLING2_ROUTER_Q8=1 fused Q8 router + sigmoid + warp-0 top-K (rows 1..32, 96 CTAs x 128t/row).
+pub fn routeQ8(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, scores: u64, bias: u64, pick: u64, wts: u64, done: u64, rows: usize, topk_k: usize, scale: f32) !void {
+    if (w.q4 or rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0 or w.n > 512) return error.Inkling2Fp8Rows;
+    var a: cuda.Args = .{};
+    for ([_]u64{ x, w.codes, w.scale, scores }) |v| a.add(v);
+    for ([_]i32{ int(w.n), int(w.k) }) |v| a.add(v);
+    for ([_]u64{ bias, pick, wts }) |v| a.add(v);
+    a.add(int(topk_k));
+    a.add(scale);
+    a.add(done);
+    try goDep(k, k.route_q8_v2, s, .{ .x = @intCast(rows), .y = @intCast((w.n + 3) / 4) }, 128, &a);
 }
 
 /// Fused Q8 TC lm_head + softcap + per-16-column-CTA greedy top-1 (writes partial vals/ids into `buf`).
@@ -862,4 +1004,16 @@ test "ops: routes() extends cutoff to rows <= 32 when route_vec or route_batch i
     k.route_batch = .{ .{ .d = undefined, .handle = null }, .{ .d = undefined, .handle = null } };
     try std.testing.expect(routes(&k, 32, 384, 4608, 8));
     try std.testing.expect(!routes(&k, 33, 384, 4608, 8));
+}
+
+test "ops: headQ4CertScratch fits inside b.logits for rows=1..32 with 0 B extra VRAM" {
+    const nv: usize = 100512;
+    for ([_]usize{ 1, 2, 4, 8, 16, 32 }) |rows| {
+        const sc = headQ4CertScratch(rows, nv);
+        try std.testing.expectEqual(@as(usize, 0), sc.cert_ok % 256);
+        try std.testing.expectEqual(@as(usize, 0), sc.cand_ub % 256);
+        try std.testing.expectEqual(@as(usize, 0), sc.cand_id % 256);
+        try std.testing.expectEqual(@as(usize, 0), sc.cta_excl % 256);
+        try std.testing.expect(sc.end <= rows * nv * 4);
+    }
 }

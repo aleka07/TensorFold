@@ -696,7 +696,11 @@ pub const Drafter = struct {
                 x.unembed = .{ .ptr = 0, .n = x.nv, .k = hidden };
                 if (x.phi_q4) try x.q4Phi() else try x.fp8Phi();
                 if (x.q4 and hidden % 128 == 0) {
-                    if (x.head) |h| switch (h) {
+                    if (e.w.head_q4) |hq| if (hq.n == x.nv and hq.k == hidden and hq.vlo == x.vlo) {
+                        // Borrow target's exact-same g128 symmetric INT4 head_q4 (0 B duplicate VRAM).
+                        x.head_q4 = .{ .ptr = 0, .n = hq.n, .k = hq.k, .codes = hq.codes, .scale = hq.scale, .q4 = true };
+                    };
+                    if (x.head_q4 == null) if (x.head) |h| switch (h) {
                         .q8 => |q| {
                             const ng = hidden / 128;
                             const codes = try x.alloc(q.n * (hidden / 2));

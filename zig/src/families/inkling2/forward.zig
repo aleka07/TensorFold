@@ -2282,11 +2282,16 @@ pub const Forward = struct {
                 } else {
                     try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
                 }
-                // TF_INKLING2_L2_STAGE: and the router's bf16 rows beside the exchange, the conv and the mlp mix
+                // TF_INKLING2_L2_STAGE: and the router's rows beside the exchange, the conv and the mlp mix
                 if (f.decode and f.m.launches.l2_stage) {
                     try sd.fork.record(s);
                     try sd.stream.wait(sd.fork);
-                    try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
+                    if (l.router_q8) |rq| {
+                        try ops.l2Prefetch(k, sd.stream, rq.codes, @as(usize, rq.n) * rq.k);
+                        try ops.l2Prefetch(k, sd.stream, rq.scale, @as(usize, rq.n) * (@as(usize, rq.k) / ops.q8_group) * 4);
+                    } else {
+                        try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
+                    }
                 }
                 try prof.mark(.o_proj_roce);
                 if (can_fuse_roce_cm and ar_bf16 and (nb + @intFromBool(boundary)) <= ops.max_blocks) {
@@ -2335,7 +2340,21 @@ pub const Forward = struct {
                 try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, exact);
             }
             try prof.mark(.router);
-            if (exact and ops.routes(k, @min(n, ops.q8_tc_rows_max), c.experts, h, c.topk) and @min(n, ops.q8_tc_rows_max) * 4 <= stage_tail) {
+            if (l.router_q8) |rq| {
+                const q_bytes = n * f.shape.heads * hd * 2;
+                const r_bytes = @as(usize, c.experts) * h * 2;
+                if (!exact and n >= 32 and k.router_gemm and f.m.bf16_gemm != null and q_bytes >= r_bytes) {
+                    try ops.q8Expand(k, s, rq, b.q);
+                    try f.m.bf16_gemm.?.run(s, .{ .ptr = b.q, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
+                    try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+                } else {
+                    var r0: usize = 0;
+                    while (r0 < n) : (r0 += ops.q8_tc_rows_max) {
+                        const m = @min(ops.q8_tc_rows_max, n - r0);
+                        try ops.routeQ8(k, s, b.normed + r0 * h * 2, rq, b.scores + r0 * c.experts * 4, l.bias, b.pick + r0 * c.topk * 4, b.wts + r0 * c.topk * 4, b.route_done, m, c.topk, c.route_scale);
+                    }
+                }
+            } else if (exact and ops.routes(k, @min(n, ops.q8_tc_rows_max), c.experts, h, c.topk) and @min(n, ops.q8_tc_rows_max) * 4 <= stage_tail) {
                 var r0: usize = 0;
                 while (r0 < n) : (r0 += ops.q8_tc_rows_max) {
                     const m = @min(ops.q8_tc_rows_max, n - r0);
@@ -2624,6 +2643,12 @@ pub const Forward = struct {
         if (n_head * nv * 4 > dst_bytes) return error.Inkling2Logits;
         if (greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
             const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
+            // Q4 cert reads Q4 weights once for n_head <= 4 (-0.85 ms at r=1, -0.57 ms at r=4); for n_head > 4,
+            // multiple screen_r4 passes exceed 1x Q8 weight bytes, so keep stock Q8 TC for r=5..32.
+            if (n_head <= 4) if (f.w.head_q4) |hq| if (hq.n == nv and hq.k == c.hidden and hq.real == real and dst_bytes >= ops.headQ4CertScratch(n_head, nv).end) {
+                try ops.q8dotTop1CapCert(k, s, normed, f.w.head.q8, hq, dst_logits, dst_bytes, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
+                return;
+            };
             try ops.q8dotTop1Cap(k, s, normed, f.w.head.q8, dst_logits, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
         } else if (k.q8_tc and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
             try ops.q8dotCap(k, s, normed, f.w.head.q8, dst_logits, n_head, c.logit_softcap);
@@ -3082,7 +3107,11 @@ pub const Forward = struct {
             try ops.mixWithPreOffset(k, s, mm0, pre.at(i, 1), 0);
 
             try prof.mark(.router);
-            try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, mlp_normed_sp, m_head_sp, b.scores, true);
+            const sp_router_ptr: u64 = if (l.router_q8) |rq| blk: {
+                try ops.q8Expand(k, s, rq, b.q);
+                break :blk b.q;
+            } else l.router;
+            try f.m.bf16_gemm.?.run(s, .{ .ptr = sp_router_ptr, .n = @intCast(c.experts), .k = @intCast(h) }, mlp_normed_sp, m_head_sp, b.scores, true);
             try ops.topkSig(k, s, b.scores, l.bias, pick_sp, wts_sp, m_head_sp, c.experts, c.topk, c.route_scale);
             const ex = l.experts.exl3;
             try experts.rotQuantRows(&f.m.experts, s, ex.layer, mlp_normed_sp, h, xq_sp, xsc_sp, m_head_sp);
@@ -3153,7 +3182,7 @@ pub const Forward = struct {
             try ops.mixWithPreOffset(k, s, mm1, pre.at(i, 1), m_head_sp);
 
             try prof.mark(.router);
-            try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, mlp_normed_sp + m_head_sp * h * 2, q_last, b.scores, true);
+            try f.m.bf16_gemm.?.run(s, .{ .ptr = sp_router_ptr, .n = @intCast(c.experts), .k = @intCast(h) }, mlp_normed_sp + m_head_sp * h * 2, q_last, b.scores, true);
             try ops.topkSig(k, s, b.scores, l.bias, pick_sp + m_head_sp * c.topk * 4, wts_sp + m_head_sp * c.topk * 4, q_last, c.experts, c.topk, c.route_scale);
             try experts.rotQuantRows(&f.m.experts, s, ex.layer, mlp_normed_sp + m_head_sp * h * 2, h, xq_sp + m_head_sp * h, xsc_sp + m_head_sp, q_last);
 
