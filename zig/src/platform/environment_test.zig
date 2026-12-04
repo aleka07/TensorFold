@@ -332,6 +332,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_ROUTE_V2", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_ROCE_FUSE_CM", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_ROCE_FUSE_CM", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_ROCE_CM_MR", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_ROCE_CM_MR", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_MOE_BAND2", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_MOE_BAND2", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_MOE_FP8_Y", .raw = "0", .n = 0 },

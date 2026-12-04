@@ -87,6 +87,7 @@ pub const Kernels = struct {
     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
     roce_ar_bf16: bool, // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
     roce_fuse_cm: bool, // TF_INKLING2_ROCE_FUSE_CM (default on): spin-hiding RoCE+conv+mix mega-kernel for r==1, C==4608
+    roce_cm_mr: bool, // TF_INKLING2_ROCE_CM_MR (default on): multi-row spin-hiding RoCE+conv+mix for r=2..8, C==4608
     moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
     moe_half: bool, // TF_INKLING2_MOE_HALF: the experts' whole swap beside the combine of this rank's own rows
     prompt_tail: cuda.Function,
@@ -168,6 +169,7 @@ pub const Kernels = struct {
             .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
             .roce_ar_bf16 = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_AR_BF16", true),
             .roce_fuse_cm = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_FUSE_CM", true),
+            .roce_cm_mr = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_CM_MR", true),
             .moe_pipe = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_PIPE", false),
             .moe_half = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_HALF", false),
             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),

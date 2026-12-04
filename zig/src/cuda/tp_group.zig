@@ -170,6 +170,19 @@ pub const Group = struct {
         return g.fast.?.allReduceConvMixC4608(s.handle, cm, nq);
     }
 
+    /// Whether the multi-row spin-hiding fused RoCE+conv+mix kernel (r = 2..8, C == 4608, non-RSAG) is available.
+    pub fn canRoceConvMixC4608Mr(g: *const Group, n_rows: usize) bool {
+        if (n_rows < 2 or n_rows > 8) return false;
+        const bytes = n_rows * 4608 * 2;
+        if (g.fast) |f| return f.fitsAllReduce(bytes) and bytes <= f.maxSliceBytes() and !f.canUseRsag(bytes);
+        return false;
+    }
+
+    /// Multi-row spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r = 2..8, C == 4608, nb <= 8).
+    pub fn allReduceConvMixC4608Mr(g: *const Group, s: Stream, cm: roce.Gather.ConvMixMrArgs, n_streams: usize, nq: usize) !void {
+        return g.fast.?.allReduceConvMixC4608Mr(s.handle, cm, n_streams, nq);
+    }
+
     /// Maximum single-launch RoCE slice bytes (0 if RoCE is inactive).
     pub fn maxRoceSliceBytes(g: *const Group) usize {
         if (g.fast) |f| return f.maxSliceBytes();

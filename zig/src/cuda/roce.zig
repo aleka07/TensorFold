@@ -202,6 +202,8 @@ pub const Gather = struct {
     f_rsag_f32_bf16: Function,
     f_ar_cm_nq1: Function,
     f_ar_cm_nq3: Function,
+    f_ar_cm_mr_nq1: Function = undefined,
+    f_ar_cm_mr_nq3: Function = undefined,
     f_gather_wait: Function = undefined,
     f_rs_halo_stage_tp2: Function = undefined,
     f_rs_halo_wait_reduce_tp2: Function = undefined,
@@ -257,6 +259,30 @@ pub const Gather = struct {
         eps: f32,
     };
     pub const conv_mix_smem_bytes: u32 = 77616;
+
+    /// Arguments for the multi-row spin-hiding fused RoCE-allreduce + conv + AttnRes mix kernel (r = 2..8, C == 4608, nb <= 8).
+    /// Layout matches `RoceConvMixMrArgs` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
+    pub const ConvMixMrArgs = extern struct {
+        ar_in: u64,
+        blocks_base: u64,
+        bx: u64,
+        resid: u64,
+        conv_state: u64,
+        conv_w: u64,
+        conv_hist: u64,
+        conv_segs: u64,
+        mix_query: u64,
+        mix_norm0: u64,
+        mix_norm1: u64,
+        mix_norm2: u64,
+        mix_out: u64,
+        nb_before: i32,
+        boundary: i32,
+        mode: i32,
+        eps: f32,
+        n_rows: i32,
+        n_segs: i32 = 1,
+    };
 
     /// Arguments for TP=2 Half-BW MoE input AG(Xq + Xsc + pick + wts) in global row order.
     /// Layout matches `RoceAgXqTp2Args` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
@@ -424,6 +450,10 @@ pub const Gather = struct {
         try g.f_ar_cm_nq1.allowDynamicShared(conv_mix_smem_bytes);
         g.f_ar_cm_nq3 = try g.module.function("roce_ar_conv_mix_c4608_nq3");
         try g.f_ar_cm_nq3.allowDynamicShared(conv_mix_smem_bytes);
+        g.f_ar_cm_mr_nq1 = try g.module.function("roce_ar_conv_mix_c4608_mr_nq1");
+        try g.f_ar_cm_mr_nq1.allowDynamicShared(conv_mix_smem_bytes);
+        g.f_ar_cm_mr_nq3 = try g.module.function("roce_ar_conv_mix_c4608_mr_nq3");
+        try g.f_ar_cm_mr_nq3.allowDynamicShared(conv_mix_smem_bytes);
         g.f_gather_wait = try g.module.function("roce_gather_wait");
         g.f_rs_halo_stage_tp2 = try g.module.function("roce_rs_bf16_halo_stage_tp2");
         g.f_rs_halo_wait_reduce_tp2 = try g.module.function("roce_rs_bf16_halo_wait_reduce_tp2");
@@ -2052,6 +2082,36 @@ pub const Gather = struct {
         a.add(@as(i32, g.world));
         const func = if (nq == 3) g.f_ar_cm_nq3 else g.f_ar_cm_nq1;
         try launch.launch(func, .{ .grid = .{ .x = 1 }, .block = .{ .x = 768 }, .shared = conv_mix_smem_bytes }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Multi-row spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r = 2..8, C == 4608, nb <= 8).
+    /// Launches `cm.n_rows` CTAs (1 CTA per row for full multi-SM parallelism across both multi-stream B=2..8 decode
+    /// and single-stream DSpark verify windows), 768 threads, 77,616 B dyn SMEM.
+    pub fn allReduceConvMixC4608Mr(g: *Gather, stream: abi.Stream, cm: ConvMixMrArgs, n_streams: usize, nq: usize) !void {
+        comptime std.debug.assert(@sizeOf(ConvMixMrArgs) == 128);
+        if (nq != 1 and nq != 3) return error.Misaligned;
+        if (cm.n_rows < 2 or cm.n_rows > 8 or n_streams < 1 or n_streams > @as(usize, @intCast(cm.n_rows))) return error.Misaligned;
+        const bytes = @as(usize, @intCast(cm.n_rows)) * 4608 * 2;
+        if (bytes > g.maxSliceBytes() or g.canUseRsag(bytes)) return error.Misaligned;
+        if (cm.ar_in % 16 != 0 or cm.blocks_base % 16 != 0 or cm.bx % 16 != 0 or cm.resid % 16 != 0 or cm.mix_out % 16 != 0) return error.Misaligned;
+        var cm_launch = cm;
+        cm_launch.n_segs = @intCast(n_streams);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(cm_launch);
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.flags);
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(spin_limit);
+        a.add(@as(i32, @intCast(g.plan.stripes)));
+        a.add(@as(i32, g.world));
+        const func = if (nq == 3) g.f_ar_cm_mr_nq3 else g.f_ar_cm_mr_nq1;
+        try launch.launch(func, .{ .grid = .{ .x = @intCast(cm.n_rows) }, .block = .{ .x = 768 }, .shared = conv_mix_smem_bytes }, .{ .handle = stream, .d = g.d }, &a);
         g.gathers += 1;
     }
 

@@ -1909,7 +1909,9 @@ pub const Forward = struct {
         var nb: usize = 0;
         const hd: usize = c.head_dim;
         const kvw = f.shape.kv * hd;
-        const can_fuse_roce_cm = !async_roce and n == 1 and h == 4608 and k.roce_fuse_cm and k.mix_cluster and k.mix_cl_c4608_v2 != null and f.canRoceAr(1) and (if (f.exchange.nccl.group) |g| g.canRoceConvMixC4608() else false);
+        const can_fuse_roce_cm_r1 = !async_roce and n == 1 and h == 4608 and k.roce_fuse_cm and k.mix_cluster and k.mix_cl_c4608_v2 != null and f.canRoceAr(1) and (if (f.exchange.nccl.group) |g| g.canRoceConvMixC4608() else false);
+        const can_fuse_roce_cm_mr = !async_roce and n >= 2 and n <= 8 and streams >= 1 and streams <= n and (f.decode_items == 0 or f.decode_items == p.ni) and h == 4608 and k.roce_cm_mr and k.mix_cluster and k.mix_cl_c4608_v2 != null and f.canRoceAr(n) and (if (f.exchange.nccl.group) |g| g.canRoceConvMixC4608Mr(n) else false);
+        const can_fuse_roce_cm = can_fuse_roce_cm_r1 or can_fuse_roce_cm_mr;
         var attn_mix_fused = false;
         var final_mix_fused = false;
         // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
@@ -2288,7 +2290,7 @@ pub const Forward = struct {
                 }
                 try prof.mark(.o_proj_roce);
                 if (can_fuse_roce_cm and ar_bf16 and (nb + @intFromBool(boundary)) <= ops.max_blocks) {
-                    try f.exchange.nccl.group.?.allReduceConvMixC4608(s, .{
+                    try f.runRoceConvMix(s, .{
                         .ar_in = b.ao,
                         .blocks_base = b.blocks,
                         .bx = b.x,
@@ -2306,7 +2308,7 @@ pub const Forward = struct {
                         .boundary = @intFromBool(boundary),
                         .mode = 1,
                         .eps = c.eps,
-                    }, 1);
+                    }, n, streams, 1);
                     if (boundary) nb += 1;
                     fused_o_cm = true;
                 } else {
@@ -2481,7 +2483,7 @@ pub const Forward = struct {
                     if (i + 1 < f.w.layers.len) {
                         const nl = &f.w.layers[i + 1];
                         if (nl.nq == 1 or nl.nq == 3) {
-                            try f.exchange.nccl.group.?.allReduceConvMixC4608(f.stream, .{
+                            try f.runRoceConvMix(f.stream, .{
                                 .ar_in = out,
                                 .blocks_base = b.blocks,
                                 .bx = b.x,
@@ -2499,12 +2501,12 @@ pub const Forward = struct {
                                 .boundary = 0,
                                 .mode = 2,
                                 .eps = c.eps,
-                            }, nl.nq);
+                            }, n, streams, nl.nq);
                             attn_mix_fused = true;
                             fused_mlp_cm = true;
                         }
                     } else if (!(f.skip_logits and !f.defer_head and f.taps == null)) {
-                        try f.exchange.nccl.group.?.allReduceConvMixC4608(f.stream, .{
+                        try f.runRoceConvMix(f.stream, .{
                             .ar_in = out,
                             .blocks_base = b.blocks,
                             .bx = b.x,
@@ -2522,7 +2524,7 @@ pub const Forward = struct {
                             .boundary = 0,
                             .mode = 2,
                             .eps = c.eps,
-                        }, 1);
+                        }, n, streams, 1);
                         final_mix_fused = true;
                         fused_mlp_cm = true;
                     }
@@ -2585,6 +2587,32 @@ pub const Forward = struct {
             const hr: usize = if (f.last_logits) n - 1 else 0; // rows before hr keep no logits
             try f.runHead(b.normed + hr * h * 2, n - hr, b.logits.ptr, b.logits.len, f.greedy_head);
         }
+    }
+
+    /// Dispatch r == 1 (`allReduceConvMixC4608`) or r = 2..8 (`allReduceConvMixC4608Mr`) spin-hiding RoCE+conv+mix.
+    fn runRoceConvMix(f: Forward, s: cuda.Stream, cm: cuda.roce.Gather.ConvMixArgs, n: usize, streams: usize, nq: usize) !void {
+        const g = f.exchange.nccl.group.?;
+        if (n == 1) return g.allReduceConvMixC4608(s, cm, nq);
+        return g.allReduceConvMixC4608Mr(s, .{
+            .ar_in = cm.ar_in,
+            .blocks_base = cm.blocks_base,
+            .bx = cm.bx,
+            .resid = cm.resid,
+            .conv_state = cm.conv_state,
+            .conv_w = cm.conv_w,
+            .conv_hist = cm.conv_hist,
+            .conv_segs = cm.conv_segs,
+            .mix_query = cm.mix_query,
+            .mix_norm0 = cm.mix_norm0,
+            .mix_norm1 = cm.mix_norm1,
+            .mix_norm2 = cm.mix_norm2,
+            .mix_out = cm.mix_out,
+            .nb_before = cm.nb_before,
+            .boundary = cm.boundary,
+            .mode = cm.mode,
+            .eps = cm.eps,
+            .n_rows = @intCast(n),
+        }, streams, nq);
     }
 
     /// Project `n_head` normalized rows into softcapped logits (or fused Q8 TC tile top-1 partials when `greedy_head`).
