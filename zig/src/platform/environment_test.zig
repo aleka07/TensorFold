@@ -140,6 +140,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
     .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_ROUTE_BATCH", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_ROUTE_BATCH", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_EXL3_COMBINE_BF16", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_EXL3_COMBINE_BF16", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_EXL3_DEC_W8", .raw = "0", .n = 0 },
