@@ -10,6 +10,9 @@ pub const dv = 128;
 pub const taps = 4;
 /// Windows of this many rows or more (prefill chunks) take the three-kernel chain (kda.WIDE_ROWS).
 pub const wide_rows = 64;
+/// L7b chunkwise WY KDA prefill (`tf_glm_kda_wy_c32_bf16_3t`): C=32 tokens/chunk, 512 threads, 95,872 B dynamic smem.
+pub const wy_threads: u32 = 512;
+pub const wy_smem: u32 = 95872;
 
 /// A model's KDA shape against the one the kernels are built for, refused before anything is allocated or launched.
 pub fn geometry(key_dim: usize, value_dim: usize, conv_taps: usize) error{KdaGeometry}!void {
@@ -24,11 +27,20 @@ pub const Kernels = struct {
     prep: cuda.Function,
     step: cuda.Function,
     out: cuda.Function,
+    wy: ?cuda.Function = null,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
 
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = undefined;
         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+        k.wy = null;
+        var wy_handle: cuda.abi.Function = null;
+        if (m.d.api.cuModuleGetFunction(&wy_handle, m.handle, "tf_glm_kda_wy_c32_bf16_3t") == cuda.abi.success) {
+            const wy_fn: cuda.Function = .{ .d = m.d, .handle = wy_handle };
+            if (wy_fn.allowDynamicShared(wy_smem)) |_| {
+                k.wy = wy_fn;
+            } else |_| {}
+        }
         k.pdl = false;
         return k;
     }
@@ -110,6 +122,28 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
     a.add(@as(c_int, @intCast(rows)));
     for ([_]u64{ s.out, s.state_out, s.k, s.v, s.g, s.b }) |v| a.add(v);
     try cuda.launch.launch(ks.chain, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = 1024 }, .pdl = ks.pdl }, stream, &a);
+}
+
+/// Chunkwise WY KDA prefill (`tf_glm_kda_wy_c32_bf16_3t`): leaves `c.p` (for convShift) and `c.state_in` untouched.
+pub fn wy(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, out: u64, state_out: u64) !void {
+    try validate(c, rows);
+    const f = ks.wy orelse return error.FormatNotLoaded;
+    var a: cuda.Args = .{};
+    a.add(@as(c_int, @intCast(c.heads)));
+    a.add(c.p);
+    a.add(@as(c_int, @intCast(c.p_stride)));
+    a.add(@as(c_int, @intCast(c.b_off)));
+    a.add(c.a);
+    a.add(@as(c_int, @intCast(c.a_stride)));
+    a.add(c.g);
+    a.add(@as(c_int, @intCast(c.g_stride)));
+    for ([_]u64{ c.conv_state, c.conv_w, c.state_in, c.a_log, c.dt_bias, c.norm_w }) |v| a.add(v);
+    a.add(c.eps);
+    a.add(c.lower);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(out);
+    a.add(state_out);
+    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = wy_threads }, .shared = wy_smem, .pdl = false }, stream, &a);
 }
 
 /// kda.replay: the state after the first `rows` saved rows, from state_in.

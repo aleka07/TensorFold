@@ -1,5 +1,6 @@
 // GLM keeps its existing image, entry points, bounds and compiler flags.
 #include "common/kda.cuh"
+#include "common/kda_wy.cuh"
 #include "glm_pdl.cuh"
 
 extern "C" __global__ void __launch_bounds__(1024) tf_glm_kda_chain(
@@ -56,4 +57,26 @@ extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out(
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out) {
     glm_pdl::enter();
     out_kernel_body(H, y_in, G, g_stride, norm_w, eps, out);
+}
+
+// L7b: Single-kernel fused C=32 chunkwise WY KDA prefill (3-term BF16 MMA, 95,872 B dynamic smem, 0 spills).
+// Grid: (H, 1, 1), Block: (512, 1, 1). Leaves P (for convShift) and state_in untouched; no const __restrict__ on producer buffers.
+extern "C" __global__ void __launch_bounds__(512, 1) tf_glm_kda_wy_c32_bf16_3t(
+        int H,
+        const __nv_bfloat16* P, int p_stride, int b_off,
+        const __nv_bfloat16* A, int a_stride,
+        const __nv_bfloat16* G, int g_stride,
+        const __nv_bfloat16* cs,
+        const float* cw,
+        const float* state_in,
+        const float* a_log,
+        const float* dt_bias,
+        const __nv_bfloat16* norm_w,
+        float eps, float lower, int rows,
+        __nv_bfloat16* out,
+        float* state_out) {
+    glm_pdl::enter();
+    glm_kda_wy::wy_c32_body<2, false>(
+        H, P, p_stride, b_off, A, a_stride, G, g_stride,
+        cs, cw, state_in, a_log, dt_bias, norm_w, eps, lower, rows, out, state_out);
 }

@@ -39,6 +39,7 @@ pub const Settings = struct {
     latent_mma: bool = true, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: 1 (L3a-2A+ BF16 prompt slots + FP32 shared combine) or 0 (default off)
     w8a8: bool = false, // TF_GLM_W8A8: 1 (L7a W8A8 INT8-IMMA prompt GEMMs for q8 linears) or 0 (default off)
+    kda_wy: bool = true, // TF_GLM_KDA_WY: 1 (L7b chunkwise WY KDA prefill) or 0 (stock prep/step/out)
 
     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
@@ -232,6 +233,12 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        if (get("TF_GLM_KDA_WY")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.kda_wy = true else if (std.mem.eql(u8, v, "0")) s.kda_wy = false else {
+                problem.* = "TF_GLM_KDA_WY: 0 or 1";
+                return error.BadSetting;
+            }
+        }
         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
@@ -305,6 +312,7 @@ pub const Fingerprint = extern struct {
     latent_mma: u32 = 1, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
     exl3_bf16_slots: u32 = 0, // TF_GLM_EXL3_BF16_SLOTS: 1 (EXL3 BF16 prompt slots + FP32 shared combine) or 0
     w8a8: u32 = 0, // TF_GLM_W8A8: 1 (W8A8 INT8-IMMA prompt GEMMs for q8 linears) or 0
+    kda_wy: u32 = 1, // TF_GLM_KDA_WY: 1 (L7b chunkwise WY KDA prefill) or 0 (stock)
     capacity: u64, // tokens a sequence holds
     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
     heat_low: f64,
@@ -349,6 +357,7 @@ pub const Fingerprint = extern struct {
         latent_mma,
         exl3_bf16_slots,
         w8a8,
+        kda_wy,
         capacity,
         heat_high,
         heat_low,
@@ -399,6 +408,7 @@ pub const Fingerprint = extern struct {
             .latent_mma = @intFromBool(s.latent_mma),
             .exl3_bf16_slots = @intFromBool(s.exl3_bf16_slots),
             .w8a8 = @intFromBool(s.w8a8),
+            .kda_wy = @intFromBool(s.kda_wy),
             .capacity = capacity,
             .heat_high = if (s.heat) |b| b.high_c else 0,
             .heat_low = if (s.heat) |b| b.low_c else 0,
@@ -451,6 +461,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "latent_mma",
             "exl3_bf16_slots",
             "w8a8",
+            "kda_wy",
             "capacity",
             "heat_high",
             "heat_low",
@@ -585,6 +596,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .latent_mma => "TF_GLM_LATENT_MMA",
         .exl3_bf16_slots => "TF_GLM_EXL3_BF16_SLOTS",
         .w8a8 => "TF_GLM_W8A8",
+        .kda_wy => "TF_GLM_KDA_WY",
         .capacity => "the sequence capacity (the context)",
         .heat_high => "TF_HEAT_HIGH",
         .heat_low => "TF_HEAT_LOW",

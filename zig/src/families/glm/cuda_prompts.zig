@@ -56,6 +56,9 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
     if (comptime @hasField(Forward, "w8a8") and @hasField(@TypeOf(e.settings), "w8a8")) {
         f.w8a8 = e.settings.w8a8;
     }
+    if (comptime @hasField(Forward, "kda_wy") and @hasField(@TypeOf(e.settings), "kda_wy")) {
+        f.kda_wy = e.settings.kda_wy;
+    }
     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
         f.kv = e.kvCtx();

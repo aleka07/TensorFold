@@ -15,6 +15,7 @@ pub const Set = struct {
     prompt: bool = false,
     mla_fused: bool = true,
     latent_mma: bool = true,
+    kda_wy: bool = true,
     w8a8: ?mm_mod.W8a8Scratch = null,
     linear: cuda.qlinear.Linear = .{},
     copy_rows: ?cuda.Function = null,

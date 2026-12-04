@@ -88,7 +88,7 @@ pub fn bodyProfile(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l
     if (o_site) |at| try at.fork(stream); // TF_GLM_L2PF: o read into L2 while the chain runs
     stamp = prof.span(profile, stream, .kda);
     defer stamp.end();
-    try chainRows(ks, stream, l, s, rows, conv_state, state_in, wide);
+    try chainRows(ks, stream, l, s, rows, conv_state, state_in, wide, prompt and set.kda_wy);
     if (prompt) try glue.convShift(set, stream, conv_state, s.p, rows, rows * l.matWidth(), l.matWidth(), 1, 3 * l.heads * kda.dk);
 }
 
@@ -129,10 +129,14 @@ fn columns(set: glue.Set, stream: cuda.Stream, src: u64, cols: usize, dst: u64, 
 }
 
 /// The chain over `rows` projected rows (s.p, s.ka, s.kg) on one sequence's conv window and recurrent state.
-pub fn chainRows(ks: *const kda.Kernels, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, conv_state: u64, state_in: u64, wide: bool) !void {
+/// When `wy` is true (prompt passes with TF_GLM_KDA_WY=1) and the WY kernel loaded with 95,872 B opt-in smem,
+/// dispatches `tf_glm_kda_wy_c32_bf16_3t` strictly on the prompt flag (never on `rows`), leaving `s.p` (for convShift)
+/// and `state_in` untouched; otherwise falls back cleanly to stock `chain` / 3-kernel `prep/step/out`.
+pub fn chainRows(ks: *const kda.Kernels, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, conv_state: u64, state_in: u64, wide: bool, wy: bool) !void {
     const n = l.heads * kda.dk;
     const fa = 3 * n;
     const c: kda.Chain = .{ .p = s.p, .p_stride = l.matWidth(), .b_off = fa + 2 * kda.dk, .a = s.ka, .a_stride = n, .g = s.kg, .g_stride = n, .conv_state = conv_state, .conv_w = l.conv_w, .state_in = state_in, .a_log = l.a_log, .dt_bias = l.dt_bias, .norm_w = l.norm_w, .eps = l.eps, .lower = l.lower, .heads = l.heads };
+    if (wy and ks.wy != null) return kda.wy(ks, stream, c, rows, s.saves.out, s.saves.state_out);
     try kda.chain(ks, stream, c, rows, s.saves, if (wide or rows >= kda.wide_rows) s.wide else null);
 }
 

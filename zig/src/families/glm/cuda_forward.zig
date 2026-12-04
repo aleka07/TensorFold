@@ -167,6 +167,7 @@ pub const Forward = struct {
     latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: EXL3 BF16 prompt slots + FP32 shared combine
     w8a8: bool = false, // TF_GLM_W8A8: opt-in W8A8 INT8-IMMA prompt GEMMs for q8 linears
+    kda_wy: bool = true, // TF_GLM_KDA_WY: L7b chunkwise WY KDA prefill (1: on, 0: stock prep/step/out)
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -178,7 +179,7 @@ pub const Forward = struct {
     }
 
     pub fn setFor(f: *const Forward, r: Rank) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = r.b.prefill, .mla_fused = f.mla_fused, .latent_mma = f.latent_mma, .w8a8 = if (f.w8a8 and r.b.prefill) r.b.w8a8 else null, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = r.b.prefill, .mla_fused = f.mla_fused, .latent_mma = f.latent_mma, .kda_wy = f.kda_wy, .w8a8 = if (f.w8a8 and r.b.prefill) r.b.w8a8 else null, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
     }
 
     /// Zeroes each rank's W8A8 non-finite latch once per prompt pass on stream (zero host sync stalls).

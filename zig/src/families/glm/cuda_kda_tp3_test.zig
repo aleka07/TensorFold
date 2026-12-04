@@ -85,3 +85,81 @@ test "GLM TP3: real KDA projections accept uneven shares and retain aligned tile
         };
     };
 }
+
+test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GLM_KDA_WY=0 fallback" {
+    const Rec = struct {
+        var ids: [8]usize = undefined;
+        var grids: [8][3]u32 = undefined;
+        var blocks: [8]u32 = undefined;
+        var shared: [8]u32 = undefined;
+        var n: usize = 0;
+        fn launch(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, smem: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
+            ids[n] = @intFromPtr(f);
+            grids[n] = .{ gx, gy, gz };
+            blocks[n] = bx;
+            shared[n] = smem;
+            n += 1;
+            return cuda.abi.success;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Rec.launch;
+    d.api.cuLaunchKernelEx = @import("cuda_pdl.zig").forwardEx(Rec.launch);
+    d.func_name = null;
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    const ks: cuda.kda.Kernels = .{
+        .chain = function(&d, 10),
+        .replay = function(&d, 11),
+        .replay_layers = function(&d, 12),
+        .prep = function(&d, 13),
+        .step = function(&d, 14),
+        .out = function(&d, 15),
+        .wy = function(&d, 16),
+        .pdl = false,
+    };
+    const l = layer(32, 4096);
+    const scratch: kda.Scratch = .{
+        .p = 0x10000,
+        .ka = 0x20000,
+        .kg = 0x30000,
+        .saves = .{ .out = 0x40000, .state_out = 0x50000, .k = 0x60000, .v = 0x70000, .g = 0x80000, .b = 0x90000 },
+        .wide = .{ .q = 0xa0000, .y = 0xb0000 },
+        .mm_part = 0xc0000,
+    };
+
+    // Prompt + TF_GLM_KDA_WY=1: WY kernel dispatches for ANY row count (1, 17, 63, 64, 65, 2048, 4096 -> G4)
+    for ([_]usize{ 1, 17, 63, 64, 65, 2048, 4096 }) |rows| {
+        Rec.n = 0;
+        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true);
+        try std.testing.expectEqual(@as(usize, 1), Rec.n);
+        try std.testing.expectEqual(@as(usize, 16), Rec.ids[0]);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, Rec.grids[0]);
+        try std.testing.expectEqual(@as(u32, 512), Rec.blocks[0]);
+        try std.testing.expectEqual(@as(u32, 95872), Rec.shared[0]);
+    }
+
+    // TF_GLM_KDA_WY=0 (wy=false) at rows >= 64: clean fallback to stock 3-kernel prep/step/out
+    Rec.n = 0;
+    try kda.chainRows(&ks, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, false);
+    try std.testing.expectEqual(@as(usize, 3), Rec.n);
+    try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
+
+    // Decode (!prompt => wy=false) at rows < 64: wide=false -> chain; wide=true -> prep/step/out
+    Rec.n = 0;
+    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, false, false);
+    try std.testing.expectEqual(@as(usize, 1), Rec.n);
+    try std.testing.expectEqual(@as(usize, 10), Rec.ids[0]);
+
+    Rec.n = 0;
+    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, true, false);
+    try std.testing.expectEqual(@as(usize, 3), Rec.n);
+    try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
+
+    // Smaller-smem device (ks.wy == null): clean fallback to stock prep/step/out even when wy=true
+    var no_wy = ks;
+    no_wy.wy = null;
+    Rec.n = 0;
+    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true);
+    try std.testing.expectEqual(@as(usize, 3), Rec.n);
+    try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
+}

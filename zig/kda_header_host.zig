@@ -5,4 +5,10 @@ const kda = @import("cuda").kda;
 test "shared KDA: kda.zig's dk, dv and taps are kda.cuh's DK, DV and TAPS" {
     const line = std.fmt.comptimePrint("constexpr int DK = {d}, DV = {d}, TAPS = {d};", .{ kda.dk, kda.dv, kda.taps });
     try std.testing.expect(std.mem.indexOf(u8, @embedFile("kernels/cuda/common/kda.cuh"), line) != null);
+    const wy_src = @embedFile("kernels/cuda/common/kda_wy.cuh");
+    const wy_smem = std.fmt.comptimePrint("static_assert(sizeof(WySmemC32) == {d},", .{kda.wy_smem});
+    try std.testing.expect(std.mem.indexOf(u8, wy_src, wy_smem) != null);
+    try std.testing.expect(std.mem.indexOf(u8, wy_src, std.fmt.comptimePrint("constexpr int DK = {d};", .{kda.dk})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, wy_src, std.fmt.comptimePrint("constexpr int DV = {d};", .{kda.dv})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, wy_src, std.fmt.comptimePrint("constexpr int TAPS = {d};", .{kda.taps})) != null);
 }

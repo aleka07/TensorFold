@@ -127,3 +127,102 @@ test "shared KDA: a model's head widths and conv taps other than the kernels' ar
     for ([_][3]usize{ .{ 64, 128, 4 }, .{ 128, 64, 4 }, .{ 256, 256, 4 }, .{ 128, 128, 3 }, .{ 128, 128, 5 }, .{ 0, 0, 0 } }) |g|
         try std.testing.expectError(error.KdaGeometry, kda.geometry(g[0], g[1], g[2]));
 }
+
+test "shared KDA: chunkwise WY loads with allowDynamicShared(95872), launches exact 19-arg ABI, and tolerates unsupported smem" {
+    const WyCapture = struct {
+        var optin_attr: cuda.abi.FunctionAttribute = @enumFromInt(0);
+        var optin_bytes: c_int = 0;
+        var optin_ok: bool = true;
+        var calls: usize = 0;
+        var last: Record = .{};
+
+        fn get(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) cuda.abi.Result {
+            const span = std.mem.span(name);
+            const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "wy_c32_bf16_3t" };
+            inline for (names, 1..) |suffix, id| if (std.mem.eql(u8, span, "tf_glm_kda_" ++ suffix)) {
+                out.* = @ptrFromInt(id);
+                return 0;
+            };
+            return 500;
+        }
+        fn setAttr(_: cuda.abi.Function, attr: cuda.abi.FunctionAttribute, val: c_int) callconv(.c) cuda.abi.Result {
+            optin_attr = attr;
+            optin_bytes = val;
+            return if (optin_ok) 0 else 1;
+        }
+        fn errName(_: cuda.abi.Result, out: *?[*:0]const u8) callconv(.c) cuda.abi.Result {
+            out.* = "CUDA_ERROR_INVALID_VALUE";
+            return 0;
+        }
+        fn errStr(_: cuda.abi.Result, out: *?[*:0]const u8) callconv(.c) cuda.abi.Result {
+            out.* = "invalid value";
+            return 0;
+        }
+        fn launch(f: cuda.abi.Function, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared: u32, stream: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
+            const widths = [_]u8{ 4, 8, 4, 4, 8, 4, 8, 4, 8, 8, 8, 8, 8, 8, 4, 4, 4, 8, 8 };
+            var r: Record = .{ .id = @intFromPtr(f), .grid = .{ gx, gy, gz }, .block = .{ bx, by, bz }, .shared = shared, .stream = @intFromPtr(stream) };
+            for (widths, 0..) |w, i| {
+                const p: [*]const u8 = @ptrCast(args.?[i].?);
+                r.args[i] = if (w == 8) std.mem.readInt(u64, p[0..8], .little) else std.mem.readInt(u32, p[0..4], .little);
+            }
+            last = r;
+            calls += 1;
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuModuleGetFunction = WyCapture.get;
+    d.api.cuFuncSetAttribute = WyCapture.setAttr;
+    d.api.cuLaunchKernel = WyCapture.launch;
+    d.api.cuGetErrorName = WyCapture.errName;
+    d.api.cuGetErrorString = WyCapture.errStr;
+    const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x5678) };
+
+    WyCapture.optin_ok = true;
+    WyCapture.optin_bytes = 0;
+    const ks = try kda.Kernels.load(.{ .d = &d, .handle = null });
+    try std.testing.expect(ks.wy != null);
+    try std.testing.expectEqual(cuda.abi.FunctionAttribute.max_dynamic_shared_size_bytes, WyCapture.optin_attr);
+    try std.testing.expectEqual(@as(c_int, 95872), WyCapture.optin_bytes);
+
+    const heads: usize = 32;
+    const n = heads * kda.dk;
+    const c: kda.Chain = .{
+        .heads = heads,
+        .p = 0x1111,
+        .p_stride = 3 * n + 256 + heads,
+        .b_off = 3 * n + 256,
+        .a = 0x2222,
+        .a_stride = n,
+        .g = 0x3333,
+        .g_stride = n,
+        .conv_state = 0x4444,
+        .conv_w = 0x5555,
+        .state_in = 0x6666,
+        .a_log = 0x7777,
+        .dt_bias = 0x8888,
+        .norm_w = 0x9999,
+        .eps = 1e-5,
+        .lower = -5.0,
+    };
+    for ([_]usize{ 1, 31, 32, 33, 63, 64, 65, 2048, 4096 }) |rows| {
+        WyCapture.calls = 0;
+        try kda.wy(&ks, stream, c, rows, 0xaaaa, 0xbbbb);
+        try std.testing.expectEqual(@as(usize, 1), WyCapture.calls);
+        try std.testing.expectEqual(@as(usize, 7), WyCapture.last.id);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, WyCapture.last.grid);
+        try std.testing.expectEqual([3]u32{ 512, 1, 1 }, WyCapture.last.block);
+        try std.testing.expectEqual(@as(u32, 95872), WyCapture.last.shared);
+        try std.testing.expectEqual(@as(u64, heads), WyCapture.last.args[0]);
+        try std.testing.expectEqual(@as(u64, 0x1111), WyCapture.last.args[1]);
+        try std.testing.expectEqual(@as(u64, 0x6666), WyCapture.last.args[10]);
+        try std.testing.expectEqual(@as(u64, rows), WyCapture.last.args[16]);
+        try std.testing.expectEqual(@as(u64, 0xaaaa), WyCapture.last.args[17]);
+        try std.testing.expectEqual(@as(u64, 0xbbbb), WyCapture.last.args[18]);
+    }
+
+    // Smaller-smem device: cuFuncSetAttribute failure leaves wy == null without failing Kernels.load.
+    var no_wy = ks;
+    no_wy.wy = null;
+    try std.testing.expectError(error.FormatNotLoaded, kda.wy(&no_wy, stream, c, 64, 0xaaaa, 0xbbbb));
+}

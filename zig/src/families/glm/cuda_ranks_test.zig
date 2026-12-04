@@ -91,6 +91,8 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are 
     try std.testing.expectEqual(Mismatch{ .field = .exl3_bf16_slots, .rank = 1 }, mismatch(&all).?);
     all[1] = Fingerprint.of(2, 1, .{ .w8a8 = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
     try std.testing.expectEqual(Mismatch{ .field = .w8a8, .rank = 1 }, mismatch(&all).?);
+    all[1] = Fingerprint.of(2, 1, .{ .kda_wy = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+    try std.testing.expectEqual(Mismatch{ .field = .kda_wy, .rank = 1 }, mismatch(&all).?);
 }
 
 test "TF_GLM_TOPK_TAU, _MIN, _RENORM: off by default, bounded parsing, refusals and rank agreement" {
@@ -254,6 +256,29 @@ test "TF_GLM_W8A8: off by default, 0 or 1, requires TF_GLM_MM=1, bad value refus
     try std.testing.expectEqualStrings("TF_GLM_W8A8=1 requires TF_GLM_MM=1", problem);
 }
 
+test "TF_GLM_KDA_WY: on by default, 0 or 1, bad value refused" {
+    const Env = struct {
+        fn empty(_: [:0]const u8) ?[]const u8 {
+            return null;
+        }
+        fn off(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_KDA_WY")) "0" else null;
+        }
+        fn on(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_KDA_WY")) "1" else null;
+        }
+        fn bad_v(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_KDA_WY")) "yes" else null;
+        }
+    };
+    var problem: []const u8 = "";
+    try std.testing.expect((try Settings.read(&Env.empty, &problem)).kda_wy);
+    try std.testing.expect(!(try Settings.read(&Env.off, &problem)).kda_wy);
+    try std.testing.expect((try Settings.read(&Env.on, &problem)).kda_wy);
+    try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
+    try std.testing.expectEqualStrings("TF_GLM_KDA_WY: 0 or 1", problem);
+}
+
 /// A world seen from `rank`: a group that sends to or receives from a rank it cannot reach fails at its end.
 pub const Fabric = struct {
     pub var world: usize = 4;
@@ -363,7 +388,7 @@ test "every media limit is part of the ranks' agreement" {
 test "every scheduling and identity field that differs stops the ranks" {
     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "latent_mma", "exl3_bf16_slots", "w8a8", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "latent_mma", "exl3_bf16_slots", "w8a8", "kda_wy", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
         var all = [_]Fingerprint{ zero, one };
         @field(all[1], name) += 1;
         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
