@@ -170,7 +170,7 @@ pub const Engine = struct {
         var m = try fw.Modules.load(d, ctx, block32);
         errdefer m.deinit();
         const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
-        var pieces = try fw.Pieces.init(d, o.settings.pieces, pair);
+        var pieces = try fw.Pieces.init(d, o.settings.pieces, pair, o.settings.solo);
         errdefer pieces.deinit();
         if (o.settings.layers > c.layers) return error.BadLayers;
         const layers = try a.alloc(u32, if (o.settings.layers > 0) o.settings.layers else c.layers);

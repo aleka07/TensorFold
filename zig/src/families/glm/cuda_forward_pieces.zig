@@ -36,10 +36,11 @@ pub const Pieces = struct {
     shared: [max_pieces]cuda.Event, // split: every rank's glued rows of a piece in
     owns_side: bool = true, // a paired step's second chunk (initTwin) runs on the first's side stream
 
-    /// With `pair` (TF_GLM_PROMPT_PAIR) the side stream runs at the highest priority, ahead of the main stream's grids.
-    pub fn init(d: *const cuda.Driver, count: usize, pair: bool) !Pieces {
+    /// With `pair` (TF_GLM_PROMPT_PAIR) or `solo` (TF_GLM_PROMPT_SOLO), the side stream runs at the highest priority,
+    /// ahead of the main stream's grids, so overlapped piece exchanges are not starved behind compute kernels.
+    pub fn init(d: *const cuda.Driver, count: usize, pair: bool, solo: bool) !Pieces {
         if (count == 0 or count > max_pieces) return error.BadPieces;
-        return make(d, count, if (pair) try cuda.Stream.initPriority(d, .highest) else try cuda.Stream.init(d, false), true);
+        return make(d, count, if (pair or solo) try cuda.Stream.initPriority(d, .highest) else try cuda.Stream.init(d, false), true);
     }
 
     /// A paired step's second chunk on `of`'s side stream: every rank posts both chunks' exchanges in one order.

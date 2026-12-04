@@ -793,3 +793,77 @@ test "GLM FP8 KV: W8A8 scratch allocates xq, xa, exceptional only on prefill whe
     defer twin.deinit();
     try t.expectEqual(sc, twin.w8a8.?);
 }
+
+test "GLM FP8 KV: OVERLAP_PIECES side stream uses highest priority when pair or solo is set" {
+    const pieces_mod = @import("cuda_forward_pieces.zig");
+    const StreamMock = struct {
+        var default_calls: usize = 0;
+        var priority_calls: usize = 0;
+        var last_flags: c_uint = 0;
+        var last_priority: c_int = 0;
+        fn getRange(least: *c_int, greatest: *c_int) callconv(.c) c_int {
+            least.* = 0;
+            greatest.* = -5;
+            return 0;
+        }
+        fn createDefault(out: *cuda.abi.Stream, flags: c_uint) callconv(.c) c_int {
+            default_calls += 1;
+            last_flags = flags;
+            out.* = @ptrFromInt(0x1000);
+            return 0;
+        }
+        fn createPriority(out: *cuda.abi.Stream, flags: c_uint, priority: c_int) callconv(.c) c_int {
+            priority_calls += 1;
+            last_flags = flags;
+            last_priority = priority;
+            out.* = @ptrFromInt(0x2000);
+            return 0;
+        }
+        fn syncStream(_: cuda.abi.Stream) callconv(.c) c_int {
+            return 0;
+        }
+        fn destroyStream(_: cuda.abi.Stream) callconv(.c) c_int {
+            return 0;
+        }
+        fn createEvent(out: *cuda.abi.Event, _: c_uint) callconv(.c) c_int {
+            out.* = @ptrFromInt(0x3000);
+            return 0;
+        }
+        fn destroyEvent(_: cuda.abi.Event) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuCtxGetStreamPriorityRange = StreamMock.getRange;
+    d.api.cuStreamCreate = StreamMock.createDefault;
+    d.api.cuStreamCreateWithPriority = StreamMock.createPriority;
+    d.api.cuStreamSynchronize = StreamMock.syncStream;
+    d.api.cuStreamDestroy_v2 = StreamMock.destroyStream;
+    d.api.cuEventCreate = StreamMock.createEvent;
+    d.api.cuEventDestroy_v2 = StreamMock.destroyEvent;
+
+    StreamMock.default_calls = 0;
+    StreamMock.priority_calls = 0;
+    var p_none = try pieces_mod.Pieces.init(&d, 4, false, false);
+    p_none.deinit();
+    try t.expectEqual(@as(usize, 1), StreamMock.default_calls);
+    try t.expectEqual(@as(usize, 0), StreamMock.priority_calls);
+
+    var p_solo = try pieces_mod.Pieces.init(&d, 4, false, true);
+    p_solo.deinit();
+    try t.expectEqual(@as(usize, 1), StreamMock.default_calls);
+    try t.expectEqual(@as(usize, 1), StreamMock.priority_calls);
+    try t.expectEqual(@as(c_int, -5), StreamMock.last_priority);
+    try t.expectEqual(cuda.abi.stream_non_blocking, StreamMock.last_flags);
+
+    var p_pair = try pieces_mod.Pieces.init(&d, 4, true, false);
+    p_pair.deinit();
+    try t.expectEqual(@as(usize, 1), StreamMock.default_calls);
+    try t.expectEqual(@as(usize, 2), StreamMock.priority_calls);
+    try t.expectEqual(@as(c_int, -5), StreamMock.last_priority);
+
+    var p_both = try pieces_mod.Pieces.init(&d, 4, true, true);
+    p_both.deinit();
+    try t.expectEqual(@as(usize, 1), StreamMock.default_calls);
+    try t.expectEqual(@as(usize, 3), StreamMock.priority_calls);
+}
