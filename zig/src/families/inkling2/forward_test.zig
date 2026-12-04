@@ -375,23 +375,31 @@ test "forward: canSpPrefill enforces strict fail-closed TP4 EXL3 ring gate and f
 
     const p8192: fw.Plan = .{ .n = 8192, .ni = 1, .nt = 768, .last = 40959, .stride = 16, .async_slices = 4 };
     const p4096: fw.Plan = .{ .n = 4096, .ni = 1, .nt = 384, .last = 40959, .stride = 16, .async_slices = 2 };
-    const p2176: fw.Plan = .{ .n = 2176, .ni = 1, .nt = 204, .last = 40959, .stride = 16, .async_slices = 2 };
+    const p4082: fw.Plan = .{ .n = 4082, .ni = 1, .nt = 383, .last = 40959, .stride = 16, .async_slices = 2 };
+    const p3068: fw.Plan = .{ .n = 3068, .ni = 1, .nt = 288, .last = 62459, .stride = 16, .async_slices = 2 };
+    const p2341: fw.Plan = .{ .n = 2341, .ni = 1, .nt = 220, .last = 31012, .stride = 16, .async_slices = 2 };
+    const p2060: fw.Plan = .{ .n = 2060, .ni = 1, .nt = 194, .last = 40959, .stride = 16, .async_slices = 2 };
+    const p2059: fw.Plan = .{ .n = 2059, .ni = 1, .nt = 194, .last = 40959, .stride = 16, .async_slices = 2 };
     const p2048: fw.Plan = .{ .n = 2048, .ni = 1, .nt = 192, .last = 40959, .stride = 16, .async_slices = 0 };
     const p2049: fw.Plan = .{ .n = 2049, .ni = 1, .nt = 193, .last = 40959, .stride = 16, .async_slices = 2 };
     const p1025: fw.Plan = .{ .n = 1025, .ni = 1, .nt = 97, .last = 40959, .stride = 16, .async_slices = 0 };
 
-    // Positive: 8192, 4096, 2176 (all % 128 == 0, async_slices >= 2)
+    // Positive: aligned (8192, 4096) AND unaligned tails with m_last >= 12 (4082, 3068, 2341, 2060, 2112)
     try std.testing.expect(f.canSpPrefill(p8192));
     try std.testing.expect(f.canSpPrefill(p4096));
-    try std.testing.expect(f.canSpPrefill(p2176));
+    try std.testing.expect(f.canSpPrefill(p4082));
+    try std.testing.expect(f.canSpPrefill(p3068));
+    try std.testing.expect(f.canSpPrefill(p2341));
+    try std.testing.expect(f.canSpPrefill(p2060));
+    var p2112 = p2060;
+    p2112.n = 2112;
+    try std.testing.expect(f.canSpPrefill(p2112));
 
-    // Negative: <= 2048, uneven tails (1025, 2049, 2112), ni > 1, decode, exact_mode, hist, images
+    // Negative: <= 2048, m_last < 12 (2049, 2059, 1025), ni > 1, decode, exact_mode, hist, images
     try std.testing.expect(!f.canSpPrefill(p2048));
     try std.testing.expect(!f.canSpPrefill(p2049));
+    try std.testing.expect(!f.canSpPrefill(p2059));
     try std.testing.expect(!f.canSpPrefill(p1025));
-    var p_odd = p2176;
-    p_odd.n = 2112;
-    try std.testing.expect(!f.canSpPrefill(p_odd));
     var p_many = p8192;
     p_many.ni = 2;
     try std.testing.expect(!f.canSpPrefill(p_many));
@@ -432,14 +440,18 @@ test "forward: canSpPrefill enforces strict fail-closed TP4 EXL3 ring gate and f
     ex_layer.experts = .{ .modelopt = undefined };
     try std.testing.expect(!f.canSpPrefill(p8192));
 
-    // Wave 3B Leap #2 sub-band sizing across 2176, 4096, 8192 (sub_cbs=6), 16384 (sub_cbs=3), 32768 (sub_cbs=1), and undersized cap.
+    // Wave 4B 6 x 3-cb sub-band sizing across unaligned tails, 8K (sub_cbs=3), 16K (sub_cbs=3!), 32K (sub_cbs=1), and rejected sizes.
     const cap_24_5m: usize = 24 * 1024 * 1024 + 512 * 1024;
-    try std.testing.expectEqual(@as(usize, 6), fw.Forward.spBandSubCbs(2176, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 6), fw.Forward.spBandSubCbs(4096, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 6), fw.Forward.spBandSubCbs(8192, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spBandSubCbs(16384, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 1), fw.Forward.spBandSubCbs(32768, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spBandSubCbs(65536, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spBandSubCbs(2049, cap_24_5m));
-    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spBandSubCbs(1024, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spCombineSubCbs(2060, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spCombineSubCbs(2341, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spCombineSubCbs(3068, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spCombineSubCbs(4082, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spCombineSubCbs(8192, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spCombineSubCbs(16384, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 1), fw.Forward.spCombineSubCbs(32768, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spCombineSubCbs(65536, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spCombineSubCbs(2059, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spCombineSubCbs(2049, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spCombineSubCbs(2048, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spCombineSubCbs(1024, cap_24_5m));
 }

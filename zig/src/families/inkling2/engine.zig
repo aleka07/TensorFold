@@ -1261,6 +1261,68 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
     return if (rest < @import("experts.zig").prompt_from) n - prompt_rows else n;
 }
 
+/// For TP4 SP prefill (`n > prompt_rows` with final slice `>= 12`), when a wide pass (`n >= 3 * prompt_rows`, multiple
+/// of `prompt_rows`) would leave a next segment of `12..prompt_rows` rows before the nearest prompt-cache mark or
+/// prompt end (falling below the `n > prompt_rows` SP threshold, e.g. `8192 + 2034` on cold 62.5K with 14-token header),
+/// trim one `prompt_rows` step so both passes stay SP-eligible (`6144 + 4082`) while hitting every mark identically.
+pub fn spRebalance(n: usize, at: usize, marks: []const u32, len: usize) usize {
+    if (n < 3 * prompt_rows or n % prompt_rows != 0) return n;
+    var target: usize = len;
+    for (marks) |m| {
+        const mu: usize = m;
+        if (mu == at + n) return n; // exact mark at pass end: never split away from it
+        if (mu > at and mu < target) target = mu;
+    }
+    if (target <= at + n) return n;
+    const rem = target - (at + n);
+    return if (rem >= 12 and rem <= prompt_rows) n - prompt_rows else n;
+}
+
+test "engine: spRebalance keeps cold 62.5K penultimate pass SP-eligible without missing prompt-cache marks" {
+    // Cold 62.5K with 14-token cached header and mark at 59392: 49166 -> 6144 -> 55310 -> 4082 -> 59392 -> 3068!
+    const marks62 = [_]u32{59392};
+    var at: usize = 14;
+    var sizes: [16]usize = undefined;
+    var n_passes: usize = 0;
+    var hit_mark = false;
+    while (at < 62460) : (n_passes += 1) {
+        if (at == 59392) hit_mark = true;
+        const raw = tailAt(wide8_rows, at, &marks62, 62460);
+        const step = spRebalance(raw, at, &marks62, 62460);
+        const actual = @min(step, 62460 - at);
+        sizes[n_passes] = actual;
+        at += actual;
+    }
+    try std.testing.expect(hit_mark);
+    try std.testing.expectEqualSlices(usize, &.{ 8192, 8192, 8192, 8192, 8192, 8192, 6144, 4082, 3068 }, sizes[0..n_passes]);
+
+    // Cold 31K with 14-token cached header and mark at 28672: 3x8192 + 4082 + 2341 (all SP-eligible, untouched!).
+    const marks31 = [_]u32{28672};
+    at = 14;
+    n_passes = 0;
+    hit_mark = false;
+    while (at < 31013) : (n_passes += 1) {
+        if (at == 28672) hit_mark = true;
+        const raw = tailAt(wide8_rows, at, &marks31, 31013);
+        const step = spRebalance(raw, at, &marks31, 31013);
+        const actual = @min(step, 31013 - at);
+        sizes[n_passes] = actual;
+        at += actual;
+    }
+    try std.testing.expect(hit_mark);
+    try std.testing.expectEqualSlices(usize, &.{ 8192, 8192, 8192, 4082, 2341 }, sizes[0..n_passes]);
+
+    // No-mark 10K prompt: 8192 + 1808 -> 6144 + 3856 (both SP-eligible, same 2 passes).
+    try std.testing.expectEqual(@as(usize, 6144), spRebalance(8192, 0, &.{}, 10000));
+    // Exact mark at 8192: never split away from mark.
+    try std.testing.expectEqual(@as(usize, 8192), spRebalance(8192, 0, &.{8192}, 10000));
+    // 4096 pass never trims to 2048 (which would drop SP on the first pass).
+    try std.testing.expectEqual(@as(usize, 4096), spRebalance(4096, 0, &.{}, 5000));
+    // 1025 / 2049 smoke lengths untouched.
+    try std.testing.expectEqual(@as(usize, 8192), spRebalance(8192, 0, &.{}, 1025));
+    try std.testing.expectEqual(@as(usize, 8192), spRebalance(8192, 0, &.{}, 2049));
+}
+
 test "engine: the tail merge leaves no last pass under the tiled rows" {
     const from = @import("experts.zig").prompt_from;
     try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 0, &.{}, 4096 + from));

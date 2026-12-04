@@ -1486,8 +1486,10 @@ extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8(const ConvAr
     store_f32x8(state + 2 * C + c0, h2);
 }
 
-// Sequence-parallel uint4 static-tap short convolution args (matches ops.zig ConvSpArgs byte-for-byte).
-// `x` holds [3 + rows][C] BF16 where rows [0..3) are the 0-RTT causal overlap halo and [3..3+rows) are owned rows.
+// Sequence-parallel multi-slice uint4 static-tap short convolution args (matches ops.zig ConvSpArgs byte-for-byte).
+// Each slice sl in [0 .. num_slices) lives at x + sl * (q_stride + 3) * C (rows [0..3) are the 0-RTT causal overlap
+// halo, [3..3+q_sl) are owned rows), and writes base/resid/out at row offset sl * q_stride (q_sl = sl + 1 < num_slices
+// ? q_stride : q_last). Launch with blockDim.x = 192, grid = (ceil(cols/1536), num_slices, ceil(max_rows/32)).
 struct ConvSpArgs {
     const uint16_t* x;
     float* state;
@@ -1495,18 +1497,29 @@ struct ConvSpArgs {
     const uint16_t* base;
     float* resid;
     uint16_t* out;
-    int C, rows, col0, cols, mode, read_state, write_state, pad;
+    int C, q_stride, q_last, num_slices, col0, cols, mode, read_state, write_state, pad;
 };
 
-// TP4 SP prefill uint4 static-tap short convolution over column range [col0, col0 + cols) and [0, rows),
-// reading initial taps from `state` (rank 0, sl 0) or `x[0..3)` (0-RTT overlap halo), and writing final taps
-// to `state` iff `write_state != 0` (rank 3, sl == S - 1). 0-ULP bit-exact vs tf_ink2_conv_vec8, 0 B spills.
+// TP4 SP prefill multi-slice uint4 static-tap short convolution over column range [col0, col0 + cols) and
+// slices sl in [0, num_slices) (32 rows/z-CTA to saturate all 48 SMs), reading initial taps from `state`
+// (sl == 0, r0 == 0, read_state != 0) or `x_sl[0..3)` (0-RTT overlap halo), and writing final taps to `state`
+// iff `sl == num_slices - 1 && r0 == 0 && write_state != 0`. 0-ULP bit-exact vs tf_ink2_conv_vec8, 0 B spills.
 extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8_sp(const ConvSpArgs a) {
     const int local_c = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    const int C = a.C, r0 = blockIdx.z * 128;
-    if (local_c >= a.cols || r0 >= a.rows) return;
+    const int sl = static_cast<int>(blockIdx.y);
+    if (local_c >= a.cols || sl >= a.num_slices) return;
+    const int C = a.C;
     const int c0 = a.col0 + local_c;
-    if (c0 >= C) return;
+    const int q_sl = (sl + 1 < a.num_slices) ? a.q_stride : a.q_last;
+    const int r0 = static_cast<int>(blockIdx.z) * 32;
+    if (c0 >= C || r0 >= q_sl) return;
+
+    const size_t x_sl_off = static_cast<size_t>(sl) * static_cast<size_t>(a.q_stride + 3) * C;
+    const size_t y_sl_off = static_cast<size_t>(sl) * static_cast<size_t>(a.q_stride) * C;
+    const uint16_t* x_sl = a.x + x_sl_off;
+    const uint16_t* base_sl = a.base ? (a.base + y_sl_off) : nullptr;
+    float* resid_sl = a.resid + y_sl_off;
+    uint16_t* out_sl = a.out ? (a.out + y_sl_off) : nullptr;
 
     const auto load_f32x8 = [&](const float* p, float (&dst)[8]) {
         const float4 v0 = *reinterpret_cast<const float4*>(p);
@@ -1540,16 +1553,16 @@ extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8_sp(const Con
         *reinterpret_cast<uint4*>(p) = u;
     };
 
-    const int t0 = r0, t1 = min(a.rows, r0 + 128);
+    const int t0 = r0, t1 = min(q_sl, r0 + 32);
     float h0[8], h1[8], h2[8];
-    if (r0 == 0 && a.read_state) {
+    if (sl == 0 && r0 == 0 && a.read_state) {
         load_f32x8(a.state + c0, h0);
         load_f32x8(a.state + C + c0, h1);
         load_f32x8(a.state + 2 * C + c0, h2);
     } else {
-        load_bf16x8(a.x + static_cast<size_t>(t0 + 0) * C + c0, h0);
-        load_bf16x8(a.x + static_cast<size_t>(t0 + 1) * C + c0, h1);
-        load_bf16x8(a.x + static_cast<size_t>(t0 + 2) * C + c0, h2);
+        load_bf16x8(x_sl + static_cast<size_t>(t0 + 0) * C + c0, h0);
+        load_bf16x8(x_sl + static_cast<size_t>(t0 + 1) * C + c0, h1);
+        load_bf16x8(x_sl + static_cast<size_t>(t0 + 2) * C + c0, h2);
     }
 
     float w0[8], w1[8], w2[8], w3[8];
@@ -1568,7 +1581,7 @@ extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8_sp(const Con
     for (int t = t0; t < t1; ++t) {
         const size_t at = static_cast<size_t>(t) * C + c0;
         float x[8], y[8];
-        load_bf16x8(a.x + static_cast<size_t>(t + 3) * C + c0, x);
+        load_bf16x8(x_sl + static_cast<size_t>(t + 3) * C + c0, x);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             float v = w0[k] * h0[k] + w1[k] * h1[k];
@@ -1578,22 +1591,22 @@ extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8_sp(const Con
         }
         if (a.mode == 1) {
             float out_r[8];
-            if (a.base) {
+            if (base_sl) {
                 float bv[8];
-                load_bf16x8(a.base + at, bv);
+                load_bf16x8(base_sl + at, bv);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) out_r[k] = bv[k] + bfr(y[k]);
             } else {
 #pragma unroll
                 for (int k = 0; k < 8; ++k) out_r[k] = 0.0f + bfr(y[k]);
             }
-            store_f32x8(a.resid + at, out_r);
+            store_f32x8(resid_sl + at, out_r);
         } else {
             float rv[8], out_v[8];
-            load_f32x8(a.resid + at, rv);
+            load_f32x8(resid_sl + at, rv);
 #pragma unroll
             for (int k = 0; k < 8; ++k) out_v[k] = rv[k] + bfr(y[k]);
-            store_bf16x8(a.out + at, out_v);
+            store_bf16x8(out_sl + at, out_v);
         }
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -1602,11 +1615,11 @@ extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8_sp(const Con
             h2[k] = x[k];
         }
     }
-    if (r0 != 0 || !a.write_state) return;
-    if (t1 != a.rows) {
-        load_bf16x8(a.x + static_cast<size_t>(a.rows + 0) * C + c0, h0);
-        load_bf16x8(a.x + static_cast<size_t>(a.rows + 1) * C + c0, h1);
-        load_bf16x8(a.x + static_cast<size_t>(a.rows + 2) * C + c0, h2);
+    if (sl != a.num_slices - 1 || r0 != 0 || !a.write_state) return;
+    if (t1 != q_sl) {
+        load_bf16x8(x_sl + static_cast<size_t>(q_sl + 0) * C + c0, h0);
+        load_bf16x8(x_sl + static_cast<size_t>(q_sl + 1) * C + c0, h1);
+        load_bf16x8(x_sl + static_cast<size_t>(q_sl + 2) * C + c0, h2);
     }
     store_f32x8(a.state + c0, h0);
     store_f32x8(a.state + C + c0, h1);

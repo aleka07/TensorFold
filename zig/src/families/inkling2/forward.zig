@@ -944,18 +944,7 @@ pub const Buffers = struct {
                     }
                     break :blk true;
                 };
-                const can_band = can_compact and b.sp_prefill_on and b.async_roce_on and w.share.world == 4 and h == 4608 and n > async_slice_rows;
-                if (can_band) {
-                    const exs_compact = try experts.scratchBytesCompact(ex.layer, er, c.topk, gr);
-                    const exs_band = try experts.scratchBytesBand(ex.layer, er, c.topk, gr, 6);
-                    b.exs_buf_idx = b.bufs.items.len;
-                    b.exs_compact_bytes = exs_compact;
-                    b.exs_full_bytes = exs_full;
-                    b.exs_layer = ex.layer;
-                    const exs_base = try A(&b, d, exs_band);
-                    b.exs = try experts.scratchBand(exs_base, ex.layer, er, c.topk, gr, 6);
-                    b.exs_body_bytes = exs_band - (b.exs.body - exs_base);
-                } else if (can_compact) {
+                if (can_compact) {
                     const exs_compact = try experts.scratchBytesCompact(ex.layer, er, c.topk, gr);
                     b.exs_buf_idx = b.bufs.items.len;
                     b.exs_compact_bytes = exs_compact;
@@ -1525,31 +1514,39 @@ pub const Forward = struct {
         return true;
     }
 
-    /// Largest divisor of `band_cbs` (6) whose full-pass RS-only payload (`4 * (n/4 + 3*S) * sub_cbs * 512 B`) fits `max_roce`.
-    pub fn spBandSubCbs(n: usize, max_roce: usize) usize {
-        if (n < async_slice_rows or n % 128 != 0) return 0;
+    /// Largest divisor of 18 in {3, 2, 1} whose full-pass direct-to-send RS-only payload (`4 * q_tot_ext * sub_cbs * 512 B`)
+    /// fits `max_roce`. Gives `sub_cbs = 3` (6 x 3-cb pipelined combine+RS) at both 8K (12.07 MiB) and 16K (24.14 MiB),
+    /// supporting arbitrary unaligned final slices `m_last >= 12`.
+    pub fn spCombineSubCbs(n: usize, max_roce: usize) usize {
+        if (n <= async_slice_rows) return 0;
+        const m_last = ((n - 1) % async_slice_rows) + 1;
+        if (m_last < 12) return 0;
         const S = maxAsyncSlices(n);
-        const q_tot_ext = n / 4 + 3 * S;
-        for ([_]usize{ 6, 3, 2, 1 }) |sub| {
+        const q_last_max = (m_last + 3) / 4;
+        const q_tot_ext = (S - 1) * (async_slice_rows / 4 + 3) + q_last_max + 3;
+        for ([_]usize{ 3, 2, 1 }) |sub| {
             if (4 * q_tot_ext * sub * 512 <= max_roce) return sub;
         }
         return 0;
     }
 
-    /// Fail-closed gate for Wave 3B TP4 Sequence-Parallel prefill (slice-interleaved 1/4 SP conv/mix/router/rot_quant
-    /// + decoupled RS-only/AG-only RoCE + 0-RTT +3-row causal halo + Half-BW AG(Xq) + 6-cb band-pipelined EXL3 down).
-    /// Every non-eligible path (ni > 1, decode, exact_mode, hist, images, uneven tails, TF_ROCE=0, ModelOpt,
-    /// TF_INKLING2_SP_PREFILL=0) routes cleanly through the unmodified replicated path.
+    /// Fail-closed gate for Wave 3B/4B TP4 Sequence-Parallel prefill (slice-interleaved 1/4 SP conv/mix/router/rot_quant
+    /// + decoupled RS-only/AG-only RoCE + 0-RTT +3-row causal halo + Half-BW AG(Xq) + monolithic 18-cb EXL3 down with
+    /// 6 x 3-cb pipelined direct-to-send combine+RS). Supports arbitrary unaligned tail passes (`n > 2048` with final
+    /// slice `m_last >= 12`), while every non-eligible path (`<= 2048`, `m_last < 12`, `ni > 1`, decode, exact_mode,
+    /// hist, images, TF_ROCE=0, ModelOpt, TF_INKLING2_SP_PREFILL=0) routes through the unmodified replicated path.
     pub fn canSpPrefill(f: Forward, p: Plan) bool {
         if (!f.b.sp_prefill_on or !f.canAsyncRoce(p)) return false;
         if (f.images != null or f.w.share.world != 4 or f.w.config.hidden != 4608 or f.w.config.topk != 8) return false;
-        if (p.n < async_slice_rows or p.n % 128 != 0 or f.b.expert_rows < p.n) return false;
+        if (p.n <= async_slice_rows or f.b.expert_rows < p.n) return false;
+        const m_last = ((p.n - 1) % async_slice_rows) + 1;
+        if (m_last < 12) return false;
         if (f.b.pre == null or !f.m.ops.pre_on or f.m.ops.mix_rows_pre_v_off == null) return false;
         if (f.m.bf16_gemm == null or !f.m.ops.router_gemm) return false;
         const group = f.exchange.nccl.group orelse return false;
         if (!group.canDecoupledRsAg()) return false;
         const max_roce = group.maxRoceSliceBytes();
-        if (spBandSubCbs(p.n, max_roce) == 0) return false;
+        if (spCombineSubCbs(p.n, max_roce) == 0) return false;
         const h: usize = f.w.config.hidden;
         const max_rs_bytes = 4 * (async_slice_rows / 4 + 3) * h * 2;
         const cv_bytes = f.w.layers.len * 2 * 3 * h * 4;
@@ -2556,14 +2553,22 @@ pub const Forward = struct {
         const rank = f.w.share.rank;
         const base = b.ids.ptr;
         const S = p.async_slices;
-        const m_sp = n / 4;
         const m_0: usize = async_slice_rows;
         const q_0: usize = m_0 / 4;
-        const rest_rows = m_sp - q_0;
+        const m_last: usize = n - (S - 1) * m_0;
+        const q_last_base: usize = m_last / 4;
+        const q_last_rem: usize = m_last % 4;
+        const q_last_own: usize = q_last_base + @intFromBool(rank < q_last_rem);
+        const q_last_max: usize = (m_last + 3) / 4;
+        const q_last_pad: usize = (q_last_max + 31) & ~@as(usize, 31);
+        const m_sp: usize = (S - 1) * q_0 + q_last_own;
+        const m_sp_pad: usize = (S - 1) * q_0 + q_last_pad;
+        const rest_rows: usize = m_sp - q_0;
         const row_packs_bf16 = (h * 2) / 16;
         const row_packs_xq = h / 16;
         const pre = b.pre.?;
 
+        try b.ensureExsCompact(f.d, s);
         var prof = PrefillProf.init(f.w.gpa, f.d, s, prefillProfEnabled() and rank == 0 and n >= 1024);
         defer prof.deinit();
 
@@ -2577,38 +2582,64 @@ pub const Forward = struct {
                 return @min(async_slice_rows, n_tot - sl * async_slice_rows);
             }
         }.run;
+        const sliceOwn = struct {
+            fn run(sl: usize, n_tot: usize, r: usize) usize {
+                const m = @min(async_slice_rows, n_tot - sl * async_slice_rows);
+                return (m / 4) + @intFromBool(r < (m % 4));
+            }
+        }.run;
+        const sliceStart = struct {
+            fn run(sl: usize, n_tot: usize, r: usize) usize {
+                const m = @min(async_slice_rows, n_tot - sl * async_slice_rows);
+                const qb = m / 4;
+                const qr = m % 4;
+                return sl * async_slice_rows + r * qb + @min(r, qr);
+            }
+        }.run;
+        const agSlice = struct {
+            fn run(grp: *const cuda.tp_group.Group, st_s: cuda.Stream, in_p: u64, out_p: u64, rpacks: usize, m_sl: usize, ctas: u32) !void {
+                if (m_sl % 4 == 0) {
+                    try grp.agBytes(st_s, in_p, out_p, (m_sl / 4) * rpacks * 16, ctas);
+                } else {
+                    try grp.agRows(st_s, in_p, out_p, rpacks, m_sl, ctas);
+                }
+            }
+        }.run;
 
         // Zero-allocation buffer map (disjoint lifetimes across attention vs post-attention vs MoE):
-        // - b.x[0..m_sp): SP residual stream; upper 3/4 of b.x holds sp_recv ([m_sp + 3*S + 3][h] BF16 with +3 halo/slice).
-        // - b.moe: holds sp_normed_0 ([nq][q_0][h]) + sp_normed_rest ([nq][rest_rows][h]) during attention;
-        //          reused as double-buffered MoE combine output [0..1] during MoE combine/RS.
+        // - b.x[0..m_sp): SP residual stream; upper 3/4 of b.x holds sp_recv ([(S-1)*515 + q_last_own + 6][h] BF16 with +3 halo/slice).
+        // - b.moe: holds sp_normed_0 ([nq][q_0][h]) + sp_normed_rest ([nq][rest_rows][h]) during attention.
         // - b.normed: double-buffered gathered ag_normed [0..1] during attention;
-        //             holds post-attention SP intermediates (mlp_normed_sp, xq_sp, xsc_sp, pick_sp, wts_sp) before MoE.
+        //             holds post-attention SP intermediates (mlp_normed_sp, xq_sp, xsc_sp, pick_sp, wts_sp, sized for m_sp_pad) before MoE.
         // - b.ao: double-buffered o_proj local partial [0..1] during attention; tap gather / cv[2..3] staging afterward.
         const sp_recv = b.x + m_sp * h * 2;
         const sp_normed_0 = b.moe;
         const sp_normed_rest = b.moe + 3 * q_0 * h * 2;
         const mlp_normed_sp = b.normed;
-        const xq_sp = mlp_normed_sp + align256(m_sp * h * 2);
-        const xsc_sp = xq_sp + align256(m_sp * h);
-        const pick_sp = xsc_sp + align256(m_sp);
-        const wts_sp = pick_sp + align256(m_sp * c.topk * 4);
+        const xq_sp = mlp_normed_sp + align256(m_sp_pad * h * 2);
+        const xsc_sp = xq_sp + align256(m_sp_pad * h);
+        const pick_sp = xsc_sp + align256(m_sp_pad);
+        const wts_sp = pick_sp + align256(m_sp_pad * c.topk * 4);
         const xq_global = b.exs.body;
         const xsc_global = b.exs.body + align256(n * h);
 
         const max_roce = group.maxRoceSliceBytes();
         var max_ag_slices: usize = 1;
-        while (max_ag_slices < S - 1 and cuda.roce.Gather.agXqShardBytes(row_packs_xq, (max_ag_slices + 1) * q_0) <= max_roce) {
+        while (max_ag_slices < S and cuda.roce.Gather.agXqShardBytes(row_packs_xq, (max_ag_slices + 1) * q_0) <= max_roce) {
             max_ag_slices += 1;
         }
+        // Balanced head/tail SP split (2+2 @ 8K, 4+4 @ 16K, 1+1 @ 4K) maximizes AG(Xq) overlap behind tail SP compute.
+        const head_slices: usize = @max(1, @min(max_ag_slices, S / 2));
+        const tail_slices: usize = S - head_slices;
+        const m_head_sp: usize = head_slices * q_0;
+        const m_tail_sp_own: usize = m_sp - m_head_sp;
 
-        // 1. SP embedding: each rank embeds only its 1/4 rows per slice into b.x[0..m_sp).
+        // 1. SP embedding: each rank embeds only its block-distributed rows per slice into b.x[0..m_sp).
         for (0..S) |sl| {
-            const r0 = sl * async_slice_rows;
-            const m_sl = sliceLen(sl, n);
-            const q_sl = m_sl / 4;
-            const sp_r0 = r0 / 4;
-            try ops.embed(k, s, base + (r0 + rank * q_sl) * 4, q_sl, f.w.embed, f.w.embed_norm, b.x + sp_r0 * h * 2, h, c.eps);
+            const q_own = sliceOwn(sl, n, rank);
+            const g_start = sliceStart(sl, n, rank);
+            const sp_r0 = sl * q_0;
+            try ops.embed(k, s, base + g_start * 4, q_own, f.w.embed, f.w.embed_norm, b.x + sp_r0 * h * 2, h, c.eps);
         }
 
         var nb: usize = 0;
@@ -2625,15 +2656,6 @@ pub const Forward = struct {
         try prof.start48L();
         for (f.w.layers, 0..) |*l, i| {
             try prof.mark(.other);
-            if (qp) |q| {
-                if (i > 0) try s.wait(q.ready[i % 2]);
-                if (i + 1 < f.w.layers.len) {
-                    try q.fork.record(s);
-                    try sd.stream.wait(q.fork);
-                    try q.expand(k, sd.stream, &f.w.layers[i + 1], (i + 1) % 2, mxfp8_qg, mxfp8_o);
-                    try q.ready[(i + 1) % 2].record(sd.stream);
-                }
-            }
             const tap_j: ?usize = if (f.taps) |t| tapAt(t, i) else null;
             const global = l.kind == .global;
             const nq: usize = l.nq;
@@ -2668,7 +2690,7 @@ pub const Forward = struct {
             try group.agBytesStage(s, sp_normed_0, q_0 * h * 2);
             try sd.roce_stage.record(s);
             try hi.wait(sd.roce_stage);
-            try group.agBytesWaitGather(hi, sp_normed_0, b.normed, q_0 * h * 2, true);
+            try group.agBytesWaitGather(hi, sp_normed_0, b.normed, q_0 * h * 2, 8);
             try sd.roce_done.record(hi);
 
             var mix_rest: ops.MixArgs = .{
@@ -2690,14 +2712,12 @@ pub const Forward = struct {
             try s.wait(sd.roce_done); // sl=0 xq is now ready in b.normed[0]; K_EPOCH owned by s.
 
             // 2.2 Causal 2048-row attention micro-slices with double-buffered ag_normed & ao_buf:
-            //     Overlaps RS(ao, sl-1) + AG(normed, sl+1) on Side.hi behind slice sl compute.
+            //     Overlaps RS(ao, sl-1) + AG(normed, sl+1) on Side.hi (4 CTAs when hidden) behind slice sl compute.
             var sl: usize = 0;
             while (sl < S) : (sl += 1) {
                 const r0 = sl * async_slice_rows;
                 const m_sl = sliceLen(sl, n);
-                const q_sl = m_sl / 4;
-                const sp_r0 = r0 / 4;
-                const halo_r0 = sp_r0 + 3 * sl;
+                const halo_r0 = sl * (q_0 + 3);
                 const ag_cur = b.normed + (sl & 1) * 3 * m_0 * h * 2;
                 const ao_cur = b.ao + (sl & 1) * m_0 * h * 2;
                 const xq_s = ag_cur;
@@ -2705,24 +2725,27 @@ pub const Forward = struct {
                 const xv_s = if (global) ag_cur + 2 * m_sl * h * 2 else xq_s;
                 const sl_conv_segs = base + lay.async_conv + sl * 16;
 
-                // On sl == 0 global layers: overlap AG(xk, 0) + AG(xv, 0) on Side.hi behind q/r/gate/sink(0)!
+                // On sl == 0 global layers: overlap AG(xk, 0) + AG(xv, 0) on Side.hi (8 CTAs, exposed) behind q/r/gate/sink(0)!
                 if (sl == 0 and global) {
                     try sd.roce_stage.record(s);
                     try hi.wait(sd.roce_stage);
-                    try group.agBytes(hi, sp_normed_0 + q_0 * h * 2, ag_cur + m_sl * h * 2, q_0 * h * 2, true);
-                    try group.agBytes(hi, sp_normed_0 + 2 * q_0 * h * 2, ag_cur + 2 * m_sl * h * 2, q_0 * h * 2, true);
+                    try group.agBytes(hi, sp_normed_0 + q_0 * h * 2, ag_cur + m_sl * h * 2, q_0 * h * 2, 8);
+                    try group.agBytes(hi, sp_normed_0 + 2 * q_0 * h * 2, ag_cur + 2 * m_sl * h * 2, q_0 * h * 2, 8);
                     try sd.roce_done.record(hi);
                 }
 
-                // On sl == 0 SWA (after xq ready), immediately launch AG(normed, sl=1) on Side.hi behind sl=0!
+                // On sl == 0 SWA (after xq ready), immediately launch AG(normed, sl=1) on Side.hi (4 CTAs, hidden) behind sl=0!
                 if (sl == 0 and !global) {
                     const m_1 = sliceLen(1, n);
-                    const q_1 = m_1 / 4;
                     const ag_1 = b.normed + 3 * m_0 * h * 2;
                     try sd.roce_stage.record(s);
                     try hi.wait(sd.roce_stage);
-                    try group.agBytes(hi, sp_normed_rest, ag_1, q_1 * h * 2, true);
+                    try agSlice(group, hi, sp_normed_rest, ag_1, row_packs_bf16, m_1, 4);
                     try sd.roce_done.record(hi);
+                }
+
+                if (sl == 0) {
+                    if (qp) |q| if (i > 0) try s.wait(q.ready[i % 2]);
                 }
 
                 try prof.mark(.qkv_dense);
@@ -2742,17 +2765,16 @@ pub const Forward = struct {
                     try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq_s, m_sl, b.gate, .bf16);
                 }
 
-                // On sl == 0 global: wait for xk/xv(0), then immediately launch AG(normed, sl=1) behind k/v+attn+o_proj(0)!
+                // On sl == 0 global: wait for xk/xv(0), then launch AG(normed, sl=1) (4 CTAs) behind k/v+attn+o_proj(0)!
                 if (sl == 0 and global) {
                     try prof.mark(.o_proj_roce);
                     try s.wait(sd.roce_done);
                     const m_1 = sliceLen(1, n);
-                    const q_1 = m_1 / 4;
                     const ag_1 = b.normed + 3 * m_0 * h * 2;
                     try sd.roce_stage.record(s);
                     try hi.wait(sd.roce_stage);
                     for (0..nq) |q_idx| {
-                        try group.agBytes(hi, sp_normed_rest + q_idx * rest_rows * h * 2, ag_1 + q_idx * m_1 * h * 2, q_1 * h * 2, true);
+                        try agSlice(group, hi, sp_normed_rest + q_idx * rest_rows * h * 2, ag_1 + q_idx * m_1 * h * 2, row_packs_bf16, m_1, 4);
                     }
                     try sd.roce_done.record(hi);
                     try prof.mark(.qkv_dense);
@@ -2801,25 +2823,25 @@ pub const Forward = struct {
                 // Join previous Side.hi op (AG(sl+1) or RS(sl-1)+AG(sl+1)), then launch RS(sl) [+ AG(sl+2) if sl+2 < S]!
                 try prof.mark(.o_proj_roce);
                 try s.wait(sd.roce_done);
-                try group.rsBf16HaloStage(s, ao_cur, row_packs_bf16, q_sl, 3);
+                try group.rsBf16HaloStage(s, ao_cur, row_packs_bf16, m_sl, 3);
                 try sd.roce_stage.record(s);
                 try hi.wait(sd.roce_stage);
-                try group.rsBf16HaloWaitReduce(hi, ao_cur, sp_recv + halo_r0 * h * 2, row_packs_bf16, row_packs_bf16, q_sl, 3, true);
+                const rs_ctas: u32 = if (sl + 1 < S) 4 else 8;
+                try group.rsBf16HaloWaitReduce(hi, ao_cur, sp_recv + halo_r0 * h * 2, row_packs_bf16, row_packs_bf16, m_sl, 3, rs_ctas);
                 if (sl + 2 < S) {
                     const sl_next = sl + 2;
                     const m_nx = sliceLen(sl_next, n);
-                    const q_nx = m_nx / 4;
-                    const sp_nx = (sl_next * async_slice_rows) / 4;
+                    const sp_nx = sl_next * q_0;
                     const ag_nx = b.normed + (sl_next & 1) * 3 * m_0 * h * 2;
                     for (0..nq) |q_idx| {
                         const src_nx = sp_normed_rest + (q_idx * rest_rows + (sp_nx - q_0)) * h * 2;
-                        try group.agBytes(hi, src_nx, ag_nx + q_idx * m_nx * h * 2, q_nx * h * 2, true);
+                        try agSlice(group, hi, src_nx, ag_nx + q_idx * m_nx * h * 2, row_packs_bf16, m_nx, 4);
                     }
                 }
                 try sd.roce_done.record(hi);
             }
 
-            // 2.3 Overlap o_proj RS(S-1) behind boundary + SP(attn_conv + mlp_mix + router + rot_quant) on sl=0..S-2!
+            // 2.3 Overlap o_proj RS(S-1) behind boundary + SP(attn_conv + mlp_mix + router + rot_quant) on head_slices!
             try prof.mark(.mix_conv);
             if (boundary) {
                 if (nb == ops.max_blocks) return error.Inkling2Blocks;
@@ -2827,25 +2849,21 @@ pub const Forward = struct {
                 try ops.mixPre(k, s, b.blocks + nb * m_sp * h * 2, pre.qs[nb], pre.nq[nb], m_sp, h, pre.store[nb]);
                 nb += 1;
             }
-            for (0..S - 1) |sl_c| {
-                const sp_r0 = sl_c * q_0;
-                const halo_r0 = sp_r0 + 3 * sl_c;
-                try ops.convVec8Sp(k, s, .{
-                    .x = sp_recv + halo_r0 * h * 2,
-                    .state = cv2_slot,
-                    .w = l.attn_conv,
-                    .base = if (boundary) 0 else b.x + sp_r0 * h * 2,
-                    .resid = b.resid + sp_r0 * h * 4,
-                    .c = @intCast(h),
-                    .rows = @intCast(q_0),
-                    .cols = @intCast(h),
-                    .mode = 1,
-                    .read_state = @intFromBool(rank == 0 and sl_c == 0),
-                    .write_state = 0,
-                });
-            }
-            const m_head_sp = (S - 1) * q_0;
-            const q_last = m_sp - m_head_sp;
+            try ops.convVec8Sp(k, s, .{
+                .x = sp_recv,
+                .state = cv2_slot,
+                .w = l.attn_conv,
+                .base = if (boundary) 0 else b.x,
+                .resid = b.resid,
+                .c = @intCast(h),
+                .q_stride = @intCast(q_0),
+                .q_last = @intCast(q_0),
+                .num_slices = @intCast(head_slices),
+                .cols = @intCast(h),
+                .mode = 1,
+                .read_state = @intFromBool(rank == 0),
+                .write_state = 0,
+            });
             var mm0: ops.MixArgs = .{
                 .partial = b.resid,
                 .query = l.mlp_query,
@@ -2867,15 +2885,77 @@ pub const Forward = struct {
             const ex = l.experts.exl3;
             try experts.rotQuantRows(&f.m.experts, s, ex.layer, mlp_normed_sp, h, xq_sp, xsc_sp, m_head_sp);
 
-            // Join o_proj RS(S-1), then launch Half-BW AG(Xq, sl=0..S-2) overlapped behind SP(sl=S-1)!
+            // Join o_proj RS(S-1), then launch Half-BW AG(Xq, 0..head_slices-1) overlapped behind SP(head_slices..S-1)!
             try prof.mark(.o_proj_roce);
             try s.wait(sd.roce_done);
-            var ag_sl: usize = 0;
-            while (ag_sl < S - 1) {
-                const cnt = @min(max_ag_slices, (S - 1) - ag_sl);
-                const m_sub_sp = cnt * q_0;
+            const ag_head: cuda.roce.Gather.AgXqArgs = .{
+                .xq_in = xq_sp,
+                .xsc_in = xsc_sp,
+                .pick_in = pick_sp,
+                .wts_in = wts_sp,
+                .xq_out = xq_global,
+                .xsc_out = xsc_global,
+                .pick_out = b.pick,
+                .wts_out = b.wts,
+                .row_packs = @intCast(row_packs_xq),
+                .m_sub_sp = @intCast(m_head_sp),
+                .sl_start = 0,
+                .n_total = @intCast(n),
+            };
+            try group.agXqStage(s, ag_head);
+            try sd.roce_stage.record(s);
+            try hi.wait(sd.roce_stage);
+            try group.agXqWaitUnpack(hi, ag_head, 8);
+            try sd.roce_done.record(hi);
+
+            // SP(head_slices .. S-1) on main stream while Side.hi unpacks AG(Xq, 0..head_slices-1)!
+            try prof.mark(.mix_conv);
+            const halo_tail = head_slices * (q_0 + 3);
+            try ops.convVec8Sp(k, s, .{
+                .x = sp_recv + halo_tail * h * 2,
+                .state = cv2_slot,
+                .w = l.attn_conv,
+                .base = if (boundary) 0 else b.x + m_head_sp * h * 2,
+                .resid = b.resid + m_head_sp * h * 4,
+                .c = @intCast(h),
+                .q_stride = @intCast(q_0),
+                .q_last = @intCast(q_last_own),
+                .num_slices = @intCast(tail_slices),
+                .cols = @intCast(h),
+                .mode = 1,
+                .read_state = 0,
+                .write_state = @intFromBool(rank == 3),
+            });
+            var mm1: ops.MixArgs = .{
+                .partial = b.resid + m_head_sp * h * 4,
+                .query = l.mlp_query,
+                .out = mlp_normed_sp + m_head_sp * h * 2,
+                .n_blocks = @intCast(nb),
+                .partial_bf16 = 0,
+                .nq = 1,
+                .rows = @intCast(m_tail_sp_own),
+                .c = @intCast(h),
+                .eps = c.eps,
+            };
+            for (0..nb) |j| mm1.blocks[j] = b.blocks + (j * m_sp + m_head_sp) * h * 2;
+            mm1.norm[0] = l.mlp_norm;
+            try ops.mixWithPreOffset(k, s, mm1, pre.at(i, 1), m_head_sp);
+
+            try prof.mark(.router);
+            try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, mlp_normed_sp + m_head_sp * h * 2, m_tail_sp_own, b.scores, true);
+            try ops.topkSig(k, s, b.scores, l.bias, pick_sp + m_head_sp * c.topk * 4, wts_sp + m_head_sp * c.topk * 4, m_tail_sp_own, c.experts, c.topk, c.route_scale);
+            try experts.rotQuantRows(&f.m.experts, s, ex.layer, mlp_normed_sp + m_head_sp * h * 2, h, xq_sp + m_head_sp * h, xsc_sp + m_head_sp, m_tail_sp_own);
+
+            // Finish AG(Xq, 0..head_slices-1) and run AG(Xq, head_slices..S-1) on main stream -> global (xq, xsc, pick, wts) ready!
+            try prof.mark(.o_proj_roce);
+            try s.wait(sd.roce_done);
+            var ag_sl: usize = head_slices;
+            while (ag_sl < S) {
+                const cnt = @min(max_ag_slices, S - ag_sl);
+                const is_final = (ag_sl + cnt == S);
+                const m_sub_sp = if (is_final) (cnt - 1) * q_0 + q_last_pad else cnt * q_0;
                 const sp_off = ag_sl * q_0;
-                const ag_args: cuda.roce.Gather.AgXqArgs = .{
+                const ag_tail: cuda.roce.Gather.AgXqArgs = .{
                     .xq_in = xq_sp + sp_off * h,
                     .xsc_in = xsc_sp + sp_off,
                     .pick_in = pick_sp + sp_off * c.topk * 4,
@@ -2889,182 +2969,116 @@ pub const Forward = struct {
                     .sl_start = @intCast(ag_sl),
                     .n_total = @intCast(n),
                 };
-                try group.agXqStage(s, ag_args);
-                if (ag_sl + cnt < S - 1) {
-                    try group.agXqWaitUnpack(s, ag_args, false);
-                } else {
-                    try sd.roce_stage.record(s);
-                    try hi.wait(sd.roce_stage);
-                    try group.agXqWaitUnpack(hi, ag_args, true);
-                    try sd.roce_done.record(hi);
-                }
+                try group.agXqStage(s, ag_tail);
+                try group.agXqWaitUnpack(s, ag_tail, 0);
                 ag_sl += cnt;
             }
 
-            // SP(sl = S-1) on main stream while Side.hi unpacks AG(Xq, 0..S-2)!
-            try prof.mark(.mix_conv);
-            const halo_last = m_head_sp + 3 * (S - 1);
-            try ops.convVec8Sp(k, s, .{
-                .x = sp_recv + halo_last * h * 2,
-                .state = cv2_slot,
-                .w = l.attn_conv,
-                .base = if (boundary) 0 else b.x + m_head_sp * h * 2,
-                .resid = b.resid + m_head_sp * h * 4,
-                .c = @intCast(h),
-                .rows = @intCast(q_last),
-                .cols = @intCast(h),
-                .mode = 1,
-                .read_state = 0,
-                .write_state = @intFromBool(rank == 3),
-            });
-            var mm1: ops.MixArgs = .{
-                .partial = b.resid + m_head_sp * h * 4,
-                .query = l.mlp_query,
-                .out = mlp_normed_sp + m_head_sp * h * 2,
-                .n_blocks = @intCast(nb),
-                .partial_bf16 = 0,
-                .nq = 1,
-                .rows = @intCast(q_last),
-                .c = @intCast(h),
-                .eps = c.eps,
-            };
-            for (0..nb) |j| mm1.blocks[j] = b.blocks + (j * m_sp + m_head_sp) * h * 2;
-            mm1.norm[0] = l.mlp_norm;
-            try ops.mixWithPreOffset(k, s, mm1, pre.at(i, 1), m_head_sp);
-
-            try prof.mark(.router);
-            try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, mlp_normed_sp + m_head_sp * h * 2, q_last, b.scores, true);
-            try ops.topkSig(k, s, b.scores, l.bias, pick_sp + m_head_sp * c.topk * 4, wts_sp + m_head_sp * c.topk * 4, q_last, c.experts, c.topk, c.route_scale);
-            try experts.rotQuantRows(&f.m.experts, s, ex.layer, mlp_normed_sp + m_head_sp * h * 2, h, xq_sp + m_head_sp * h, xsc_sp + m_head_sp, q_last);
-
-            // Finish AG(Xq, 0..S-2) and run final slice AG(Xq, S-1) (~0.15 ms) -> global (xq, xsc, pick, wts) ready!
-            try prof.mark(.o_proj_roce);
-            try s.wait(sd.roce_done);
-            const ag_last: cuda.roce.Gather.AgXqArgs = .{
-                .xq_in = xq_sp + m_head_sp * h,
-                .xsc_in = xsc_sp + m_head_sp,
-                .pick_in = pick_sp + m_head_sp * c.topk * 4,
-                .wts_in = wts_sp + m_head_sp * c.topk * 4,
-                .xq_out = xq_global,
-                .xsc_out = xsc_global,
-                .pick_out = b.pick,
-                .wts_out = b.wts,
-                .row_packs = @intCast(row_packs_xq),
-                .m_sub_sp = @intCast(q_last),
-                .sl_start = @intCast(S - 1),
-                .n_total = @intCast(n),
-            };
-            try group.agXqStage(s, ag_last);
-            try group.agXqWaitUnpack(s, ag_last, false);
-
-            // 2.4 Overlap internal DSpark tap AG(b.x) + tap on Side.hi behind EXL3 gu+dn (0 ms exposed!).
+            // 2.4 Overlap internal DSpark tap AG(b.x) + tap on Side.hi (2 CTAs) behind monolithic EXL3 gu+dn (0 ms exposed!).
             if (tap_j) |tj| {
                 try sd.roce_stage.record(s);
                 try hi.wait(sd.roce_stage);
                 for (0..S) |sl_t| {
                     const r0_t = sl_t * async_slice_rows;
                     const m_t = sliceLen(sl_t, n);
-                    const q_t = m_t / 4;
-                    const sp_t = r0_t / 4;
-                    try group.agBytes(hi, b.x + sp_t * h * 2, b.ao + r0_t * h * 2, q_t * h * 2, true);
+                    const sp_t = sl_t * q_0;
+                    try agSlice(group, hi, b.x + sp_t * h * 2, b.ao + r0_t * h * 2, row_packs_bf16, m_t, 2);
                 }
                 try f.tapOn(hi, f.taps.?, b.ao, n, tj);
                 try sd.roce_done.record(hi);
             }
 
-            // 2.5 Wave 3B Leap #2: 6-cb Band-Pipelined EXL3 down (3 bands x 6 cb = 192 MiB sc.y_band) -> direct-to-send
-            //     combine_band_bf16_sp_direct (eliminating b.moe + RoCE stage copy) -> overlapped band RS on Side.hi!
+            // 2.5 Wave 4B: Monolithic 18-cb EXL3 gu+dn (zero Side.hi SM contention, per-layer hybrid persistTile 160/240)
+            //     followed by 6 x 3-cb pipelined direct-to-send combine(b) overlapped with RS(b-1) on Side.hi!
             const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
-            const q_tot_ext = m_sp + 3 * S;
-            const band_cbs: usize = 6;
-            const sub_cbs = spBandSubCbs(n, max_roce);
+            const q_tot_ext = (S - 1) * (q_0 + 3) + q_last_max + 3;
+            const full_cbs: usize = h / 256;
+            const sub_cbs = spCombineSubCbs(n, max_roce);
             const sub_row_packs = sub_cbs * 32;
             const total_rs_bytes = 4 * q_tot_ext * sub_row_packs * 16;
             const roce_send = group.roceSendBase();
             const roce_slot_bytes = group.roceSlotBytes();
             const roce_counters = group.roceCountersPtr();
-            try prof.mark(.moe_exl3_gu_dn);
-            const bp = try experts.runMxfp8GuPreQuant(&f.m.experts, s, ex.layer, caps, ex.bits, b.pick, n, b.exs);
+            const roce_ctrl = group.roceCtrlPtr();
 
-            var band: usize = 0;
-            while (band < 3) : (band += 1) {
-                const cb_start = band * band_cbs;
-                try prof.mark(.moe_exl3_gu_dn);
-                try experts.runMxfp8DownBandCompact(&f.m.experts, s, ex.layer, n, b.exs, bp, cb_start, band_cbs);
-                try prof.mark(.moe_combine_roce);
-                var sub_off: usize = 0;
-                while (sub_off < band_cbs) : (sub_off += sub_cbs) {
-                    if (band > 0 or sub_off > 0 or tap_j != null) try s.wait(sd.roce_done);
-                    try experts.combineBandDirectToSend(
-                        &f.m.experts,
-                        s,
-                        b.exs,
-                        b.wts,
-                        roce_send,
-                        roce_slot_bytes,
-                        roce_counters,
-                        band_cbs,
-                        sub_off,
-                        sub_cbs,
-                        n,
-                        q_tot_ext,
-                    );
-                    try group.rsDirectDoorbell(s, total_rs_bytes);
-                    try sd.roce_stage.record(s);
-                    try hi.wait(sd.roce_stage);
-                    try group.rsBandWaitReduce(hi, sp_recv, row_packs_bf16, (cb_start + sub_off) * 32, sub_row_packs, q_tot_ext, q_last, S, true);
-                    try sd.roce_done.record(hi);
-                }
+            try prof.mark(.moe_exl3_gu_dn);
+            try experts.runMxfp8NoCombinePreQuant(&f.m.experts, s, ex.layer, caps, ex.bits, b.pick, n, b.exs);
+
+            try prof.mark(.moe_combine_roce);
+            if (tap_j != null) try s.wait(sd.roce_done);
+            var sub_off: usize = 0;
+            while (sub_off < full_cbs) : (sub_off += sub_cbs) {
+                try experts.combineBandDirectToSend(
+                    &f.m.experts,
+                    s,
+                    b.exs,
+                    b.wts,
+                    roce_send,
+                    roce_slot_bytes,
+                    roce_counters,
+                    roce_ctrl,
+                    full_cbs,
+                    sub_off,
+                    sub_cbs,
+                    n,
+                    q_tot_ext,
+                );
+                if (sub_off > 0) try s.wait(sd.roce_done);
+                try group.rsDirectDoorbell(s, total_rs_bytes);
+                try sd.roce_stage.record(s);
+                try hi.wait(sd.roce_stage);
+                const is_last_sub = (sub_off + sub_cbs >= full_cbs);
+                const rs_band_ctas: u32 = if (is_last_sub) 8 else 4;
+                try group.rsBandWaitReduce(hi, sp_recv, row_packs_bf16, sub_off * 32, sub_row_packs, q_tot_ext, q_last_own, S, rs_band_ctas);
+                try sd.roce_done.record(hi);
             }
 
-            // 2.6 Partial-column SP(mlp_conv) overlap: run already-reduced cols [0, h - sub_cbs*256) (3072 @ 8K, 3840 @ 16K)
-            //     behind the final band's RS on Side.hi, then join and finish cols [h - sub_cbs*256, h)!
+            // 2.6 Hide next-layer Q8 weight expansion + multi-slice SP(mlp_conv) cols [0, h - sub_cbs*256) (3840 cols)
+            //     behind the final sub-band's RS on Side.hi, then join and finish the last 768 cols (~0.023 ms/L)!
+            if (qp) |q| if (i + 1 < f.w.layers.len) {
+                try q.fork.record(s);
+                try sd.stream.wait(q.fork);
+                try q.expand(k, sd.stream, &f.w.layers[i + 1], (i + 1) % 2, mxfp8_qg, mxfp8_o);
+                try q.ready[(i + 1) % 2].record(sd.stream);
+            };
             const last_cols = sub_cbs * 256;
             const first_cols = h - last_cols;
             try prof.mark(.mix_conv);
-            for (0..S) |sl_c| {
-                const m_c = sliceLen(sl_c, n);
-                const q_c = m_c / 4;
-                const sp_r0 = sl_c * q_0;
-                const halo_r0 = sp_r0 + 3 * sl_c;
-                try ops.convVec8Sp(k, s, .{
-                    .x = sp_recv + halo_r0 * h * 2,
-                    .state = cv3_slot,
-                    .w = l.mlp_conv,
-                    .resid = b.resid + sp_r0 * h * 4,
-                    .out = b.x + sp_r0 * h * 2,
-                    .c = @intCast(h),
-                    .rows = @intCast(q_c),
-                    .col0 = 0,
-                    .cols = @intCast(first_cols),
-                    .mode = 2,
-                    .read_state = @intFromBool(rank == 0 and sl_c == 0),
-                    .write_state = @intFromBool(rank == 3 and sl_c == S - 1),
-                });
-            }
+            try ops.convVec8Sp(k, s, .{
+                .x = sp_recv,
+                .state = cv3_slot,
+                .w = l.mlp_conv,
+                .resid = b.resid,
+                .out = b.x,
+                .c = @intCast(h),
+                .q_stride = @intCast(q_0),
+                .q_last = @intCast(q_last_own),
+                .num_slices = @intCast(S),
+                .col0 = 0,
+                .cols = @intCast(first_cols),
+                .mode = 2,
+                .read_state = @intFromBool(rank == 0),
+                .write_state = @intFromBool(rank == 3),
+            });
             try prof.mark(.moe_combine_roce);
             try s.wait(sd.roce_done);
             try prof.mark(.mix_conv);
-            for (0..S) |sl_c| {
-                const m_c = sliceLen(sl_c, n);
-                const q_c = m_c / 4;
-                const sp_r0 = sl_c * q_0;
-                const halo_r0 = sp_r0 + 3 * sl_c;
-                try ops.convVec8Sp(k, s, .{
-                    .x = sp_recv + halo_r0 * h * 2,
-                    .state = cv3_slot,
-                    .w = l.mlp_conv,
-                    .resid = b.resid + sp_r0 * h * 4,
-                    .out = b.x + sp_r0 * h * 2,
-                    .c = @intCast(h),
-                    .rows = @intCast(q_c),
-                    .col0 = @intCast(first_cols),
-                    .cols = @intCast(last_cols),
-                    .mode = 2,
-                    .read_state = @intFromBool(rank == 0 and sl_c == 0),
-                    .write_state = @intFromBool(rank == 3 and sl_c == S - 1),
-                });
-            }
+            try ops.convVec8Sp(k, s, .{
+                .x = sp_recv,
+                .state = cv3_slot,
+                .w = l.mlp_conv,
+                .resid = b.resid,
+                .out = b.x,
+                .c = @intCast(h),
+                .q_stride = @intCast(q_0),
+                .q_last = @intCast(q_last_own),
+                .num_slices = @intCast(S),
+                .col0 = @intCast(first_cols),
+                .cols = @intCast(last_cols),
+                .mode = 2,
+                .read_state = @intFromBool(rank == 0),
+                .write_state = @intFromBool(rank == 3),
+            });
         }
         try prof.mark(.other);
         try prof.end48L();
@@ -3077,7 +3091,7 @@ pub const Forward = struct {
                 try copy(f.d, b.ao + (2 * li + 1) * state_bytes, st.conv[li][3] + slot_cv_off, state_bytes, s);
             }
         }
-        try group.agBytes(s, b.ao, b.normed, total_cv_bytes, false);
+        try group.agBytes(s, b.ao, b.normed, total_cv_bytes, 0);
         if (rank != 3) {
             const src_r3 = b.normed + 3 * total_cv_bytes;
             for (0..f.w.layers.len) |li| {
@@ -3092,9 +3106,8 @@ pub const Forward = struct {
             for (0..S) |sl_t| {
                 const r0_t = sl_t * async_slice_rows;
                 const m_t = sliceLen(sl_t, n);
-                const q_t = m_t / 4;
-                const sp_t = r0_t / 4;
-                try group.agBytes(s, b.x + sp_t * h * 2, b.ao + r0_t * h * 2, q_t * h * 2, false);
+                const sp_t = sl_t * q_0;
+                try agSlice(group, s, b.x + sp_t * h * 2, b.ao + r0_t * h * 2, row_packs_bf16, m_t, 0);
             }
             try f.tap(t, b.ao, n, tap_layers.len - 1);
         };
@@ -3117,7 +3130,7 @@ pub const Forward = struct {
             for (0..nb) |j| fm1.blocks[j] = b.blocks + (j * m_sp + last_sp) * h * 2;
             fm1.norm[0] = f.w.norm;
             try ops.mixWithPreOffset(k, s, fm1, pre.at(f.w.layers.len, 0), last_sp);
-            try group.agBytes(s, b.ao, b.normed, h * 2, false);
+            try group.agBytes(s, b.ao, b.normed, h * 2, 0);
             try f.runHead(b.normed + 3 * h * 2, 1, b.logits.ptr, b.logits.len, f.greedy_head);
             return;
         }
@@ -3140,9 +3153,8 @@ pub const Forward = struct {
         for (0..S) |sl_f| {
             const r0_f = sl_f * async_slice_rows;
             const m_f = sliceLen(sl_f, n);
-            const q_f = m_f / 4;
-            const sp_f = r0_f / 4;
-            try group.agBytes(s, b.ao + sp_f * h * 2, b.normed + r0_f * h * 2, q_f * h * 2, false);
+            const sp_f = sl_f * q_0;
+            try agSlice(group, s, b.ao + sp_f * h * 2, b.normed + r0_f * h * 2, row_packs_bf16, m_f, 0);
         }
         if (f.taps) |t| if (!t.prenorm48) try f.tap(t, b.normed, n, tap_layers.len - 1);
         if (f.skip_logits or f.defer_head) return;

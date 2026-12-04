@@ -182,12 +182,13 @@ pub const Group = struct {
         return 0;
     }
 
-    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 1 (stage + ring doorbell).
-    pub fn rsBf16HaloStage(g: *const Group, s: Stream, in: u64, row_packs: usize, q_rows: usize, halo_rows: usize) !void {
-        return g.fast.?.rsBf16HaloStage(s.handle, in, row_packs, q_rows, halo_rows);
+    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 1 (stage + ring doorbell). Supports arbitrary m_sl >= 4*halo.
+    pub fn rsBf16HaloStage(g: *const Group, s: Stream, in: u64, row_packs: usize, m_sl: usize, halo_rows: usize) !void {
+        return g.fast.?.rsBf16HaloStage(s.handle, in, row_packs, m_sl, halo_rows);
     }
 
     /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 2 (wait + canonical reduce + advance epoch).
+    /// `async_ctas` caps Side.hi CTAs (0 = full gridFor, else 2/4/8).
     pub fn rsBf16HaloWaitReduce(
         g: *const Group,
         s: Stream,
@@ -195,16 +196,21 @@ pub const Group = struct {
         out: u64,
         out_row_stride_packs: usize,
         row_packs: usize,
-        q_rows: usize,
+        m_sl: usize,
         halo_rows: usize,
-        low_cta: bool,
+        async_ctas: u32,
     ) !void {
-        return g.fast.?.rsBf16HaloWaitReduce(s.handle, in, out, out_row_stride_packs, row_packs, q_rows, halo_rows, low_cta);
+        return g.fast.?.rsBf16HaloWaitReduce(s.handle, in, out, out_row_stride_packs, row_packs, m_sl, halo_rows, async_ctas);
     }
 
     /// Monolithic decoupled AG-only (0.75N, 0.375N/rail): gathers each rank's contiguous `shard_bytes` into rank order.
-    pub fn agBytes(g: *const Group, s: Stream, in: u64, out: u64, shard_bytes: usize, low_cta: bool) !void {
-        return g.fast.?.agBytes(s.handle, in, out, shard_bytes, low_cta);
+    pub fn agBytes(g: *const Group, s: Stream, in: u64, out: u64, shard_bytes: usize, async_ctas: u32) !void {
+        return g.fast.?.agBytes(s.handle, in, out, shard_bytes, async_ctas);
+    }
+
+    /// Monolithic block-distributed decoupled AG-only for arbitrary `m_sl >= 4`: gathers real rows contiguously into `out`.
+    pub fn agRows(g: *const Group, s: Stream, in: u64, out: u64, row_packs: usize, m_sl: usize, async_ctas: u32) !void {
+        return g.fast.?.agRows(s.handle, in, out, row_packs, m_sl, async_ctas);
     }
 
     /// Split-phase decoupled AG-only Phase 1 (stage + ring doorbell).
@@ -213,8 +219,8 @@ pub const Group = struct {
     }
 
     /// Split-phase decoupled AG-only Phase 2 (wait + gather in rank order + advance epoch).
-    pub fn agBytesWaitGather(g: *const Group, s: Stream, in: u64, out: u64, shard_bytes: usize, low_cta: bool) !void {
-        return g.fast.?.agBytesWaitGather(s.handle, in, out, shard_bytes, low_cta);
+    pub fn agBytesWaitGather(g: *const Group, s: Stream, in: u64, out: u64, shard_bytes: usize, async_ctas: u32) !void {
+        return g.fast.?.agBytesWaitGather(s.handle, in, out, shard_bytes, async_ctas);
     }
 
     /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 1 (stage + ring doorbell).
@@ -223,8 +229,8 @@ pub const Group = struct {
     }
 
     /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 2 (wait + unpack to global row order + advance epoch).
-    pub fn agXqWaitUnpack(g: *const Group, s: Stream, args: roce.Gather.AgXqArgs, low_cta: bool) !void {
-        return g.fast.?.agXqWaitUnpack(s.handle, args, low_cta);
+    pub fn agXqWaitUnpack(g: *const Group, s: Stream, args: roce.Gather.AgXqArgs, async_ctas: u32) !void {
+        return g.fast.?.agXqWaitUnpack(s.handle, args, async_ctas);
     }
 
     /// GPU device pointer to the RoCE pinned `send` ring base (for direct-to-send band combine).
@@ -240,6 +246,11 @@ pub const Group = struct {
     /// GPU device pointer to RoCE `counters` (`K_EPOCH = 0`, `K_POISON = 1`).
     pub fn roceCountersPtr(g: *const Group) u64 {
         return g.fast.?.countersPtr();
+    }
+
+    /// GPU device pointer to RoCE pinned `ctrl` (`C_SEQ = 0`) for pipelined direct-to-send slot selection.
+    pub fn roceCtrlPtr(g: *const Group) u64 {
+        return g.fast.?.ctrlPtr();
     }
 
     /// Direct-to-send RS-only Phase 1 doorbell: flushes GPU writes to `send[slot]` and rings P1(0)+P1(1).
@@ -258,9 +269,9 @@ pub const Group = struct {
         q_tot_ext: usize,
         q_last: usize,
         num_slices: usize,
-        low_cta: bool,
+        async_ctas: u32,
     ) !void {
-        return g.fast.?.rsBandWaitReduce(s.handle, out, out_row_stride_packs, col0_packs, sub_row_packs, q_tot_ext, q_last, num_slices, low_cta);
+        return g.fast.?.rsBandWaitReduce(s.handle, out, out_row_stride_packs, col0_packs, sub_row_packs, q_tot_ext, q_last, num_slices, async_ctas);
     }
 
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
