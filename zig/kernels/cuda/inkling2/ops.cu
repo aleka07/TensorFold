@@ -1486,6 +1486,133 @@ extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8(const ConvAr
     store_f32x8(state + 2 * C + c0, h2);
 }
 
+// Sequence-parallel uint4 static-tap short convolution args (matches ops.zig ConvSpArgs byte-for-byte).
+// `x` holds [3 + rows][C] BF16 where rows [0..3) are the 0-RTT causal overlap halo and [3..3+rows) are owned rows.
+struct ConvSpArgs {
+    const uint16_t* x;
+    float* state;
+    const uint16_t* w;
+    const uint16_t* base;
+    float* resid;
+    uint16_t* out;
+    int C, rows, col0, cols, mode, read_state, write_state, pad;
+};
+
+// TP4 SP prefill uint4 static-tap short convolution over column range [col0, col0 + cols) and [0, rows),
+// reading initial taps from `state` (rank 0, sl 0) or `x[0..3)` (0-RTT overlap halo), and writing final taps
+// to `state` iff `write_state != 0` (rank 3, sl == S - 1). 0-ULP bit-exact vs tf_ink2_conv_vec8, 0 B spills.
+extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8_sp(const ConvSpArgs a) {
+    const int local_c = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    const int C = a.C, r0 = blockIdx.z * 128;
+    if (local_c >= a.cols || r0 >= a.rows) return;
+    const int c0 = a.col0 + local_c;
+    if (c0 >= C) return;
+
+    const auto load_f32x8 = [&](const float* p, float (&dst)[8]) {
+        const float4 v0 = *reinterpret_cast<const float4*>(p);
+        const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
+        dst[0] = v0.x; dst[1] = v0.y; dst[2] = v0.z; dst[3] = v0.w;
+        dst[4] = v1.x; dst[5] = v1.y; dst[6] = v1.z; dst[7] = v1.w;
+    };
+    const auto store_f32x8 = [&](float* p, const float (&src)[8]) {
+        *reinterpret_cast<float4*>(p) = make_float4(src[0], src[1], src[2], src[3]);
+        *reinterpret_cast<float4*>(p + 4) = make_float4(src[4], src[5], src[6], src[7]);
+    };
+    const auto load_bf16x8 = [&](const uint16_t* p, float (&dst)[8]) {
+        const uint4 u = *reinterpret_cast<const uint4*>(p);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+        dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
+        dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+    };
+    const auto store_bf16x8 = [&](uint16_t* p, const float (&src)[8]) {
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(src[0], src[1]);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(src[2], src[3]);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(src[4], src[5]);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(src[6], src[7]);
+        uint4 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&b0);
+        u.y = *reinterpret_cast<const uint32_t*>(&b1);
+        u.z = *reinterpret_cast<const uint32_t*>(&b2);
+        u.w = *reinterpret_cast<const uint32_t*>(&b3);
+        *reinterpret_cast<uint4*>(p) = u;
+    };
+
+    const int t0 = r0, t1 = min(a.rows, r0 + 128);
+    float h0[8], h1[8], h2[8];
+    if (r0 == 0 && a.read_state) {
+        load_f32x8(a.state + c0, h0);
+        load_f32x8(a.state + C + c0, h1);
+        load_f32x8(a.state + 2 * C + c0, h2);
+    } else {
+        load_bf16x8(a.x + static_cast<size_t>(t0 + 0) * C + c0, h0);
+        load_bf16x8(a.x + static_cast<size_t>(t0 + 1) * C + c0, h1);
+        load_bf16x8(a.x + static_cast<size_t>(t0 + 2) * C + c0, h2);
+    }
+
+    float w0[8], w1[8], w2[8], w3[8];
+    const uint4* wp = reinterpret_cast<const uint4*>(a.w + static_cast<size_t>(c0) * kConvTaps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint4 u = __ldg(wp + k);
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        const float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+        const float2 p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+        w0[2 * k]     = p0.x; w1[2 * k]     = p0.y; w2[2 * k]     = p1.x; w3[2 * k]     = p1.y;
+        w0[2 * k + 1] = p2.x; w1[2 * k + 1] = p2.y; w2[2 * k + 1] = p3.x; w3[2 * k + 1] = p3.y;
+    }
+
+    for (int t = t0; t < t1; ++t) {
+        const size_t at = static_cast<size_t>(t) * C + c0;
+        float x[8], y[8];
+        load_bf16x8(a.x + static_cast<size_t>(t + 3) * C + c0, x);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float v = w0[k] * h0[k] + w1[k] * h1[k];
+            v += w2[k] * h2[k];
+            v += w3[k] * x[k];
+            y[k] = (v + x[k]) / 2.2360679774997896f;
+        }
+        if (a.mode == 1) {
+            float out_r[8];
+            if (a.base) {
+                float bv[8];
+                load_bf16x8(a.base + at, bv);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out_r[k] = bv[k] + bfr(y[k]);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out_r[k] = 0.0f + bfr(y[k]);
+            }
+            store_f32x8(a.resid + at, out_r);
+        } else {
+            float rv[8], out_v[8];
+            load_f32x8(a.resid + at, rv);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) out_v[k] = rv[k] + bfr(y[k]);
+            store_bf16x8(a.out + at, out_v);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            h0[k] = h1[k];
+            h1[k] = h2[k];
+            h2[k] = x[k];
+        }
+    }
+    if (r0 != 0 || !a.write_state) return;
+    if (t1 != a.rows) {
+        load_bf16x8(a.x + static_cast<size_t>(a.rows + 0) * C + c0, h0);
+        load_bf16x8(a.x + static_cast<size_t>(a.rows + 1) * C + c0, h1);
+        load_bf16x8(a.x + static_cast<size_t>(a.rows + 2) * C + c0, h2);
+    }
+    store_f32x8(a.state + c0, h0);
+    store_f32x8(a.state + C + c0, h1);
+    store_f32x8(a.state + 2 * C + c0, h2);
+}
+
 // A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
 struct RewindSite {
     float* state;
@@ -3013,7 +3140,7 @@ __device__ __forceinline__ void store8_bf16(uint16_t* p, const float (&v)[8]) {
 }
 
 template <int NQ>
-__device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restrict__ pre) {
+__device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restrict__ pre, int pre_row0 = 0) {
     __shared__ float sh[32 * 4];
     __shared__ float wts[NQ][kMaxBlocks + 1];
     __shared__ float rr[kMaxBlocks + 1];
@@ -3028,7 +3155,7 @@ __device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restric
     if (a.query) {
         if (threadIdx.x < a.n_blocks * (1 + kMaxQueries)) {
             const int j = threadIdx.x / (1 + kMaxQueries), q = threadIdx.x % (1 + kMaxQueries);
-            const float* pj = pre->p[j] + row * pre->stride[j];
+            const float* pj = pre->p[j] + (row + static_cast<size_t>(pre_row0)) * pre->stride[j];
             if (q == 0) rr[j] = pj[0];
             else if (q <= NQ) wts[q - 1][j] = pj[1 + pre->slot[j] + q - 1];
         }
@@ -3120,6 +3247,16 @@ tf_ink2_mix_rows_pre_v1(const MixArgs a, const MixPre* __restrict__ pre) {
 extern "C" __global__ void __launch_bounds__(mixv::kThreads)
 tf_ink2_mix_rows_pre_v3(const MixArgs a, const MixPre* __restrict__ pre) {
     mixv::mixPreV<3>(a, pre);
+}
+
+extern "C" __global__ void __launch_bounds__(mixv::kThreads)
+tf_ink2_mix_rows_pre_v1_off(const MixArgs a, const MixPre* __restrict__ pre, int pre_row0) {
+    mixv::mixPreV<1>(a, pre, pre_row0);
+}
+
+extern "C" __global__ void __launch_bounds__(mixv::kThreads)
+tf_ink2_mix_rows_pre_v3_off(const MixArgs a, const MixPre* __restrict__ pre, int pre_row0) {
+    mixv::mixPreV<3>(a, pre, pre_row0);
 }
 
 // TF_INKLING2_PREFILL_MXFP8: Blackwell cuBLASLt VEC32_UE8M0 128x4 swizzled scale layout quantizers for BF16

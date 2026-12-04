@@ -23,12 +23,35 @@ pub const mbox_wire_bytes = mbox_tail_off + 8; // 472
 pub const mbox_ack_every: u64 = 4;
 pub const mbox_bytes = 2 * mbox_slots * mbox_slot_bytes + max_world * flag_stride;
 
-/// Bit-exact 1.75N 2-chunk pipelined Direct RS+AG (4-node switchless rings, large prefill payloads).
+/// Bit-exact 1.75N 2-chunk pipelined Direct RS+AG (4-node switchless rings, large prefill payloads),
+/// plus decoupled 1.00N RS-only (0.50N/rail) and 0.75N AG-only (0.375N/rail) opcodes for TP4 SP prefill.
+/// Bits 31:30 of `ctrl[c_nbytes + slot]` and RS+AG flag word [1] encode the 2-bit collective mode:
+///   00 = stock 1-round AG (decode / small, untouched)
+///   01 = AG-only (contiguous `shard_bytes`, P2 + relay only, completion mask 0x0CCC)
+///   10 = existing 1.75N RS+AG (P1 + P2 + relays, completion mask 0x0FFF)
+///   11 = RS-only (contiguous quarters `nbytes = 4 * Q`, P1 + relay only, completion mask 0x0333)
 pub const rsag_chunks: usize = 2;
 pub const rsag_flags_per_chunk: usize = 12;
 pub const rsag_min_bytes: usize = 512 * 1024; // 512 KiB: keeps <= 16 KiB / <= 32-row decode byte-identical
-pub const rsag_nbytes_flag: u32 = 0x8000_0000;
+pub const rsag_mode_mask: u32 = 0xC000_0000;
+pub const rsag_nbytes_mask: u32 = 0x3FFF_FFFF;
+pub const rsag_mode_stock: u32 = 0x0000_0000;
+pub const rsag_mode_ag_only: u32 = 0x4000_0000;
+pub const rsag_mode_rsag: u32 = 0x8000_0000;
+pub const rsag_mode_rs_only: u32 = 0xC000_0000;
+pub const rsag_nbytes_flag: u32 = rsag_mode_rsag; // backward-compatible alias for existing RS+AG
+pub const rsag_done_rsag: u16 = 0x0FFF; // bits 0..3 local (P1_0, P1_1, P2_0, P2_1) + 4..11 relays
+pub const rsag_done_rs_only: u16 = 0x0333; // bits 0,1 (P1_0, P1_1) + 4,5,8,9 (P1 relays c0/c1)
+pub const rsag_done_ag_only: u16 = 0x0CCC; // bits 2,3 (P2_0, P2_1) + 6,7,10,11 (P2 relays c0/c1)
 pub const rsag_flags_bytes: usize = slots * rsag_chunks * rsag_flags_per_chunk * flag_stride; // 12 KiB (world == 4 only)
+
+pub fn rsagDoneMask(word_or_mode: u32) u16 {
+    return switch (word_or_mode & rsag_mode_mask) {
+        rsag_mode_rs_only => rsag_done_rs_only,
+        rsag_mode_ag_only => rsag_done_ag_only,
+        else => rsag_done_rsag,
+    };
+}
 
 // RS+AG flag kinds per (slot, chunk) — each occupies an isolated 128B cacheline:
 //   0..3:  GPU Phase 1 completion (direct CW, direct CCW, relay CW, relay CCW)
@@ -62,6 +85,22 @@ pub fn rsagChunk(nbytes: usize, chunk: usize) RsagChunk {
     const bytes = quarter * 4;
     const base = if (chunk == 0) 0 else k0 * 128;
     return .{ .base = base, .half = half, .quarter = quarter, .bytes = bytes };
+}
+
+pub const ContigChunk = struct { quarter_bytes: usize, off: usize, len: usize, half: usize };
+
+/// Partition one contiguous quarter/shard (`q_bytes >= 64`, `q_bytes % 32 == 0`) into 2 pipelined chunks
+/// (`chunk` in {0, 1}), each split into two 16B-aligned halves for CW/CCW hop-2 ring relay overlap.
+/// Used by decoupled RS-only (`q_bytes = nbytes / 4`) and AG-only (`q_bytes = shard_bytes`).
+pub fn contigChunk(q_bytes: usize, chunk: usize) ContigChunk {
+    const k_tot = q_bytes / 32;
+    const k0 = (k_tot + 1) / 2;
+    const k1 = k_tot - k0;
+    const k = if (chunk == 0) k0 else k1;
+    const half = k * 16;
+    const len = half * 2;
+    const off = if (chunk == 0) 0 else k0 * 32;
+    return .{ .quarter_bytes = q_bytes, .off = off, .len = len, .half = half };
 }
 
 /// Effective stripe count for a collective of `nbytes`: single stripe for <= 16 KiB, full `stripes` above.
@@ -162,14 +201,14 @@ pub const c_peer = 7; // the rank whose stripe a timed-out wait missed
 pub const c_probe = 8; // + peer * verbs.max_hcas + stripe: the connect probe's token (rank + 1) from that peer's stripe
 pub const c_rsag_seq = 36; // + slot (words 36..39)
 pub const c_rsag_gen = 40; // + slot (words 40..43)
-pub const c_rsag_p1_1 = 44; // (rgen << 2) | slot
-pub const c_rsag_p2_0 = 45;
-pub const c_rsag_p2_1 = 46;
+pub const c_rsag_p1_1 = 44; // + slot (words 44..47): (rgen << 2) | slot
+pub const c_rsag_p2_0 = 48; // + slot (words 48..51)
+pub const c_rsag_p2_1 = 52; // + slot (words 52..55)
 
 comptime {
     std.debug.assert(c_nbytes + slots <= c_error);
     std.debug.assert(c_probe + (max_world - 1) * verbs.max_hcas <= c_rsag_seq);
-    std.debug.assert(c_rsag_p2_1 < ctrl_bytes / 4);
+    std.debug.assert(c_rsag_p2_1 + slots <= ctrl_bytes / 4);
 }
 
 test "RoCE gather: a mesh reaches every rank, a ring of four leaves the far rank out, two on a cable are neighbours" {

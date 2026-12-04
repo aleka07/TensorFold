@@ -170,6 +170,63 @@ pub const Group = struct {
         return g.fast.?.allReduceConvMixC4608(s.handle, cm, nq);
     }
 
+    /// Whether decoupled RS-only (1.00N) and AG-only (0.75N) RoCE collectives are available (4-node switchless rings).
+    pub fn canDecoupledRsAg(g: *const Group) bool {
+        if (g.fast) |f| return f.canDecoupledRsAg();
+        return false;
+    }
+
+    /// Largest single-op RoCE slice byte size agreed across all ranks (0 if RoCE is inactive).
+    pub fn maxRoceSliceBytes(g: *const Group) usize {
+        if (g.fast) |f| return f.maxSliceBytes();
+        return 0;
+    }
+
+    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 1 (stage + ring doorbell).
+    pub fn rsBf16HaloStage(g: *const Group, s: Stream, in: u64, row_packs: usize, q_rows: usize, halo_rows: usize) !void {
+        return g.fast.?.rsBf16HaloStage(s.handle, in, row_packs, q_rows, halo_rows);
+    }
+
+    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 2 (wait + canonical reduce + advance epoch).
+    pub fn rsBf16HaloWaitReduce(
+        g: *const Group,
+        s: Stream,
+        in: u64,
+        out: u64,
+        out_row_stride_packs: usize,
+        row_packs: usize,
+        q_rows: usize,
+        halo_rows: usize,
+        low_cta: bool,
+    ) !void {
+        return g.fast.?.rsBf16HaloWaitReduce(s.handle, in, out, out_row_stride_packs, row_packs, q_rows, halo_rows, low_cta);
+    }
+
+    /// Monolithic decoupled AG-only (0.75N, 0.375N/rail): gathers each rank's contiguous `shard_bytes` into rank order.
+    pub fn agBytes(g: *const Group, s: Stream, in: u64, out: u64, shard_bytes: usize, low_cta: bool) !void {
+        return g.fast.?.agBytes(s.handle, in, out, shard_bytes, low_cta);
+    }
+
+    /// Split-phase decoupled AG-only Phase 1 (stage + ring doorbell).
+    pub fn agBytesStage(g: *const Group, s: Stream, in: u64, shard_bytes: usize) !void {
+        return g.fast.?.agBytesStage(s.handle, in, shard_bytes);
+    }
+
+    /// Split-phase decoupled AG-only Phase 2 (wait + gather in rank order + advance epoch).
+    pub fn agBytesWaitGather(g: *const Group, s: Stream, in: u64, out: u64, shard_bytes: usize, low_cta: bool) !void {
+        return g.fast.?.agBytesWaitGather(s.handle, in, out, shard_bytes, low_cta);
+    }
+
+    /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 1 (stage + ring doorbell).
+    pub fn agXqStage(g: *const Group, s: Stream, args: roce.Gather.AgXqArgs) !void {
+        return g.fast.?.agXqStage(s.handle, args);
+    }
+
+    /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 2 (wait + unpack to global row order + advance epoch).
+    pub fn agXqWaitUnpack(g: *const Group, s: Stream, args: roce.Gather.AgXqArgs, low_cta: bool) !void {
+        return g.fast.?.agXqWaitUnpack(s.handle, args, low_cta);
+    }
+
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
     fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
         if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;

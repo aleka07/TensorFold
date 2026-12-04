@@ -412,9 +412,26 @@ pub fn canMxfp8AsyncCombine(e: *const Kernels, l: ex.Layer, rows: usize, slots: 
     return (kg == 0 or kg == 1) and (kd == 0 or kd == 1 or kd == 2);
 }
 
+/// Standalone fused BF16 -> Hadamard-rotated E4M3 Xq (perm16) + UE8M0 Xsc quantization for `rows` rows (SP prefill).
+pub fn rotQuantRows(e: *const Kernels, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, xq: u64, xsc: u64, rows: usize) !void {
+    const mx = e.mxfp8 orelse return error.BadExperts;
+    if (rows == 0 or !l.shared_gu_in or l.dims > 4608 or l.dims % 128 != 0) return error.BadExperts;
+    try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
+}
+
 /// Unified persistent M-loop MXFP8 prompt MoE without slot combine: writes BF16 slot rows into `sc.y` (= `sc.body`),
 /// allowing the caller to slice-combine into BF16 `b.moe` overlapped with Side.hi RoCE `allReduceBf16WaitReduce`.
 pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, pick: u64, rows: usize, sc: Scratch) !void {
+    return runMxfp8NoCombineImpl(e, s, l, caps, bits, x, x_stride, pick, rows, sc, false);
+}
+
+/// Like `runMxfp8NoCombine`, skipping `rot_quant` because pre-quantized global `(xq, xsc)` are already in `sc.body`
+/// (populated by TP4 SP Half-BW `AG(Xq + Xsc + pick + wts)`).
+pub fn runMxfp8NoCombinePreQuant(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, pick: u64, rows: usize, sc: Scratch) !void {
+    return runMxfp8NoCombineImpl(e, s, l, caps, bits, 0, 0, pick, rows, sc, true);
+}
+
+fn runMxfp8NoCombineImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, pick: u64, rows: usize, sc: Scratch, pre_quant: bool) !void {
     if (rows < 1 or rows > sc.rows or sc.slots != 8) return error.BadExperts;
     if (!canMxfp8AsyncCombine(e, l, rows, sc.slots, true)) return error.BadExperts;
     if (l.experts < 1 or l.experts > 512 or bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExperts;
@@ -432,7 +449,9 @@ pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     // Alias xq/xsc into c_sc.xg (dead before mx_dn writes BF16 c_sc.y into c_sc.xg in stream order; supports compact !has_xu).
     const xq = c_sc.xg;
     const xsc = xq + align256(rows * l.dims);
-    try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
+    if (!pre_quant) {
+        try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
+    }
     const xd_q = c_sc.xd;
     const xd_sc = c_sc.xd + align256(pairs * l.width);
     const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;

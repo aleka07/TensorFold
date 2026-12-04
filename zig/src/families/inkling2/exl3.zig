@@ -265,3 +265,44 @@ test "exl3: a cut takes a rank's tile columns of every k row, or its whole tile 
     try std.testing.expectEqualSlices(u8, scales[256..], su.items);
     try std.testing.expectError(error.BadSplit, cut(a, g, 256, 256, .{ .cols = .{ .lo = 64, .hi = 192 } }, &tr, &su, &sv));
 }
+
+test "exl3: TP4 column-sharded gate/up cuts preserve byte-identical suh_g across all 4 ranks" {
+    const a = std.testing.allocator;
+    const k: usize = 256;
+    const n: usize = 2304;
+    const words = try a.alloc(u8, (k / 16) * (n / 16) * 32);
+    defer a.free(words);
+    @memset(words, 0x3c);
+    var suh_src: [k * 2]u8 = undefined;
+    for (&suh_src, 0..) |*b, idx| b.* = @truncate((idx * 37 +% 11) & 0xff);
+    const svh_src = try a.alloc(u8, n * 2);
+    defer a.free(svh_src);
+    @memset(svh_src, 0x55);
+    const g: Group = .{
+        .trellis = .{ .dtype = .i16, .rank = 3, .shape = .{ k / 16, n / 16, 16, 1, 1 }, .bytes = words },
+        .suh = .{ .dtype = .f16, .rank = 1, .shape = .{ k, 1, 1, 1, 1 }, .bytes = &suh_src },
+        .svh = .{ .dtype = .f16, .rank = 1, .shape = .{ n, 1, 1, 1, 1 }, .bytes = svh_src },
+        .halves = 2,
+    };
+    const spans = [4]shard.Span{
+        .{ .lo = 0, .hi = 640 },
+        .{ .lo = 640, .hi = 1280 },
+        .{ .lo = 1280, .hi = 1792 },
+        .{ .lo = 1792, .hi = 2304 },
+    };
+    var rank_suh: [4][k * 2]u8 = undefined;
+    for (spans, 0..) |sp, r| {
+        var tr: std.ArrayList(u8) = .empty;
+        defer tr.deinit(a);
+        var su: std.ArrayList(u8) = .empty;
+        defer su.deinit(a);
+        var sv: std.ArrayList(u8) = .empty;
+        defer sv.deinit(a);
+        const kn = try cut(a, g, n, k, .{ .cols = sp }, &tr, &su, &sv);
+        try std.testing.expectEqual([2]usize{ k, sp.len() }, kn);
+        try std.testing.expectEqual(k * 2, su.items.len);
+        @memcpy(&rank_suh[r], su.items);
+        try std.testing.expectEqualSlices(u8, &suh_src, &rank_suh[r]);
+    }
+    for (1..4) |r| try std.testing.expectEqualSlices(u8, &rank_suh[0], &rank_suh[r]);
+}
