@@ -32,7 +32,7 @@ pub fn agree(e: anytype, budget: u64) !void {
 }
 
 pub fn bytes(e: anytype, at: usize) u64 {
-    const head: ?usize = if (e.mtp) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
+    const head: ?usize = if (e.mtp_body) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
     // a paged sequence holds its request's rows: its prefix is counted to the capacity, in a window's bytes
     const n = layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch return std.math.maxInt(u64);
     return pages.rounded(n) catch std.math.maxInt(u64);
@@ -49,11 +49,11 @@ pub fn keep(e: anytype) !u64 {
 
 pub fn keepAs(e: anytype, id: u64) !void {
     if (e.snaps.contains(id)) return error.StateKept;
-    if (e.cur.st.pending != 0 or e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows)
+    if (e.cur.st.pending != 0 or (e.mtp_body and e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows))
         return error.NotAtMark;
     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
     const hold = holdOf(e);
-    const head = if (e.mtp) e.cur.st.mtp_len else null;
+    const head = if (e.mtp_body) e.cur.st.mtp_len else null;
     const shared = heldPages(e, e.cur.st.pos);
     // TF_GLM_KV_SHARD: the latent rows on their owner's copy alone; every rank leases the whole state's bytes
     const own = kv_keep.keepsLatent(hold, e.share.rank);
@@ -78,7 +78,7 @@ pub fn restore(e: anytype, id: u64) !void {
     const home: ?u8 = if (e.settings.kv_shard.on) s.home else null;
     const own = if (home) |h| h == e.share.rank else true; // this rank's copy holds the latent rows
     // the kept state's own parity picks the half a live-half keep carries; the slot's dead half stays as it is
-    const plan = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur, own);
+    const plan = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp_body) s.mtp_len else null, s.shared, s.cur, own);
     if (plan.len != s.len) return error.SnapshotSize;
     errdefer cuda.completion.drain(e.d, e.stream, "a failed GLM snapshot restore did not drain");
     try pool.moveParts(e.stream, &s.lease, &plan, false, !own or kv_keep.restoresLatent(home, hold, e.share.rank));
@@ -138,7 +138,7 @@ fn carrySend(e: anytype, s: *const types.Snap, plan: *const layout.Plan) !void {
 /// piece at a time from the peer into the staging buffer and on into the rows.
 fn carryRecv(e: anytype, s: *const types.Snap) !void {
     const stage = (e.kv_stage orelse return error.KvShardRoom).ptr;
-    const live = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur, true);
+    const live = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp_body) s.mtp_len else null, s.shared, s.cur, true);
     var buf: [layout.Plan.max_parts]usize = undefined;
     const lens = latentLens(&live, &buf);
     var part_idx: [layout.Plan.max_parts]usize = undefined;

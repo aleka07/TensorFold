@@ -213,7 +213,7 @@ fn wireOpens(get: *const fn ([:0]const u8) ?[]const u8) bool {
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 22, // this struct's version (21 had no kv_shard words)
+    layout: u32 = 23, // this struct's version (22 had no mtp_body word)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -228,6 +228,7 @@ pub const Fingerprint = extern struct {
     pair: u32, // TF_GLM_PROMPT_PAIR: rank 0's paired steps need the second chunk's buffers on every rank
     layers: u32, // TF_GLM_LAYERS (0: all)
     mtp: u32, // 1: the MTP head loads and runs (drafts on); 2: and DFlash2 (--drafter), whose rounds gather
+    mtp_body: u32 = 0, // 1: physical Layer 45 MTP body loaded & paged (0 with --drafter or --no-drafts)
     vision: u32 = 0, // --vision's image tokens (0: off): rank 0 sends image rows every rank must hold
     video_tokens: u32 = 0,
     max_images: u32 = 0,
@@ -265,6 +266,7 @@ pub const Fingerprint = extern struct {
         pair,
         layers,
         mtp,
+        mtp_body,
         vision,
         video_tokens,
         max_images,
@@ -312,6 +314,7 @@ pub const Fingerprint = extern struct {
             .pair = @intFromBool(s.pair),
             .layers = s.layers,
             .mtp = @intFromBool(mtp),
+            .mtp_body = @intFromBool(mtp),
             .roce_multi = @intFromBool(s.roce_multi),
             .roce_wide = @intFromBool(s.roce_wide and world >= 3), // two ranks ask by default, so a lone TF_ROCE=1 there is no difference
             .kv_host = s.kv_host,
@@ -353,6 +356,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "pair",
             "layers",
             "mtp",
+            "mtp_body",
             "vision",
             "video_tokens",
             "max_images",
@@ -479,6 +483,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .pair => "TF_GLM_PROMPT_PAIR",
         .layers => "TF_GLM_LAYERS",
         .mtp => "--no-drafts given to some ranks and not others",
+        .mtp_body => "the target MTP body (--drafter or --no-drafts) differs across ranks",
         .vision => "--vision (or its image tokens) given to some ranks and not others",
         .video_tokens => "--vision-video-tokens",
         .max_images => "the image count limit",

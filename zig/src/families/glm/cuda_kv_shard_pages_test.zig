@@ -96,6 +96,7 @@ const Fake = struct {
         f.e.images = null;
         f.e.settings = .{ .kv8 = true, .pages = true, .kv_shard = .{ .on = on } };
         f.e.mtp = false;
+        f.e.mtp_body = false;
         f.e.w = undefined;
         f.e.w.config = .{};
         f.e.w.share = try shard.Share.of(&f.e.w.config, rank, 2);

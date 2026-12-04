@@ -87,7 +87,7 @@ pub const Plan = struct {
         } else try p.add(st, st.arena.buf.ptr, @intCast(first - st.arena.buf.ptr));
         for (st.caches, 0..) |x, j| try p.rows(st, c, x, j, at);
         if (head) |n| {
-            if (n > st.capacity) return error.SnapshotShape;
+            if (!st.head or n > st.capacity) return error.SnapshotShape;
             try p.rows(st, c, st.mtp_caches, st.caches.len, n);
         }
         if (st.mtp_pos_dev < st.arena.buf.ptr or st.mtp_pos_dev - st.arena.buf.ptr > st.arena.buf.len)

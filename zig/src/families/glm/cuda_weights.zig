@@ -26,8 +26,8 @@ pub const Mixer = union(cfg.Kind) { kda: kda_block.Layer, mla: dsa_block.Layer }
 pub const Ffn = union(enum) { dense: mlp.Layer, moe: moe.Layer };
 pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: glue.Norm, post_norm: glue.Norm, mixer: Mixer, ffn: Ffn };
 
-/// The MTP head (weights.MTPW): norms, eh_proj, a DSA + MoE layer (NVFP4 experts), shared_head.norm, 4-bit draft head.
-pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: q4.Q4 };
+/// The MTP head body (weights.MTPW without the 4-bit draft head): norms, eh_proj, DSA + MoE layer 45.
+pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer };
 
 /// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
 pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null };
@@ -43,6 +43,7 @@ pub const Weights = struct {
     norm: glue.Norm = .{ .bf16 = 0 },
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
     mtp: ?Mtp = null,
+    draft_head: ?q4.Q4 = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
 
@@ -533,6 +534,12 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 
 /// weights.load without the MTP head: embedding, layers, final norm, the rank's head rows (bf16, MXFP8); `pack_dense`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool) !Weights {
+    return loadWith(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp, with_mtp and c.mtp > 0);
+}
+
+/// `load` with independent control of the Layer 45 MTP body (`with_mtp_body`) and 4-bit draft head (`with_draft_head`).
+/// Under DFlash2, `with_mtp_body = false` skips loading Layer 45's 288 routed experts + DSA + eh_proj while keeping `draft_head`.
+pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp_body: bool, with_draft_head: bool) !Weights {
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
     errdefer w.deinit();
     var ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, prefix);
@@ -552,7 +559,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     w.norm = try L.norm("norm.weight", .{}, "norm");
     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
     w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
-    if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+    if (with_mtp_body and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").loadBody(&L);
+    if (with_draft_head) w.draft_head = try @import("cuda_mtp_load.zig").draft(&L, &head_ck);
     return w;
 }
 

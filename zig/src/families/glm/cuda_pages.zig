@@ -22,26 +22,26 @@ pub fn tableLen(capacity: usize) usize {
 /// GLM-5.3-Flash beside DFlash2), and a stream holds a second (latent) table.
 pub fn layout(gpa: std.mem.Allocator, e: *const Engine, extra: u64) !kv.Layout {
     const sharded = e.settings.kv_shard.on;
-    const fixed = try state.State.pagedBytesFor(gpa, &e.w, e.capacity, tableLen(e.capacity), e.mtp, sharded);
+    const fixed = try state.State.pagedBytesFor(gpa, &e.w, e.capacity, tableLen(e.capacity), e.mtp_body, sharded);
     // TF_GLM_KV_HOST: a page costs the device only its pooled keys (the pages themselves are in host memory)
-    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else pageBytes(e);
+    const page = if (kv_host.onHost()) state.pkPageBytesOf(&e.w, e.mtp_body) else pageBytes(e);
     const token = if (sharded) geometry(e).tokenBytes() else page / state.page_rows;
     return .{ .fixed_bytes = fixed + extra, .token_bytes = token, .page_tokens = state.page_rows, .snap_bytes = 0 };
 }
 
 /// The sharded page's parts for engine `e`: its DSA layers' latent rows and pooled keys (the MTP head is refused).
 pub fn geometry(e: *const Engine) kvs.Geometry {
-    return kvs.Geometry.of(&e.w.config, state.mlaLayers(&e.w) + @intFromBool(e.mtp));
+    return kvs.Geometry.of(&e.w.config, state.mlaLayers(&e.w) + @intFromBool(e.mtp_body));
 }
 
 /// A page's bytes for engine `e`: its cache format's parts, the target MTP head's only when it is loaded.
 pub fn pageBytes(e: *const Engine) u64 {
-    return state.pageBytesOf(&e.w, e.settings.kv8, e.mtp);
+    return state.pageBytesOf(&e.w, e.settings.kv8, e.mtp_body);
 }
 
 /// A paged sequence of engine `e`'s format on the pages at `at`.
 fn pagedState(e: *const Engine, at: state.Paged) !fw.State {
-    return fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8, e.mtp);
+    return fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8, e.mtp_body);
 }
 
 /// TF_KV_SHARE: a kept state's slot (`e.share_pages`: its prefix's pages left to the store), at the window's last mark.
@@ -116,7 +116,7 @@ pub const Pages = struct {
         if (own == null or own.?.st.table == 0) return error.OwnNotPaged; // slot 0 holds a window, or none was made
         const p = try gpa.create(Pages);
         errdefer gpa.destroy(p);
-        const page = if (kv_host.onHost()) state.pageBytes(&e.w) else l.pageBytes();
+        const page = if (kv_host.onHost()) state.pageBytesOf(&e.w, false, e.mtp_body) else l.pageBytes();
         const sharded = e.settings.kv_shard.on;
         p.* = .{ .gpa = gpa, .e = e, .layout = l, .page = page, .pool = try kv.Pool.init(gpa, if (sharded) 0 else pages, page), .arena = null, .leases = &.{}, .used = &.{}, .leader = leader, .poison = poisoned() };
         errdefer p.pool.deinit();
@@ -133,9 +133,10 @@ pub const Pages = struct {
                 p.host = try cuda.HostBuffer.allocMapped(e.d, pages * page);
                 p.host_ptr = try p.host.?.device();
             }
-            p.pk_arena = try cuda.DeviceBuffer.alloc(e.d, pages * state.pkPageBytes(&e.w));
+            const pk_page = state.pkPageBytesOf(&e.w, e.mtp_body);
+            p.pk_arena = try cuda.DeviceBuffer.alloc(e.d, pages * pk_page);
             try kv_host.prepare(e.d, page, e.capacity, e.w.config.kv_lora * 2); // made before the room was read
-            std.log.info("kv host: {d} pages ({d} MiB) in pinned host memory, pooled keys {d} MiB on the device", .{ pages, pages * page >> 20, pages * state.pkPageBytes(&e.w) >> 20 });
+            std.log.info("kv host: {d} pages ({d} MiB) in pinned host memory, pooled keys {d} MiB on the device", .{ pages, pages * page >> 20, pages * pk_page >> 20 });
         }
         errdefer if (p.host) |*h| h.free();
         errdefer if (p.shared) |*h| h.close();
@@ -158,7 +159,7 @@ pub const Pages = struct {
         var at = if (p.shard) |x| onShard(e, x.keys.?.ptr, x.lat.?.ptr) else on(e, p.base(), page);
         if (p.pk_arena) |a| {
             at.pk = a.ptr;
-            at.pk_page = state.pkPageBytes(&e.w);
+            at.pk_page = state.pkPageBytesOf(&e.w, e.mtp_body);
         }
         for (seqs) |*q| {
             if (q.* != null) return error.SlotTaken; // attach comes before any stream

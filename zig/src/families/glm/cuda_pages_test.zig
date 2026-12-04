@@ -90,7 +90,8 @@ const Fake = struct {
         f.e.pages = null;
         f.e.images = null;
         f.e.settings = .{};
-        f.e.mtp = true; // the target MTP head's part on every page (DFlash2 tests turn it off)
+        f.e.mtp = true; // the target MTP head's part on every page (DFlash2 tests turn mtp_body off)
+        f.e.mtp_body = true;
         f.e.w = undefined;
         f.e.w.config = .{};
         f.e.w.share = try shard.Share.of(&f.e.w.config, 0, 2);
@@ -542,7 +543,8 @@ test "E4M3 pages beside DFlash2: a page holds each DSA layer's codes, scales and
     var f: Fake = undefined;
     try f.init(std.testing.allocator);
     f.e.settings.kv8 = true;
-    f.e.mtp = false;
+    f.e.mtp = true;
+    f.e.mtp_body = false;
     const l = try pages_mod.layout(std.testing.allocator, &f.e, 0);
     try expectEqual(@as(u64, 512 + 4 + 64), l.token_bytes); // one DSA layer: codes, its scale, pooled keys
     const p = try f.pool(l, 3, 8, true);
@@ -589,4 +591,40 @@ test "a request needing more pages opens with the pool's longest reply, not a re
     p.close(1);
     try expect(p.pool.idle() and p.pool.census().free == 4);
     try std.testing.expectError(error.PoolTooSmall, p.open(1, 2049, 10)); // the prompt alone passes the pool's rows
+}
+
+test "E4M3 pages beside DFlash2: 45-layer GLM-5.3-Flash sharded strides are 2,906,112 / 360,448 B with mtp=true, mtp_body=false" {
+    const gpa = std.testing.allocator;
+    var f: Fake = undefined;
+    try f.init(gpa);
+    var full_layers: [45]weights.Layer = undefined;
+    for (&full_layers, 0..) |*l, i| {
+        l.mixer = if (f.e.w.config.kind(@intCast(i)) == .mla) .{ .mla = undefined } else .{ .kda = undefined };
+    }
+    f.e.w.layers = &full_layers;
+    f.e.settings.kv8 = true;
+    f.e.settings.kv_shard.on = true;
+    f.e.mtp = true; // drafting on (DFlash2)
+    f.e.mtp_body = false; // physical Layer 45 purged
+
+    const g = pages_mod.geometry(&f.e);
+    try expectEqual(@as(usize, 11), g.layers);
+    try expectEqual(@as(u64, 2_906_112), g.latPage());
+    try expectEqual(@as(u64, 360_448), g.keyPage());
+    try expectEqual(@as(u64, 3_542), g.tokenBytes());
+
+    const l = try pages_mod.layout(gpa, &f.e, 0);
+    try expectEqual(@as(u64, 3_542), l.token_bytes);
+    const p = try f.pool(l, 2, 16, true);
+    defer f.deinit(p);
+    const x = p.shard.?;
+    try expectEqual(@as(u64, 2_906_112), x.g.latPage());
+    try expectEqual(@as(u64, 360_448), x.g.keyPage());
+    // Unsharded 11-layer E4M3 page bytes (no MTP layer): 11 * 296,960 = 3,266,560 B (6,380 B/tok)
+    try expectEqual(@as(u64, 3_266_560), pages_mod.pageBytes(&f.e));
+    // Verify slot 0's ownSequence state has head == false and 11 DSA caches
+    const st0 = &f.e.seqs.items[0].?.st;
+    try expect(!st0.head);
+    try expectEqual(@as(usize, 11), st0.caches.len);
+    try expectEqual(@as(usize, 24), st0.rings.len); // 2 * (11 + 1) convention preserved
 }

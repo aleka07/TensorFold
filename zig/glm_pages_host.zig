@@ -80,6 +80,8 @@ const Fixture = struct {
         f.e.stream = .{ .d = &f.d, .handle = null };
         f.e.capacity = 4096;
         f.e.settings = .{};
+        f.e.mtp = true;
+        f.e.mtp_body = true;
         f.e.seqs = .empty;
         f.e.images = null;
         f.e.pages = null;
@@ -117,6 +119,7 @@ test "GLM pages: TF_KV_SHARE's slot, counted before the pool is made, is the sta
     try f.prepare();
     f.e.c = f.e.w.config;
     f.e.mtp = false;
+    f.e.mtp_body = false;
     f.e.share_pages = true;
     const slot = glm.pages.shareSlot(&f.e);
     f.p = try f.make(1);

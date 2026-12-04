@@ -79,7 +79,11 @@ fn pkCacheBytes(c: anytype) usize {
 }
 
 pub fn pkPageBytes(w: *const weights.Weights) u64 {
-    return (mlaLayers(w) + 1) * pkCacheBytes(&w.config);
+    return pkPageBytesOf(w, true);
+}
+
+pub fn pkPageBytesOf(w: *const weights.Weights, head: bool) u64 {
+    return (mlaLayers(w) + @intFromBool(head)) * pkCacheBytes(&w.config);
 }
 
 /// A page's bytes: every DSA layer's part, then the MTP layer's (13,056 a row on GLM-5.3-Flash).
@@ -439,6 +443,10 @@ pub const State = struct {
 
     pub fn initFormat(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, kv8: bool) !State {
         return make(gpa, d, w, capacity, kv8, null, true);
+    }
+
+    pub fn initFormatHead(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, kv8: bool, head: bool) !State {
+        return make(gpa, d, w, capacity, kv8, null, head);
     }
 
     /// A sequence whose latent rows and pooled keys are pages of `p`; it holds no rows until a stream maps some.

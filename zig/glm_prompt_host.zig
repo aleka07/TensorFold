@@ -65,6 +65,7 @@ const engine = struct {
         c: struct { hidden: usize = 1 } = .{},
         hold: struct { ptr: u64 },
         mtp: bool = true,
+        mtp_body: bool = true,
         cur: *Seq = undefined,
         seqs: [32]Seq = @splat(.{}),
         bp: fw.Buffers,
@@ -278,10 +279,19 @@ test "GLM structured: prompt rows survive without an MTP head" {
     var b: Box = .{};
     var e = b.make();
     e.mtp = false;
+    e.mtp_body = false;
     try pass(&e, &.{ .{ .slot = 4, .ids = &.{ 31, 32 } }, .{ .slot = 9, .ids = &.{ 61, 62, 63 } } });
     try t.expectEqual(@as(u16, 32), held(&e, 4));
     try t.expectEqual(@as(u16, 63), held(&e, 9));
     try pass(&e, &.{.{ .slot = 13, .ids = &.{ 81, 82 } }});
     try t.expectEqual(@as(u16, 32), held(&e, 4));
     try t.expectEqual(@as(u16, 63), held(&e, 9));
+    // Under DFlash2 (mtp=true, mtp_body=false), Layer 45 MTP body is skipped too
+    var b2: Box = .{};
+    var e2 = b2.make();
+    e2.mtp = true;
+    e2.mtp_body = false;
+    try pass(&e2, &.{.{ .slot = 4, .ids = &.{ 31, 32, 33 } }});
+    try t.expectEqual(@as(usize, 0), e2.seqs[4].st.mtp_len);
+    try t.expectEqual(@as(u16, 33), held(&e2, 4));
 }
