@@ -48,30 +48,70 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
             s.p = b.kproj;
             try kda_block.project(f.set(), f.stream, k, s, b.normed, c.hidden, rows);
             if (f.prefetch()) |p| try p.fork(f.stream, l.index, .o); // TF_GLM_L2PF: o read into L2 while the chains run
-            for (r.segs) |g| {
-                const st = g.st;
-                const cur = st.cur[li];
-                var v = s;
-                v.ka += g.row0 * n * 2;
-                v.kg += g.row0 * n * 2;
-                v.saves.out += g.row0 * n * 2;
-                v.saves.state_out = st.recAt(1 - cur, li);
-                const conv = st.conv + li * 3 * st.conv_c * 2;
-                if (b.prefill) { // a whole prompt: its rows in place, the layer committed now (as Forward.mixer)
-                    v.p = b.kproj + g.row0 * w * 2;
-                    try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), false, true, f.kda_wy);
-                    try glue.convShift(f.set(), f.stream, conv, v.p, g.rows, g.rows * w, w, 1, 3 * n);
-                    st.cur[li] = 1 - cur;
-                    continue;
+            if (!b.prefill and r.segs.len > 0 and r.segs.len <= kda.max_batch_segs and f.m.kda.batch_chain != null) {
+                // W3-4 (L4c-Exact): batch all concurrent decode segments into ONE grid.z=S launch (eliminates S D2D copies + 3S launches).
+                var segs: [kda.max_batch_segs]kda.BatchSeg = undefined;
+                for (r.segs, 0..) |g, idx| {
+                    const st = g.st;
+                    const cur = st.cur[li];
+                    const kv = li * fw.window_rows * st.heads * kda.dk;
+                    segs[idx] = .{
+                        .conv = st.conv + li * 3 * st.conv_c * 2,
+                        .state_in = st.recAt(cur, li),
+                        .state_out = st.recAt(1 - cur, li),
+                        .proj_dst = st.proj + li * st.proj_layer * 2,
+                        .k_save = st.save_k + kv * 4,
+                        .v_save = st.save_v + kv * 2,
+                        .g_save = st.save_g + kv * 4,
+                        .b_save = st.save_b + li * fw.window_rows * st.heads * 4,
+                        .row0 = @intCast(g.row0),
+                        .rows = @intCast(g.rows),
+                    };
                 }
-                v.p = st.proj + li * st.proj_layer * 2; // the window's rows stay with the layer until its commit
-                try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(v.p, b.kproj + g.row0 * w * 2, g.rows * w * 2, f.stream.handle), "cuMemcpyDtoDAsync");
-                const kv = li * fw.window_rows * st.heads * kda.dk;
-                v.saves.k = st.save_k + kv * 4;
-                v.saves.v = st.save_v + kv * 2;
-                v.saves.g = st.save_g + kv * 4;
-                v.saves.b = st.save_b + li * fw.window_rows * st.heads * 4;
-                try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), f.kda_wide, false, false);
+                const fa = 3 * n;
+                try kda.batchChain(&f.m.kda, f.stream, .{
+                    .p = b.kproj,
+                    .p_stride = w,
+                    .b_off = fa + 2 * kda.dk,
+                    .a = s.ka,
+                    .a_stride = n,
+                    .g = s.kg,
+                    .g_stride = n,
+                    .conv_w = k.conv_w,
+                    .a_log = k.a_log,
+                    .dt_bias = k.dt_bias,
+                    .norm_w = k.norm_w,
+                    .eps = k.eps,
+                    .lower = k.lower,
+                    .heads = k.heads,
+                    .out = s.saves.out,
+                }, segs[0..r.segs.len]);
+            } else {
+                for (r.segs) |g| {
+                    const st = g.st;
+                    const cur = st.cur[li];
+                    var v = s;
+                    v.ka += g.row0 * n * 2;
+                    v.kg += g.row0 * n * 2;
+                    v.saves.out += g.row0 * n * 2;
+                    v.saves.state_out = st.recAt(1 - cur, li);
+                    const conv = st.conv + li * 3 * st.conv_c * 2;
+                    if (b.prefill) { // a whole prompt: its rows in place, the layer committed now (as Forward.mixer)
+                        v.p = b.kproj + g.row0 * w * 2;
+                        try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), false, true, f.kda_wy);
+                        try glue.convShift(f.set(), f.stream, conv, v.p, g.rows, g.rows * w, w, 1, 3 * n);
+                        st.cur[li] = 1 - cur;
+                        continue;
+                    }
+                    v.p = st.proj + li * st.proj_layer * 2; // the window's rows stay with the layer until its commit
+                    try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(v.p, b.kproj + g.row0 * w * 2, g.rows * w * 2, f.stream.handle), "cuMemcpyDtoDAsync");
+                    const kv = li * fw.window_rows * st.heads * kda.dk;
+                    v.saves.k = st.save_k + kv * 4;
+                    v.saves.v = st.save_v + kv * 2;
+                    v.saves.g = st.save_g + kv * 4;
+                    v.saves.b = st.save_b + li * fw.window_rows * st.heads * 4;
+                    try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), f.kda_wide, false, false);
+                }
             }
             if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
         },

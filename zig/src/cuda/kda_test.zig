@@ -245,3 +245,99 @@ test "shared KDA: chunkwise WY loads with allowDynamicShared(95872), launches ex
     no_fp.fused_prefill = null;
     try std.testing.expectError(error.FormatNotLoaded, kda.fusedPrefill(&no_fp, stream, c, 64, 0xaaaa, 0xbbbb));
 }
+
+test "shared KDA: batchChain packs up to 16 segment descriptors by value and launches grid=(H, 1, S)" {
+    const BatchCap = struct {
+        var calls: usize = 0;
+        var id: usize = 0;
+        var grid: [3]u32 = .{ 0, 0, 0 };
+        var block: [3]u32 = .{ 0, 0, 0 };
+        var out_ptr: u64 = 0;
+        var seg0: kda.BatchSeg = .{};
+        var seg7: kda.BatchSeg = .{};
+
+        fn get(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) cuda.abi.Result {
+            const span = std.mem.span(name);
+            const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "wy_c32_bf16_3t", "fused_prefill", "batch_chain" };
+            inline for (names, 1..) |suffix, idx| if (std.mem.eql(u8, span, "tf_glm_kda_" ++ suffix)) {
+                out.* = @ptrFromInt(idx);
+                return 0;
+            };
+            return 500;
+        }
+        fn setAttr(_: cuda.abi.Function, _: cuda.abi.FunctionAttribute, _: c_int) callconv(.c) cuda.abi.Result {
+            return 0;
+        }
+        fn launch(f: cuda.abi.Function, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, _: u32, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
+            calls += 1;
+            id = @intFromPtr(f);
+            grid = .{ gx, gy, gz };
+            block = .{ bx, by, bz };
+            const p14: *const u64 = @ptrCast(@alignCast(args.?[14].?));
+            out_ptr = p14.*;
+            const ps: *const kda.BatchSegs = @ptrCast(@alignCast(args.?[15].?));
+            seg0 = ps.seg[0];
+            seg7 = ps.seg[7];
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuModuleGetFunction = BatchCap.get;
+    d.api.cuFuncSetAttribute = BatchCap.setAttr;
+    d.api.cuLaunchKernel = BatchCap.launch;
+    const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x7777) };
+    const ks = try kda.Kernels.load(.{ .d = &d, .handle = null });
+    try std.testing.expect(ks.batch_chain != null);
+
+    const heads: usize = 32;
+    const n = heads * kda.dk;
+    const common: kda.BatchCommon = .{
+        .p = 0x1000,
+        .p_stride = 3 * n + 256 + heads,
+        .b_off = 3 * n + 256,
+        .a = 0x2000,
+        .a_stride = n,
+        .g = 0x3000,
+        .g_stride = n,
+        .conv_w = 0x4000,
+        .a_log = 0x5000,
+        .dt_bias = 0x6000,
+        .norm_w = 0x7000,
+        .eps = 1e-6,
+        .lower = -5.0,
+        .heads = heads,
+        .out = 0x8888,
+    };
+    var segs: [8]kda.BatchSeg = undefined;
+    for (&segs, 0..) |*sg, i| {
+        sg.* = .{
+            .conv = 0x10000 + i * 0x100,
+            .state_in = 0x20000 + i * 0x100,
+            .state_out = 0x30000 + i * 0x100,
+            .proj_dst = 0x40000 + i * 0x100,
+            .k_save = 0x50000 + i * 0x100,
+            .v_save = 0x60000 + i * 0x100,
+            .g_save = 0x70000 + i * 0x100,
+            .b_save = 0x80000 + i * 0x100,
+            .row0 = @intCast(i * 3),
+            .rows = 3,
+        };
+    }
+    BatchCap.calls = 0;
+    try kda.batchChain(&ks, stream, common, &segs);
+    try std.testing.expectEqual(@as(usize, 1), BatchCap.calls);
+    try std.testing.expectEqual(@as(usize, 9), BatchCap.id);
+    try std.testing.expectEqual([3]u32{ 32, 1, 8 }, BatchCap.grid);
+    try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, BatchCap.block);
+    try std.testing.expectEqual(@as(u64, 0x8888), BatchCap.out_ptr);
+    try std.testing.expectEqual(@as(u64, 0x40000), BatchCap.seg0.proj_dst);
+    try std.testing.expectEqual(@as(i32, 21), BatchCap.seg7.row0);
+    try std.testing.expectEqual(@as(i32, 3), BatchCap.seg7.rows);
+
+    try std.testing.expectError(error.KdaShape, kda.batchChain(&ks, stream, common, &.{}));
+    var too_many: [17]kda.BatchSeg = @splat(.{ .rows = 1 });
+    try std.testing.expectError(error.KdaShape, kda.batchChain(&ks, stream, common, &too_many));
+    var no_bc = ks;
+    no_bc.batch_chain = null;
+    try std.testing.expectError(error.FormatNotLoaded, kda.batchChain(&no_bc, stream, common, &segs));
+}

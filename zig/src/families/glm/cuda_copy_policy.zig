@@ -2,9 +2,10 @@
 const lanes = @import("lanes");
 const engine = @import("cuda_engine.zig");
 
-/// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
-pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
-pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+/// With DFlash2: measured W2-EXACT ms by rows on two GB10s (EXL3: lone verify 37.6 + 6.0*(w-1) + ~4.0 ms drafter;
+/// shared rounds: 4x ~117 ms at 11-12 rows, 8x ~180 ms at 23-24 rows -> 62.0 + 5.5*(w-1)).
+pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 41.6, 6.0);
+pub const shared_costs = costTable(engine.shared_rows, 62.0, 5.5);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;

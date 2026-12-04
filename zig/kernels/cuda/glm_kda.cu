@@ -1,5 +1,6 @@
 // GLM keeps its existing image, entry points, bounds and compiler flags.
 #include "common/kda.cuh"
+#include "common/kda_batch.cuh"
 #include "common/kda_fused_exact.cuh"
 #include "common/kda_wy.cuh"
 #include "glm_pdl.cuh"
@@ -104,4 +105,24 @@ extern "C" __global__ void __launch_bounds__(1024, 1) tf_glm_kda_fused_prefill(
     glm_kda_exact::fused_prefill_body<glm_kda_exact::FUSED_TR>(
         H, P, p_stride, b_off, A, a_stride, G, g_stride,
         cs, cw, state_in, a_log, dt_bias, norm_w, eps, lower, rows, out, state_out, smem);
+}
+
+// W3-4 (L4c-Exact): Bit-exact batched multi-stream KDA decode (grid=(H, 1, S), block=1024, S <= 16).
+// Passes per-segment descriptors by value in cuda.Args (1,152 B <= 2,048 B) and writes st.proj[0..3*H*DK-1] in-kernel.
+extern "C" __global__ void __launch_bounds__(1024, 1) tf_glm_kda_batch_chain(
+        int H,
+        const __nv_bfloat16* P, int p_stride, int b_off,
+        const __nv_bfloat16* A, int a_stride,
+        const __nv_bfloat16* G, int g_stride,
+        const float* cw,
+        const float* a_log,
+        const float* dt_bias,
+        const __nv_bfloat16* norm_w,
+        float eps, float lower,
+        __nv_bfloat16* out,
+        tf_glm_kda_batch_segs segs) {
+    glm_pdl::enter();
+    glm_kda_batch::batch_chain_body(
+        H, P, p_stride, b_off, A, a_stride, G, g_stride,
+        cw, a_log, dt_bias, norm_w, eps, lower, out, segs);
 }
