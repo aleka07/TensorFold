@@ -155,6 +155,8 @@ pub const Header = extern struct {
 
 pub const put_ids = 96 - 16;
 pub const envelope_bytes = @sizeOf(Header) + put_ids * 4;
+/// Ids carried inline by the host-only RoCE control mailbox (fits 8-stream DSpark hold = 88 words <= 96).
+pub const mbox_ids = (cuda.roce.mbox_max_payload - @sizeOf(Header)) / 4;
 
 pub const Link = struct {
     lib: *const cuda.nccl.Library,
@@ -194,14 +196,14 @@ pub const Link = struct {
         hh.n = @intCast(ids.len);
         l.note("send", hh, ids);
         if (l.envelope) if (l.fast) |fast| {
-            var env: [envelope_bytes]u8 align(8) = undefined;
+            var env: [cuda.roce.mbox_max_payload]u8 align(8) = undefined;
             @memcpy(env[0..64], std.mem.asBytes(&hh));
-            const msg_len: usize = if (ids.len <= put_ids) blk: {
+            const msg_len: usize = if (ids.len <= mbox_ids) blk: {
                 if (ids.len > 0) @memcpy(env[64 .. 64 + ids.len * 4], std.mem.sliceAsBytes(ids));
                 break :blk 64 + ids.len * 4;
             } else 64;
             try fast.mboxSend(env[0..msg_len]);
-            if (ids.len > put_ids) {
+            if (ids.len > mbox_ids) {
                 try l.buf.uploadAsync(0, std.mem.asBytes(&hh), l.stream.handle);
                 try l.buf.uploadAsync(64, std.mem.sliceAsBytes(ids), l.stream.handle);
                 try l.post(64 + ids.len * 4);
@@ -234,12 +236,12 @@ pub const Link = struct {
     /// Other ranks: the next step and its ids (valid until the next receive).
     pub fn receive(l: *Link) !struct { h: Header, ids: []const u32 } {
         if (l.envelope) if (l.fast) |fast| {
-            var env: [envelope_bytes]u8 align(8) = undefined;
+            var env: [cuda.roce.mbox_max_payload]u8 align(8) = undefined;
             const got = try fast.mboxRecv(&env);
             if (got < @sizeOf(Header)) return error.BadStep;
             const h: Header = std.mem.bytesToValue(Header, env[0..64]);
             if (h.n > l.ids.len) return error.TooManyIds;
-            if (h.n <= put_ids) {
+            if (h.n <= mbox_ids) {
                 if (got < 64 + h.n * 4) return error.BadStep;
                 if (h.n > 0) @memcpy(std.mem.sliceAsBytes(l.ids[0..h.n]), env[64 .. 64 + h.n * 4]);
             } else {
