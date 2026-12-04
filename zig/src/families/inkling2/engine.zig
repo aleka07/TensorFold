@@ -461,10 +461,12 @@ pub const Engine = struct {
     pub fn roceBytes(e: *const Engine) usize {
         _ = e.pass_rows;
         const full = prompt_rows * @as(usize, e.c.hidden) * 4;
-        // At TP>=4 with 4-slot RoCE ring buffers, size each slot to hold a full prompt_rows BF16 all-reduce
-        // (2048 * 4608 * 2 = 18 MiB -> 288 MiB pinned RAM/rank), so every prefill/decode/verify/DSpark
-        // collective up to prompt_rows stays on 1-round Ring-RoCE without falling back to FP32 ncclAllGather.
-        const bf16_full = prompt_rows * @as(usize, e.c.hidden) * 2;
+        // At TP>=4 with 4-slot RoCE ring buffers, size each slot to 24.5 MiB so it holds:
+        // - 2048-row o_proj RS+halo (4 * 515 * 4608 * 2 = 18.11 MiB),
+        // - 6-cb band MoE RS at 8K (4 * 2060 * 1536 * 2 = 24.14 MiB) and 3-cb sub-band RS at 16K (24.14 MiB),
+        // - Half-BW AG(Xq+Xsc+pick+wts) up to 16K (<= 18.25 MiB) and cv[2..3] broadcast (5.06 MiB).
+        const sp_band_full: usize = 24 * 1024 * 1024 + 512 * 1024;
+        const bf16_full = @max(prompt_rows * @as(usize, e.c.hidden) * 2, sp_band_full);
         return if (e.w.share.world >= 4) @min(full, bf16_full) else full;
     }
 

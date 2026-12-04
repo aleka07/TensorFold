@@ -9,10 +9,13 @@ constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 5, C_HCA = 6, C_PEER = 7;  // c
 // RS+AG ctrl words (disjoint from C_PROBE = 8..35): per-slot seq/rgen + continuation doorbells.
 constexpr int C_RSAG_SEQ = 36;   // + slot (36..39)
 constexpr int C_RSAG_GEN = 40;   // + slot (40..43)
-constexpr int C_RSAG_P1_1 = 44;  // (rgen << 2) | slot
-constexpr int C_RSAG_P2_0 = 45;
-constexpr int C_RSAG_P2_1 = 46;
-constexpr uint32_t RSAG_NBYTES_FLAG = 0x80000000u;
+constexpr int C_RSAG_P1_1 = 44;  // + slot (44..47): (rgen << 2) | slot
+constexpr int C_RSAG_P2_0 = 48;  // + slot (48..51)
+constexpr int C_RSAG_P2_1 = 52;  // + slot (52..55)
+constexpr uint32_t RSAG_MODE_AG_ONLY = 0x40000000u;
+constexpr uint32_t RSAG_MODE_RSAG = 0x80000000u;
+constexpr uint32_t RSAG_MODE_RS_ONLY = 0xC0000000u;
+constexpr uint32_t RSAG_NBYTES_FLAG = RSAG_MODE_RSAG;
 constexpr int RSAG_FLAGS_PER_CHUNK = 12;
 constexpr int FLAG_STRIDE = 128;
 // Single-stripe fast path threshold: <= 32 KiB (2048 x 16B packs) uses stripe 0 only (must match roce_layout.zig).
@@ -538,7 +541,7 @@ __device__ __forceinline__ void rsag_stage_impl(
         fence_sys();
         if (gridDim.x == 1 || (arrive(bar_s1) + 1u) % gridDim.x == 0u) {
             fence_sys();
-            st_relaxed_sys(ctrl + C_RSAG_P1_1, rtag);
+            st_relaxed_sys(ctrl + C_RSAG_P1_1 + slot, rtag);
         }
     }
 }
@@ -578,7 +581,7 @@ __device__ __forceinline__ void rsag_wait_reduce_impl(
             fence_sys();
             if (gridDim.x == 1 || (arrive(bar_r0) + 1u) % gridDim.x == 0u) {
                 fence_sys();
-                st_relaxed_sys(ctrl + C_RSAG_P2_0, rtag);
+                st_relaxed_sys(ctrl + C_RSAG_P2_0 + slot, rtag);
             }
         }
     }
@@ -606,7 +609,7 @@ __device__ __forceinline__ void rsag_wait_reduce_impl(
             fence_sys();
             if (gridDim.x == 1 || (arrive(bar_r1) + 1u) % gridDim.x == 0u) {
                 fence_sys();
-                st_relaxed_sys(ctrl + C_RSAG_P2_1, rtag);
+                st_relaxed_sys(ctrl + C_RSAG_P2_1 + slot, rtag);
             }
         }
     }
@@ -1118,4 +1121,580 @@ extern "C" __global__ void __launch_bounds__(768, 1) roce_ar_conv_mix_c4608_nq3(
     const RoceConvMixArgs cm, int rank, char* recv, char* flags, char* send, uint32_t* ctrl,
     long long slot_bytes, uint32_t* counters, uint32_t spin_limit, int n_hca, int world) {
     roce_ar_conv_mix_impl<3>(cm, rank, recv, flags, send, ctrl, slot_bytes, counters, spin_limit, n_hca, world);
+}
+
+// ============================================================================
+// Decoupled RS-only (1.00N, 0.50N/rail) and AG-only (0.75N, 0.375N/rail) kernels
+// for Wave 3B TP4 Sequence-Parallel prefill (0-RTT +3-row causal conv overlap halo,
+// half-BW E4M3 Xq+Xsc+pick+wts AG, and contiguous-shard AG for b.normed/b.x/cv).
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ int rs_halo_src_row(int q, int row_in_q, int q_rows, int halo_rows) {
+    if (row_in_q < halo_rows) {
+        const int base = (q == 0) ? (4 * q_rows) : (q * q_rows);
+        return base - halo_rows + row_in_q;
+    }
+    return q * q_rows + (row_in_q - halo_rows);
+}
+
+__device__ __forceinline__ int rs_halo_dst_row(int rank, int row_in_q, int q_rows, int halo_rows) {
+    // Ranks 1..3 place [halo(r), owned(r)] at [0 .. halo_rows + q_rows).
+    // Rank 0's halo(0) is the LAST `halo_rows` of this slice, which serves as Rank 0's causal halo for slice sl+1;
+    // writing it at [q_rows + halo_rows .. q_rows + 2*halo_rows) lands it directly at [0 .. halo_rows) of slice sl+1!
+    if (rank == 0 && row_in_q < halo_rows) return q_rows + halo_rows + row_in_q;
+    return row_in_q;
+}
+
+__device__ __forceinline__ void ag_bytes_stage_impl(
+    const uint4* in, int shard_packs, char* send, uint32_t* ctrl, long long slot_bytes,
+    uint32_t* counters, int klass, uint32_t seq, uint32_t rgen, uint32_t slot, uint32_t rtag,
+    int at, int stride, int q0_p) {
+    const int tid = threadIdx.x;
+    uint32_t* bar_s0 = counters + K_RSAG_BAR_BASE + 0 * K_CLASSES + klass;
+    uint32_t* bar_s1 = counters + K_RSAG_BAR_BASE + 1 * K_CLASSES + klass;
+    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+
+    for (int i = at; i < q0_p; i += stride) mine[i] = in[i];
+    __syncthreads();
+    if (tid == 0) {
+        fence_sys();
+        if (gridDim.x == 1 || (arrive(bar_s0) + 1u) % gridDim.x == 0u) {
+            st_relaxed_sys(ctrl + C_NBYTES + slot, ((uint32_t)shard_packs * 16u) | RSAG_MODE_AG_ONLY);
+            st_relaxed_sys(ctrl + C_RSAG_SEQ + slot, seq);
+            st_relaxed_sys(ctrl + C_RSAG_GEN + slot, rgen);
+            fence_sys();
+            st_relaxed_sys(ctrl + C_SEQ, seq);
+        }
+    }
+
+    for (int i = q0_p + at; i < shard_packs; i += stride) mine[i] = in[i];
+    __syncthreads();
+    if (tid == 0) {
+        fence_sys();
+        if (gridDim.x == 1 || (arrive(bar_s1) + 1u) % gridDim.x == 0u) {
+            fence_sys();
+            st_relaxed_sys(ctrl + C_RSAG_P2_1 + slot, rtag);
+        }
+    }
+}
+
+__device__ __forceinline__ void ag_bytes_wait_gather_impl(
+    const uint4* in, uint4* out, int shard_packs, int rank, char* recv, char* flags,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit,
+    uint32_t seq, uint32_t rgen, uint32_t slot, int at, int stride, int q0_p) {
+    const int tid = threadIdx.x;
+    uint32_t* bar_tail = counters + K_RSAG_BAR_BASE + 4 * K_CLASSES + klass;
+
+    rsag_wait_flags(flags, slot, 0, 4, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        uint4* own_out = out + (long long)rank * shard_packs;
+        for (int i = at; i < q0_p; i += stride) own_out[i] = in[i];
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            const int r = p < rank ? p : p + 1;
+            const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * 3 + p) * slot_bytes);
+            uint4* dst = out + (long long)r * shard_packs;
+            for (int i = at; i < q0_p; i += stride) dst[i] = ld_relaxed_sys4(theirs + i);
+        }
+    }
+
+    rsag_wait_flags(flags, slot, 1, 4, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        uint4* own_out = out + (long long)rank * shard_packs;
+        for (int i = q0_p + at; i < shard_packs; i += stride) own_out[i] = in[i];
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            const int r = p < rank ? p : p + 1;
+            const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * 3 + p) * slot_bytes);
+            uint4* dst = out + (long long)r * shard_packs;
+            for (int i = q0_p + at; i < shard_packs; i += stride) dst[i] = ld_relaxed_sys4(theirs + i);
+        }
+    }
+
+    if (gridDim.x == 1) {
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+            st_release_gpu(counters + K_RSAG_GEN, rgen);
+            st_release_gpu(counters + K_EPOCH, seq);
+        }
+    } else {
+        fence_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive(bar_tail) + 1u) % gridDim.x == 0u) {
+            fence_gpu();
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+                st_release_gpu(counters + K_RSAG_GEN, rgen);
+                st_release_gpu(counters + K_EPOCH, seq);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+// Split-phase RS-only Phase 1 (stage): packs 3 peers' contiguous quarters with +halo_rows causal overlap into send[slot],
+// rings C_SEQ (mode 11 = RS_ONLY) for chunk 0 and C_RSAG_P1_1 for chunk 1. Does NOT advance K_EPOCH / K_RSAG_GEN.
+extern "C" __global__ void __launch_bounds__(512) roce_rs_bf16_halo_stage(
+    const uint4* in, int row_packs, int q_rows, int halo_rows, int rank, char* send,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int q_ext = q_rows + halo_rows;
+    const int q_packs = q_ext * row_packs;
+    const long long total_bytes = (long long)4 * q_packs * 16;
+    if (world != 4 || q_packs < 4 || (q_packs & 1) != 0 || total_bytes > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const uint32_t rtag = (rgen << 2) | slot;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int k_tot = q_packs >> 1;
+    const int k0 = (k_tot + 1) >> 1;
+    const int q0_p = k0 << 1;
+
+    uint32_t* bar_s0 = counters + K_RSAG_BAR_BASE + 0 * K_CLASSES + klass;
+    uint32_t* bar_s1 = counters + K_RSAG_BAR_BASE + 1 * K_CLASSES + klass;
+    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+
+#pragma unroll
+    for (int p = 0; p < 3; ++p) {
+        const int q = p < rank ? p : p + 1;
+        uint4* dst_q = mine + (long long)q * q_packs;
+        for (int i = at; i < q0_p; i += stride) {
+            const int row_in_q = i / row_packs;
+            const int col_p = i - row_in_q * row_packs;
+            const int srow = rs_halo_src_row(q, row_in_q, q_rows, halo_rows);
+            dst_q[i] = in[(long long)srow * row_packs + col_p];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        fence_sys();
+        if (gridDim.x == 1 || (arrive(bar_s0) + 1u) % gridDim.x == 0u) {
+            st_relaxed_sys(ctrl + C_NBYTES + slot, ((uint32_t)total_bytes) | RSAG_MODE_RS_ONLY);
+            st_relaxed_sys(ctrl + C_RSAG_SEQ + slot, seq);
+            st_relaxed_sys(ctrl + C_RSAG_GEN + slot, rgen);
+            fence_sys();
+            st_relaxed_sys(ctrl + C_SEQ, seq);
+        }
+    }
+
+#pragma unroll
+    for (int p = 0; p < 3; ++p) {
+        const int q = p < rank ? p : p + 1;
+        uint4* dst_q = mine + (long long)q * q_packs;
+        for (int i = q0_p + at; i < q_packs; i += stride) {
+            const int row_in_q = i / row_packs;
+            const int col_p = i - row_in_q * row_packs;
+            const int srow = rs_halo_src_row(q, row_in_q, q_rows, halo_rows);
+            dst_q[i] = in[(long long)srow * row_packs + col_p];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        fence_sys();
+        if (gridDim.x == 1 || (arrive(bar_s1) + 1u) % gridDim.x == 0u) {
+            fence_sys();
+            st_relaxed_sys(ctrl + C_RSAG_P1_1 + slot, rtag);
+        }
+    }
+}
+
+// Split-phase RS-only Phase 2 (wait + canonical (0+1+2+3) FP32->BF16 reduce into out + advance epoch).
+// Supports strided column scatter (`out_row_stride_packs >= row_packs`) and 0-RTT causal halo placement.
+extern "C" __global__ void __launch_bounds__(512, 2) roce_rs_bf16_halo_wait_reduce(
+    const uint4* in, uint4* out, int out_row_stride_packs, int row_packs, int q_rows, int halo_rows,
+    int rank, char* recv, char* flags, uint32_t* ctrl, long long slot_bytes, uint32_t* counters,
+    int klass, uint32_t spin_limit, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int q_ext = q_rows + halo_rows;
+    const int q_packs = q_ext * row_packs;
+    const long long total_bytes = (long long)4 * q_packs * 16;
+    if (world != 4 || q_packs < 4 || (q_packs & 1) != 0 || total_bytes > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int k_tot = q_packs >> 1;
+    const int k0 = (k_tot + 1) >> 1;
+    const int q0_p = k0 << 1;
+    uint32_t* bar_tail = counters + K_RSAG_BAR_BASE + 4 * K_CLASSES + klass;
+
+    rsag_wait_flags(flags, slot, 0, 0, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        for (int i = at; i < q0_p; i += stride) {
+            const int row_in_q = i / row_packs;
+            const int col_p = i - row_in_q * row_packs;
+            const int srow = rs_halo_src_row(rank, row_in_q, q_rows, halo_rows);
+            const uint4 res = rsag_reduce_quarter_bf16x8(
+                in[(long long)srow * row_packs + col_p], rank, i, 0, recv, slot, slot_bytes);
+            const int drow = rs_halo_dst_row(rank, row_in_q, q_rows, halo_rows);
+            out[(long long)drow * out_row_stride_packs + col_p] = res;
+        }
+    }
+
+    rsag_wait_flags(flags, slot, 1, 0, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        for (int i = q0_p + at; i < q_packs; i += stride) {
+            const int row_in_q = i / row_packs;
+            const int col_p = i - row_in_q * row_packs;
+            const int srow = rs_halo_src_row(rank, row_in_q, q_rows, halo_rows);
+            const uint4 res = rsag_reduce_quarter_bf16x8(
+                in[(long long)srow * row_packs + col_p], rank, i, 0, recv, slot, slot_bytes);
+            const int drow = rs_halo_dst_row(rank, row_in_q, q_rows, halo_rows);
+            out[(long long)drow * out_row_stride_packs + col_p] = res;
+        }
+    }
+
+    if (gridDim.x == 1) {
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+            st_release_gpu(counters + K_RSAG_GEN, rgen);
+            st_release_gpu(counters + K_EPOCH, seq);
+        }
+    } else {
+        fence_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive(bar_tail) + 1u) % gridDim.x == 0u) {
+            fence_gpu();
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+                st_release_gpu(counters + K_RSAG_GEN, rgen);
+                st_release_gpu(counters + K_EPOCH, seq);
+            }
+        }
+    }
+}
+
+// Monolithic AG-only (0.75N, 0.375N/rail): gathers each rank's contiguous `shard_packs * 16` bytes into
+// rank-ordered `out[r * shard_packs .. (r + 1) * shard_packs)`. Single-stream launch (Main or Side.hi).
+extern "C" __global__ void __launch_bounds__(512) roce_ag_bytes(
+    const uint4* in, uint4* out, int shard_packs, int rank, char* recv, char* flags, char* send,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+    (void)n_hca;
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    if (world != 4 || shard_packs < 4 || (shard_packs & 1) != 0 || (long long)shard_packs * 16 > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const uint32_t rtag = (rgen << 2) | slot;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int k_tot = shard_packs >> 1;
+    const int q0_p = ((k_tot + 1) >> 1) << 1;
+
+    ag_bytes_stage_impl(in, shard_packs, send, ctrl, slot_bytes, counters, klass, seq, rgen, slot, rtag, at, stride, q0_p);
+    ag_bytes_wait_gather_impl(in, out, shard_packs, rank, recv, flags, ctrl, slot_bytes, counters, klass, spin_limit,
+                              seq, rgen, slot, at, stride, q0_p);
+}
+
+// Split-phase AG-only Phase 1 (stage): copies local shard into send[slot] and rings P2 doorbells.
+extern "C" __global__ void __launch_bounds__(512) roce_ag_bytes_stage(
+    const uint4* in, uint4* out, int shard_packs, int rank, char* recv, char* flags, char* send,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+    (void)out; (void)rank; (void)recv; (void)flags; (void)spin_limit; (void)n_hca;
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    if (world != 4 || shard_packs < 4 || (shard_packs & 1) != 0 || (long long)shard_packs * 16 > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const uint32_t rtag = (rgen << 2) | slot;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int k_tot = shard_packs >> 1;
+    const int q0_p = ((k_tot + 1) >> 1) << 1;
+
+    ag_bytes_stage_impl(in, shard_packs, send, ctrl, slot_bytes, counters, klass, seq, rgen, slot, rtag, at, stride, q0_p);
+}
+
+// Split-phase AG-only Phase 2 (wait + gather + advance epoch).
+extern "C" __global__ void __launch_bounds__(512) roce_ag_bytes_wait_gather(
+    const uint4* in, uint4* out, int shard_packs, int rank, char* recv, char* flags, char* send,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+    (void)send; (void)n_hca;
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    if (world != 4 || shard_packs < 4 || (shard_packs & 1) != 0 || (long long)shard_packs * 16 > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int k_tot = shard_packs >> 1;
+    const int q0_p = ((k_tot + 1) >> 1) << 1;
+
+    ag_bytes_wait_gather_impl(in, out, shard_packs, rank, recv, flags, ctrl, slot_bytes, counters, klass, spin_limit,
+                              seq, rgen, slot, at, stride, q0_p);
+}
+
+// Half-BW MoE input AG(Xq + Xsc + pick + wts) argument struct (matches RoceAgXqArgs in roce.zig byte-for-byte).
+struct RoceAgXqArgs {
+    const uint4* xq_in;     // local SP E4M3 Xq [m_sub_sp, K]
+    const uint4* xsc_in;    // local SP UE8M0 Xsc [m_sub_sp]
+    const uint4* pick_in;   // local SP i32 pick [m_sub_sp, 8] (32B/row = 2 uint4)
+    const uint4* wts_in;    // local SP f32 wts [m_sub_sp, 8] (32B/row = 2 uint4)
+    uint4* xq_out;          // global E4M3 Xq [n_total, K]
+    uint4* xsc_out;         // global UE8M0 Xsc [n_total]
+    uint4* pick_out;        // global i32 pick [n_total, 8]
+    uint4* wts_out;         // global f32 wts [n_total, 8]
+    int row_packs;          // K / 16 (288 for K = 4608)
+    int m_sub_sp;           // SP rows in [sl_start .. sl_end) (multiple of 32)
+    int sl_start;           // first 2048-row slice index
+    int n_total;            // total global rows n
+};
+
+namespace {
+
+__device__ __forceinline__ uint4 ag_xq_load_pack(const RoceAgXqArgs& a, int i, int xq_packs, int xsc_packs,
+                                                 int xsc_end_p, int pick_end_p) {
+    if (i < xq_packs) return a.xq_in[i];
+    if (i < xsc_end_p) {
+        const int u = i - xq_packs;
+        return u < xsc_packs ? a.xsc_in[u] : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (i < pick_end_p) return a.pick_in[i - xsc_end_p];
+    return a.wts_in[i - pick_end_p];
+}
+
+__device__ __forceinline__ int ag_xq_global_row(int j, int r, int sl_start, int n_total) {
+    const int rel_sl = j >> 9;           // non-final slices have exactly 512 SP rows
+    const int off_in_q = j - (rel_sl << 9);
+    const int sl = sl_start + rel_sl;
+    const int r0_sl = sl << 11;          // sl * 2048
+    const int rem = n_total - r0_sl;
+    const int m_sl = rem < 2048 ? rem : 2048;
+    const int q_sl = m_sl >> 2;
+    return r0_sl + r * q_sl + off_in_q;
+}
+
+}  // namespace
+
+// Split-phase Half-BW AG(Xq + Xsc + pick + wts) Phase 1 (stage): packs local SP shard into send[slot] and rings P2 doorbells.
+extern "C" __global__ void __launch_bounds__(512) roce_ag_xq_stage(
+    const RoceAgXqArgs a, char* send, uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int xq_packs = a.m_sub_sp * a.row_packs;
+    const int xsc_packs = a.m_sub_sp >> 4;
+    const int xsc_pad_packs = ((a.m_sub_sp + 255) & ~255) >> 4;
+    const int xsc_end_p = xq_packs + xsc_pad_packs;
+    const int pick_end_p = xsc_end_p + a.m_sub_sp * 2;
+    const int shard_packs = pick_end_p + a.m_sub_sp * 2;
+    if (world != 4 || (a.m_sub_sp & 31) != 0 || shard_packs < 4 || (shard_packs & 1) != 0 ||
+        (long long)shard_packs * 16 > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const uint32_t rtag = (rgen << 2) | slot;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int q0_p = (((shard_packs >> 1) + 1) >> 1) << 1;
+
+    uint32_t* bar_s0 = counters + K_RSAG_BAR_BASE + 0 * K_CLASSES + klass;
+    uint32_t* bar_s1 = counters + K_RSAG_BAR_BASE + 1 * K_CLASSES + klass;
+    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+
+    for (int i = at; i < q0_p; i += stride) {
+        mine[i] = ag_xq_load_pack(a, i, xq_packs, xsc_packs, xsc_end_p, pick_end_p);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        fence_sys();
+        if (gridDim.x == 1 || (arrive(bar_s0) + 1u) % gridDim.x == 0u) {
+            st_relaxed_sys(ctrl + C_NBYTES + slot, ((uint32_t)shard_packs * 16u) | RSAG_MODE_AG_ONLY);
+            st_relaxed_sys(ctrl + C_RSAG_SEQ + slot, seq);
+            st_relaxed_sys(ctrl + C_RSAG_GEN + slot, rgen);
+            fence_sys();
+            st_relaxed_sys(ctrl + C_SEQ, seq);
+        }
+    }
+
+    for (int i = q0_p + at; i < shard_packs; i += stride) {
+        mine[i] = ag_xq_load_pack(a, i, xq_packs, xsc_packs, xsc_end_p, pick_end_p);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        fence_sys();
+        if (gridDim.x == 1 || (arrive(bar_s1) + 1u) % gridDim.x == 0u) {
+            fence_sys();
+            st_relaxed_sys(ctrl + C_RSAG_P2_1 + slot, rtag);
+        }
+    }
+}
+
+// Split-phase Half-BW AG(Xq + Xsc + pick + wts) Phase 2 (wait + unpack into global row order + advance epoch).
+extern "C" __global__ void __launch_bounds__(512) roce_ag_xq_wait_unpack(
+    const RoceAgXqArgs a, int rank, char* recv, char* flags, uint32_t* ctrl, long long slot_bytes,
+    uint32_t* counters, int klass, uint32_t spin_limit, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int xq_packs = a.m_sub_sp * a.row_packs;
+    const int xsc_packs = a.m_sub_sp >> 4;
+    const int xsc_pad_packs = ((a.m_sub_sp + 255) & ~255) >> 4;
+    const int xsc_end_p = xq_packs + xsc_pad_packs;
+    const int pick_end_p = xsc_end_p + a.m_sub_sp * 2;
+    const int shard_packs = pick_end_p + a.m_sub_sp * 2;
+    if (world != 4 || (a.m_sub_sp & 31) != 0 || shard_packs < 4 || (shard_packs & 1) != 0 ||
+        (long long)shard_packs * 16 > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int q0_p = (((shard_packs >> 1) + 1) >> 1) << 1;
+    uint32_t* bar_tail = counters + K_RSAG_BAR_BASE + 4 * K_CLASSES + klass;
+
+    const auto unpack_range = [&](int lo, int hi) {
+        // 1. Xq packs in [lo, min(hi, xq_packs))
+        const int xq_hi = hi < xq_packs ? hi : xq_packs;
+        for (int i = lo + at; i < xq_hi; i += stride) {
+            const int j = i / a.row_packs;
+            const int col_p = i - j * a.row_packs;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int grow = ag_xq_global_row(j, r, a.sl_start, a.n_total);
+                uint4 v;
+                if (r == rank) {
+                    v = a.xq_in[i];
+                } else {
+                    const int p = r < rank ? r : r - 1;
+                    const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * 3 + p) * slot_bytes);
+                    v = ld_relaxed_sys4(theirs + i);
+                }
+                a.xq_out[(long long)grow * a.row_packs + col_p] = v;
+            }
+        }
+        // 2. Xsc packs (16 consecutive rows per uint4 pack, all within the same slice & rank!)
+        const int xsc_lo = lo > xq_packs ? lo : xq_packs;
+        const int xsc_hi = hi < (xq_packs + xsc_packs) ? hi : (xq_packs + xsc_packs);
+        for (int i = xsc_lo + at; i < xsc_hi; i += stride) {
+            const int jp = i - xq_packs;
+            const int j0 = jp << 4;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int grow0 = ag_xq_global_row(j0, r, a.sl_start, a.n_total);
+                uint4 v;
+                if (r == rank) {
+                    v = a.xsc_in[jp];
+                } else {
+                    const int p = r < rank ? r : r - 1;
+                    const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * 3 + p) * slot_bytes);
+                    v = ld_relaxed_sys4(theirs + i);
+                }
+                a.xsc_out[grow0 >> 4] = v;
+            }
+        }
+        // 3. pick packs (2 uint4 packs = 32B per row)
+        const int pick_lo = lo > xsc_end_p ? lo : xsc_end_p;
+        const int pick_hi = hi < pick_end_p ? hi : pick_end_p;
+        for (int i = pick_lo + at; i < pick_hi; i += stride) {
+            const int u = i - xsc_end_p;
+            const int j = u >> 1, sub = u & 1;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int grow = ag_xq_global_row(j, r, a.sl_start, a.n_total);
+                uint4 v;
+                if (r == rank) {
+                    v = a.pick_in[u];
+                } else {
+                    const int p = r < rank ? r : r - 1;
+                    const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * 3 + p) * slot_bytes);
+                    v = ld_relaxed_sys4(theirs + i);
+                }
+                a.pick_out[(long long)grow * 2 + sub] = v;
+            }
+        }
+        // 4. wts packs (2 uint4 packs = 32B per row)
+        const int wts_lo = lo > pick_end_p ? lo : pick_end_p;
+        const int wts_hi = hi < shard_packs ? hi : shard_packs;
+        for (int i = wts_lo + at; i < wts_hi; i += stride) {
+            const int u = i - pick_end_p;
+            const int j = u >> 1, sub = u & 1;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int grow = ag_xq_global_row(j, r, a.sl_start, a.n_total);
+                uint4 v;
+                if (r == rank) {
+                    v = a.wts_in[u];
+                } else {
+                    const int p = r < rank ? r : r - 1;
+                    const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * 3 + p) * slot_bytes);
+                    v = ld_relaxed_sys4(theirs + i);
+                }
+                a.wts_out[(long long)grow * 2 + sub] = v;
+            }
+        }
+    };
+
+    rsag_wait_flags(flags, slot, 0, 4, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) unpack_range(0, q0_p);
+
+    rsag_wait_flags(flags, slot, 1, 4, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) unpack_range(q0_p, shard_packs);
+
+    if (gridDim.x == 1) {
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+            st_release_gpu(counters + K_RSAG_GEN, rgen);
+            st_release_gpu(counters + K_EPOCH, seq);
+        }
+    } else {
+        fence_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive(bar_tail) + 1u) % gridDim.x == 0u) {
+            fence_gpu();
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+                st_release_gpu(counters + K_RSAG_GEN, rgen);
+                st_release_gpu(counters + K_EPOCH, seq);
+            }
+        }
+    }
 }

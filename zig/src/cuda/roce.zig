@@ -146,12 +146,13 @@ const Hca = struct {
 
 const ProxyState = struct {
     relay_done: [verbs.max_hcas][slots]u32 = @splat(@splat(0)), // per-slot last relayed seq for each stock AG stripe (0..stripes)
-    rsag_active_mask: u4 = 0, // bit `slot` set while RS+AG ops on `slot` are in flight (0 on pure decode)
+    rsag_active_mask: u4 = 0, // bit `slot` set while RS+AG / RS-only / AG-only ops on `slot` are in flight (0 on pure decode)
     rsag_slot_rgen: [slots]u32 = @splat(0),
     rsag_slot_done: [slots]u16 = @splat(0), // 12 bits: 0..3 local (P1_0, P1_1, P2_0, P2_1), 4..11 relays (chunk*4 + rk)
-    rsag_p1_1_tag: u32 = 0, // last processed C_RSAG_P1_1 doorbell tag ((rgen << 2) | slot)
-    rsag_p2_0_tag: u32 = 0, // last processed C_RSAG_P2_0 doorbell tag
-    rsag_p2_1_tag: u32 = 0, // last processed C_RSAG_P2_1 doorbell tag
+    rsag_slot_want: [slots]u16 = @splat(layout.rsag_done_rsag), // expected completion mask: 0x0FFF / 0x0333 / 0x0CCC
+    rsag_p1_1_tag: [slots]u32 = @splat(0), // per-slot last processed C_RSAG_P1_1[slot] doorbell tag ((rgen << 2) | slot)
+    rsag_p2_0_tag: [slots]u32 = @splat(0), // per-slot last processed C_RSAG_P2_0[slot] doorbell tag
+    rsag_p2_1_tag: [slots]u32 = @splat(0), // per-slot last processed C_RSAG_P2_1[slot] doorbell tag
     rsag_relay_done: [layout.rsag_chunks][4][slots]u32 = @splat(@splat(@splat(0))), // [chunk][rk 0..3][slot] -> last relayed rgen
     mbox_tx_sent: u64 = 0, // rank 0: last mbox_tx seq posted to direct peers
     mbox_relay_seq: u64 = 0, // ring relay rank (rg.ccw == 0): last mbox_rx seq relayed to rg.cw
@@ -160,18 +161,19 @@ const ProxyState = struct {
     mbox_flush_acked: u64 = 0, // last mbox_flush_req satisfied with all CQs drained
     posted_since_drain: u32 = 0,
 
-    fn activateRsagSlot(st: *ProxyState, slot: usize, rgen: u32) void {
+    fn activateRsagSlot(st: *ProxyState, slot: usize, rgen: u32, mode: u32) void {
         if (st.rsag_slot_rgen[slot] != rgen) {
             st.rsag_slot_rgen[slot] = rgen;
             st.rsag_slot_done[slot] = 0;
+            st.rsag_slot_want[slot] = layout.rsagDoneMask(mode);
         }
         st.rsag_active_mask |= @as(u4, 1) << @as(u2, @intCast(slot));
     }
 
-    fn markRsagDone(st: *ProxyState, slot: usize, rgen: u32, bit: u4) void {
-        st.activateRsagSlot(slot, rgen);
+    fn markRsagDone(st: *ProxyState, slot: usize, rgen: u32, mode: u32, bit: u4) void {
+        st.activateRsagSlot(slot, rgen, mode);
         st.rsag_slot_done[slot] |= @as(u16, 1) << bit;
-        if (st.rsag_slot_done[slot] == 0x0FFF) {
+        if ((st.rsag_slot_done[slot] & st.rsag_slot_want[slot]) == st.rsag_slot_want[slot]) {
             st.rsag_active_mask &= ~(@as(u4, 1) << @as(u2, @intCast(slot)));
         }
     }
@@ -202,6 +204,13 @@ pub const Gather = struct {
     f_rsag_f32_bf16: Function,
     f_ar_cm_nq1: Function,
     f_ar_cm_nq3: Function,
+    f_rs_halo_stage: Function,
+    f_rs_halo_wait_reduce: Function,
+    f_ag_bytes: Function,
+    f_ag_bytes_stage: Function,
+    f_ag_bytes_wait_gather: Function,
+    f_ag_xq_stage: Function,
+    f_ag_xq_wait_unpack: Function,
     rsag_enabled: bool = false,
     max_bytes: usize,
     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
@@ -249,6 +258,23 @@ pub const Gather = struct {
         eps: f32,
     };
     pub const conv_mix_smem_bytes: u32 = 77616;
+
+    /// Arguments for Half-BW MoE input AG(Xq + Xsc + pick + wts) in global row order.
+    /// Layout matches `RoceAgXqArgs` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
+    pub const AgXqArgs = extern struct {
+        xq_in: u64,
+        xsc_in: u64,
+        pick_in: u64,
+        wts_in: u64,
+        xq_out: u64,
+        xsc_out: u64,
+        pick_out: u64,
+        wts_out: u64,
+        row_packs: i32,
+        m_sub_sp: i32,
+        sl_start: i32,
+        n_total: i32,
+    };
 
     pub const TopoReport = struct {
         ring: bool = false,
@@ -366,7 +392,7 @@ pub const Gather = struct {
 
     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
         const rsag_want = platform.environment.read(bool, "TF_ROCE_RSAG", true) catch true;
-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
+        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_bf16_stage = undefined, .f_ar_bf16_wait_reduce = undefined, .f_ar_f32_bf16 = undefined, .f_rsag_bf16 = undefined, .f_rsag_bf16_stage = undefined, .f_rsag_bf16_wait_reduce = undefined, .f_rsag_f32_bf16 = undefined, .f_ar_cm_nq1 = undefined, .f_ar_cm_nq3 = undefined, .f_rs_halo_stage = undefined, .f_rs_halo_wait_reduce = undefined, .f_ag_bytes = undefined, .f_ag_bytes_stage = undefined, .f_ag_bytes_wait_gather = undefined, .f_ag_xq_stage = undefined, .f_ag_xq_wait_unpack = undefined, .rsag_enabled = rsag_want and world == 4, .max_bytes = max_bytes };
         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
         errdefer g.lib.close();
         const info = @typeInfo(verbs.Api).@"struct";
@@ -399,6 +425,13 @@ pub const Gather = struct {
         try g.f_ar_cm_nq1.allowDynamicShared(conv_mix_smem_bytes);
         g.f_ar_cm_nq3 = try g.module.function("roce_ar_conv_mix_c4608_nq3");
         try g.f_ar_cm_nq3.allowDynamicShared(conv_mix_smem_bytes);
+        g.f_rs_halo_stage = try g.module.function("roce_rs_bf16_halo_stage");
+        g.f_rs_halo_wait_reduce = try g.module.function("roce_rs_bf16_halo_wait_reduce");
+        g.f_ag_bytes = try g.module.function("roce_ag_bytes");
+        g.f_ag_bytes_stage = try g.module.function("roce_ag_bytes_stage");
+        g.f_ag_bytes_wait_gather = try g.module.function("roce_ag_bytes_wait_gather");
+        g.f_ag_xq_stage = try g.module.function("roce_ag_xq_stage");
+        g.f_ag_xq_wait_unpack = try g.module.function("roce_ag_xq_wait_unpack");
         errdefer g.closeHcas();
         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
     }
@@ -824,7 +857,7 @@ pub const Gather = struct {
         const ch = layout.rsagChunk(nbytes, chunk);
         const base = @intFromPtr(g.region.bytes.ptr);
         const send_c = base + g.layout.send + slot * g.layout.slot_bytes + ch.base;
-        const flag_payload: [4]u32 = .{ seq, nbytes, rgen, seq };
+        const flag_payload: [4]u32 = .{ seq, nbytes | layout.rsag_mode_rsag, rgen, seq };
         const me_at_cw = peerIndex(rg.cw, g.rank);
         const me_at_ccw = peerIndex(rg.ccw, g.rank);
         const half_u32: u32 = @intCast(ch.half);
@@ -877,7 +910,7 @@ pub const Gather = struct {
         const ch = layout.rsagChunk(nbytes, chunk);
         const base = @intFromPtr(g.region.bytes.ptr);
         const own_c = base + g.layout.send + slot * g.layout.slot_bytes + ch.base + @as(usize, g.rank) * ch.quarter;
-        const flag_payload: [4]u32 = .{ seq, nbytes, rgen, seq };
+        const flag_payload: [4]u32 = .{ seq, nbytes | layout.rsag_mode_rsag, rgen, seq };
         const me_at_cw = peerIndex(rg.cw, g.rank);
         const me_at_ccw = peerIndex(rg.ccw, g.rank);
         const half_u32: u32 = @intCast(ch.half);
@@ -913,17 +946,170 @@ pub const Gather = struct {
         return 2;
     }
 
-    /// Zero-copy 0.125*N_c RS+AG hop-2 relay (`rk`: 0=P1_CW, 1=P1_CCW, 2=P2_CW, 3=P2_CCW).
-    fn postRsagRelay(g: *Gather, seq: u32, nbytes: u32, rgen: u32, chunk: usize, rk: usize) !void {
-        const rg = g.ring orelse return error.ProxyFailed;
+    /// Decoupled RS-only Phase 1 local TX for `chunk` (0 or 1): contiguous quarters Q = nbytes / 4 (0.50N/rail total).
+    /// Posts transit half (0.125*N_c) FIRST into neighbor recv [Q + off .. Q + off + half) so hop-2 relay hides
+    /// behind the neighbor's direct quarter (0.25*N_c) into [off .. off + len).
+    fn postRsOnlyP1(g: *Gather, seq: u32, nbytes: u32, rgen: u32, chunk: usize) !u32 {
+        const rg = g.ring orelse {
+            g.fail("RS-only requested without ring topology at seq {d}", .{seq});
+            return error.ProxyFailed;
+        };
         if (nbytes < 256 or nbytes % 128 != 0 or nbytes > g.layout.slot_bytes or rgen == 0) {
-            g.fail("bad RS+AG relay size {d} (rgen {d}) at seq {d}", .{ nbytes, rgen, seq });
+            g.fail("bad RS-only P1 size {d} (rgen {d}) at seq {d}", .{ nbytes, rgen, seq });
             return error.ProxyFailed;
         }
         const slot: usize = seq & (slots - 1);
-        const ch = layout.rsagChunk(nbytes, chunk);
+        const q_bytes: usize = nbytes / 4;
+        const ch = layout.contigChunk(q_bytes, chunk);
+        const base = @intFromPtr(g.region.bytes.ptr);
+        const send_slot = base + g.layout.send + slot * g.layout.slot_bytes;
+        const flag_payload: [4]u32 = .{ seq, nbytes | layout.rsag_mode_rs_only, rgen, seq };
+        const me_at_cw = peerIndex(rg.cw, g.rank);
+        const me_at_ccw = peerIndex(rg.ccw, g.rank);
+        const half_u32: u32 = @intCast(ch.half);
+        const len_u32: u32 = @intCast(ch.len);
+
+        // CW (stripe 0): S[far]_lo -> cw transit [Q + off .. Q + off + half), then S[cw] -> cw direct [off .. off + len)
+        try g.postRsagTwoStage(
+            rg.cw,
+            0,
+            send_slot + @as(usize, rg.far) * q_bytes + ch.off,
+            g.layout.recvAt(slot, me_at_cw) + q_bytes + ch.off,
+            half_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p1_transit_cw),
+            send_slot + @as(usize, rg.cw) * q_bytes + ch.off,
+            g.layout.recvAt(slot, me_at_cw) + ch.off,
+            len_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p1_direct_cw),
+            &flag_payload,
+        );
+        // CCW (stripe 1 on dual-rail): S[far]_hi -> ccw transit [Q + off + half .. Q + off + len), then S[ccw] -> ccw direct [off .. off + len)
+        try g.postRsagTwoStage(
+            rg.ccw,
+            g.rsagCcwStripe(),
+            send_slot + @as(usize, rg.far) * q_bytes + ch.off + ch.half,
+            g.layout.recvAt(slot, me_at_ccw) + q_bytes + ch.off + ch.half,
+            half_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p1_transit_ccw),
+            send_slot + @as(usize, rg.ccw) * q_bytes + ch.off,
+            g.layout.recvAt(slot, me_at_ccw) + ch.off,
+            len_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p1_direct_ccw),
+            &flag_payload,
+        );
+        return 2;
+    }
+
+    /// Decoupled AG-only Phase 2 local TX for `chunk` (0 or 1): broadcasts own contiguous shard (`shard_bytes`)
+    /// in both directions, sending the relayed half FIRST so hop-2 relay hides behind the 2nd half (0.375N/rail total).
+    fn postAgOnlyP2(g: *Gather, seq: u32, shard_bytes: u32, rgen: u32, chunk: usize) !u32 {
+        const rg = g.ring orelse {
+            g.fail("AG-only requested without ring topology at seq {d}", .{seq});
+            return error.ProxyFailed;
+        };
+        if (shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.layout.slot_bytes or rgen == 0) {
+            g.fail("bad AG-only P2 shard size {d} (rgen {d}) at seq {d}", .{ shard_bytes, rgen, seq });
+            return error.ProxyFailed;
+        }
+        const slot: usize = seq & (slots - 1);
+        const ch = layout.contigChunk(shard_bytes, chunk);
+        const base = @intFromPtr(g.region.bytes.ptr);
+        const own_c = base + g.layout.send + slot * g.layout.slot_bytes + ch.off;
+        const flag_payload: [4]u32 = .{ seq, shard_bytes | layout.rsag_mode_ag_only, rgen, seq };
+        const me_at_cw = peerIndex(rg.cw, g.rank);
+        const me_at_ccw = peerIndex(rg.ccw, g.rank);
+        const half_u32: u32 = @intCast(ch.half);
+
+        // CW (stripe 0): own[off..+half) -> cw [off..+half) (keep + relay CW), then own[off+half..+len) -> cw [off+half..+len)
+        try g.postRsagTwoStage(
+            rg.cw,
+            0,
+            own_c,
+            g.layout.recvAt(slot, me_at_cw) + ch.off,
+            half_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p2_transit_cw),
+            own_c + ch.half,
+            g.layout.recvAt(slot, me_at_cw) + ch.off + ch.half,
+            half_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p2_direct_cw),
+            &flag_payload,
+        );
+        // CCW (stripe 1 on dual-rail): own[off+half..+len) -> ccw [off+half..+len) (keep + relay CCW), then own[off..+half) -> ccw [off..+half)
+        try g.postRsagTwoStage(
+            rg.ccw,
+            g.rsagCcwStripe(),
+            own_c + ch.half,
+            g.layout.recvAt(slot, me_at_ccw) + ch.off + ch.half,
+            half_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p2_transit_ccw),
+            own_c,
+            g.layout.recvAt(slot, me_at_ccw) + ch.off,
+            half_u32,
+            g.layout.rsagFlagAt(slot, chunk, layout.rf_p2_direct_ccw),
+            &flag_payload,
+        );
+        return 2;
+    }
+
+    /// Zero-copy hop-2 relay for RS+AG, RS-only, and AG-only (`rk`: 0=P1_CW, 1=P1_CCW, 2=P2_CW, 3=P2_CCW).
+    /// `word` is `nbytes | mode` from transit flag word [1].
+    fn postRsagRelay(g: *Gather, seq: u32, word: u32, rgen: u32, chunk: usize, rk: usize) !void {
+        const rg = g.ring orelse return error.ProxyFailed;
+        const mode = word & layout.rsag_mode_mask;
+        const nbytes = word & layout.rsag_nbytes_mask;
         const is_cw = (rk == 0 or rk == 2);
         const is_p2 = (rk >= 2);
+        if (rgen == 0 or nbytes > g.layout.slot_bytes) {
+            g.fail("bad RS+AG relay word 0x{x} (rgen {d}) at seq {d}", .{ word, rgen, seq });
+            return error.ProxyFailed;
+        }
+        var half_bytes: usize = 0;
+        var src_off: usize = 0;
+        var dst_off: usize = 0;
+        switch (mode) {
+            layout.rsag_mode_rsag => {
+                if (nbytes < 256 or nbytes % 128 != 0) {
+                    g.fail("bad RS+AG relay size {d} at seq {d}", .{ nbytes, seq });
+                    return error.ProxyFailed;
+                }
+                const ch = layout.rsagChunk(nbytes, chunk);
+                half_bytes = ch.half;
+                src_off = ch.base + if (!is_p2)
+                    (if (is_cw) ch.quarter else ch.quarter + ch.half)
+                else
+                    (if (is_cw) 2 * ch.quarter else 2 * ch.quarter + ch.half);
+                dst_off = ch.base + if (!is_p2)
+                    (if (is_cw) 0 else ch.half)
+                else
+                    (if (is_cw) 2 * ch.quarter else 2 * ch.quarter + ch.half);
+            },
+            layout.rsag_mode_rs_only => {
+                if (is_p2 or nbytes < 256 or nbytes % 128 != 0) {
+                    g.fail("bad RS-only relay rk {d} size {d} at seq {d}", .{ rk, nbytes, seq });
+                    return error.ProxyFailed;
+                }
+                const q_bytes: usize = nbytes / 4;
+                const ch = layout.contigChunk(q_bytes, chunk);
+                half_bytes = ch.half;
+                src_off = q_bytes + ch.off + (if (is_cw) @as(usize, 0) else ch.half);
+                dst_off = ch.off + (if (is_cw) @as(usize, 0) else ch.half);
+            },
+            layout.rsag_mode_ag_only => {
+                if (!is_p2 or nbytes < 64 or nbytes % 32 != 0) {
+                    g.fail("bad AG-only relay rk {d} size {d} at seq {d}", .{ rk, nbytes, seq });
+                    return error.ProxyFailed;
+                }
+                const ch = layout.contigChunk(nbytes, chunk);
+                half_bytes = ch.half;
+                src_off = ch.off + (if (is_cw) @as(usize, 0) else ch.half);
+                dst_off = src_off;
+            },
+            else => {
+                g.fail("corrupt RS+AG relay mode 0x{x} at seq {d}", .{ word, seq });
+                return error.ProxyFailed;
+            },
+        }
+        const slot: usize = seq & (slots - 1);
         const src: u8 = if (is_cw) rg.ccw else rg.cw;
         const dst: u8 = if (is_cw) rg.cw else rg.ccw;
         const st: usize = if (is_cw) 0 else g.rsagCcwStripe();
@@ -938,14 +1124,6 @@ pub const Gather = struct {
         }
         std.debug.assert(x.max_inline >= 16);
         const base = @intFromPtr(g.region.bytes.ptr);
-        const src_off: usize = if (!is_p2)
-            (if (is_cw) ch.quarter else ch.quarter + ch.half)
-        else
-            (if (is_cw) 2 * ch.quarter else 2 * ch.quarter + ch.half);
-        const dst_off: usize = if (!is_p2)
-            (if (is_cw) 0 else ch.half)
-        else
-            (if (is_cw) 2 * ch.quarter else 2 * ch.quarter + ch.half);
         const flag_kind: usize = switch (rk) {
             0 => layout.rf_p1_relay_cw,
             1 => layout.rf_p1_relay_ccw,
@@ -953,8 +1131,8 @@ pub const Gather = struct {
             3 => layout.rf_p2_relay_ccw,
             else => unreachable,
         };
-        const flag_payload: [4]u32 = .{ seq, nbytes, rgen, seq };
-        const half_u32: u32 = @intCast(ch.half);
+        const flag_payload: [4]u32 = .{ seq, word, rgen, seq };
+        const half_u32: u32 = @intCast(half_bytes);
         var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&flag_payload), .length = 16, .lkey = 0 };
         var flag_wr: verbs.SendWr = .{
             .wr_id = dst,
@@ -966,7 +1144,7 @@ pub const Gather = struct {
             .rkey = g.peer_rkey[dst_p][st],
         };
         var data_sge: verbs.Sge = .{
-            .addr = base + g.layout.recvAt(slot, src_p) + ch.base + src_off,
+            .addr = base + g.layout.recvAt(slot, src_p) + src_off,
             .length = half_u32,
             .lkey = x.mr.?.lkey,
         };
@@ -977,7 +1155,7 @@ pub const Gather = struct {
             .num_sge = 1,
             .opcode = verbs.wr_rdma_write,
             .send_flags = if (half_u32 <= x.max_inline) verbs.send_inline else 0,
-            .remote_addr = g.peer_addr[dst_p] + g.layout.recvAt(slot, src_at_dst) + ch.base + dst_off,
+            .remote_addr = g.peer_addr[dst_p] + g.layout.recvAt(slot, src_at_dst) + dst_off,
             .rkey = g.peer_rkey[dst_p][st],
         };
         var bad: ?*verbs.SendWr = null;
@@ -989,27 +1167,44 @@ pub const Gather = struct {
         x.outstanding += 1;
     }
 
-    fn serviceRsagDoorbell(g: *Gather, st: *ProxyState, c: [*]const u32, ctrl_word: usize, last_tag: *u32, phase: u8, chunk: usize, done_bit: u4) !bool {
-        const tag = @atomicLoad(u32, &c[ctrl_word], .acquire);
-        if (tag == 0 or tag == last_tag.*) return false;
-        const slot: usize = tag & (slots - 1);
-        const rgen: u32 = tag >> 2;
-        const slot_gen = @atomicLoad(u32, &c[layout.c_rsag_gen + slot], .acquire);
-        const word = @atomicLoad(u32, &c[layout.c_nbytes + slot], .acquire);
-        const s = @atomicLoad(u32, &c[layout.c_rsag_seq + slot], .acquire);
-        if (rgen == 0 or slot_gen != rgen or (word & layout.rsag_nbytes_flag) == 0 or s == 0) {
-            g.fail("corrupt RS+AG doorbell tag 0x{x} (slot {d}, gen {d}, word 0x{x}, seq {d})", .{ tag, slot, slot_gen, word, s });
-            return error.ProxyFailed;
+    fn serviceRsagDoorbell(g: *Gather, st: *ProxyState, c: [*]const u32, ctrl_base: usize, last_tags: *[slots]u32, phase: u8, chunk: usize, done_bit: u4) !bool {
+        var did = false;
+        for (0..slots) |slot| {
+            if ((st.rsag_active_mask & (@as(u4, 1) << @as(u2, @intCast(slot)))) == 0) continue;
+            const tag = @atomicLoad(u32, &c[ctrl_base + slot], .acquire);
+            if (tag == 0 or tag == last_tags[slot]) continue;
+            const tag_slot: usize = tag & (slots - 1);
+            const rgen: u32 = tag >> 2;
+            const slot_gen = @atomicLoad(u32, &c[layout.c_rsag_gen + slot], .acquire);
+            const word = @atomicLoad(u32, &c[layout.c_nbytes + slot], .acquire);
+            const s = @atomicLoad(u32, &c[layout.c_rsag_seq + slot], .acquire);
+            const mode = word & layout.rsag_mode_mask;
+            const mode_ok = if (phase == 1)
+                (mode == layout.rsag_mode_rsag or mode == layout.rsag_mode_rs_only)
+            else
+                (mode == layout.rsag_mode_rsag or mode == layout.rsag_mode_ag_only);
+            if (tag_slot != slot or rgen == 0 or slot_gen != rgen or !mode_ok or s == 0) {
+                g.fail("corrupt RS+AG doorbell tag 0x{x} (slot {d}, gen {d}, word 0x{x}, seq {d})", .{ tag, slot, slot_gen, word, s });
+                return error.ProxyFailed;
+            }
+            // Keep chunk-1 doorbells strictly ordered after their c_seq chunk-0 post (prevents early-relay activation from
+            // firing AG-only P2(1) or RS/RS+AG P1(1) ahead of c_seq P2(0)/P1(0)).
+            if (chunk == 1 and phase == 1) {
+                if (st.rsag_slot_rgen[slot] != rgen or (st.rsag_slot_done[slot] & 1) == 0) continue;
+            } else if (chunk == 1 and phase == 2 and mode == layout.rsag_mode_ag_only) {
+                if (st.rsag_slot_rgen[slot] != rgen or (st.rsag_slot_done[slot] & (@as(u16, 1) << 2)) == 0) continue;
+            }
+            const nbytes = word & layout.rsag_nbytes_mask;
+            const posted = if (phase == 1)
+                (if (mode == layout.rsag_mode_rs_only) try g.postRsOnlyP1(s, nbytes, rgen, chunk) else try g.postRsagP1(s, nbytes, rgen, chunk))
+            else
+                (if (mode == layout.rsag_mode_ag_only) try g.postAgOnlyP2(s, nbytes, rgen, chunk) else try g.postRsagP2(s, nbytes, rgen, chunk));
+            last_tags[slot] = tag;
+            st.markRsagDone(slot, rgen, mode, done_bit);
+            st.posted_since_drain += posted;
+            did = true;
         }
-        const nbytes = word & ~layout.rsag_nbytes_flag;
-        const posted = if (phase == 1)
-            try g.postRsagP1(s, nbytes, rgen, chunk)
-        else
-            try g.postRsagP2(s, nbytes, rgen, chunk);
-        last_tag.* = tag;
-        st.markRsagDone(slot, rgen, done_bit);
-        st.posted_since_drain += posted;
-        return true;
+        return did;
     }
 
     /// Rank 0 proxy: RDMA-write control mailbox slot `slot` to every direct peer (CW+CCW on ring, all peers on mesh)
@@ -1182,36 +1377,37 @@ pub const Gather = struct {
 
         // 1. Poll incoming ring relays FIRST so hop-2 forwards launch immediately before local work or CQ drains.
         if (g.ring) |rg| {
-            // 1a. RS+AG hop-2 transit relays (2-cacheline fast probe when idle so <=16 KiB decode has near-zero overhead).
+            // 1a. RS+AG / RS-only / AG-only hop-2 transit relays (4-cacheline fast probe when idle so <=16 KiB decode has near-zero overhead).
             if (g.rsag_enabled) {
+                const transit_kinds = [4]usize{ layout.rf_p1_transit_cw, layout.rf_p1_transit_ccw, layout.rf_p2_transit_cw, layout.rf_p2_transit_ccw };
                 if (st.rsag_active_mask == 0) {
                     const next_slot: usize = nextSeq(g.last_seq) & (slots - 1);
-                    inline for ([_]usize{ layout.rf_p1_transit_cw, layout.rf_p1_transit_ccw }, 0..) |kind, rk| {
+                    inline for (transit_kinds, 0..) |kind, rk| {
                         const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(next_slot, 0, kind)));
                         const f3 = @atomicLoad(u32, &fptr[3], .acquire);
                         if (f3 != 0) {
                             const f2 = @atomicLoad(u32, &fptr[2], .acquire);
+                            const f1 = @atomicLoad(u32, &fptr[1], .acquire);
                             const f0 = @atomicLoad(u32, &fptr[0], .acquire);
                             if (f0 == f3 and f2 != 0 and f2 != st.rsag_relay_done[0][rk][next_slot]) {
-                                st.activateRsagSlot(next_slot, f2);
+                                st.activateRsagSlot(next_slot, f2, f1 & layout.rsag_mode_mask);
                             }
                         }
                     }
                 }
                 if (st.rsag_active_mask != 0) {
-                    const transit_kinds = [4]usize{ layout.rf_p1_transit_cw, layout.rf_p1_transit_ccw, layout.rf_p2_transit_cw, layout.rf_p2_transit_ccw };
                     for (0..layout.rsag_chunks) |chunk| {
                         for (transit_kinds, 0..) |kind, rk| {
                             while (true) {
                                 var best_seq: u32 = 0;
                                 var best_rgen: u32 = 0;
                                 var best_slot: usize = 0;
-                                var best_nbytes: u32 = 0;
+                                var best_word: u32 = 0;
                                 var found = false;
                                 for (0..slots) |slot| {
                                     const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(slot, chunk, kind)));
                                     // Strict reverse-order acquire loads against ascending PCIe TLP writes [0]->[1]->[2]->[3]:
-                                    // guarantees f0 == f3 can never pair an old seq with a newly overwritten rgen/nbytes.
+                                    // guarantees f0 == f3 can never pair an old seq with a newly overwritten rgen/word.
                                     const f3 = @atomicLoad(u32, &fptr[3], .acquire);
                                     if (f3 == 0) continue;
                                     const f2 = @atomicLoad(u32, &fptr[2], .acquire);
@@ -1224,13 +1420,13 @@ pub const Gather = struct {
                                         best_seq = f3;
                                         best_rgen = f2;
                                         best_slot = slot;
-                                        best_nbytes = f1;
+                                        best_word = f1;
                                     }
                                 }
                                 if (!found) break;
-                                try g.postRsagRelay(best_seq, best_nbytes, best_rgen, chunk, rk);
+                                try g.postRsagRelay(best_seq, best_word, best_rgen, chunk, rk);
                                 st.rsag_relay_done[chunk][rk][best_slot] = best_rgen;
-                                st.markRsagDone(best_slot, best_rgen, @intCast(4 + chunk * 4 + rk));
+                                st.markRsagDone(best_slot, best_rgen, best_word & layout.rsag_mode_mask, @intCast(4 + chunk * 4 + rk));
                                 st.posted_since_drain += 1;
                                 did_work = true;
                             }
@@ -1355,23 +1551,49 @@ pub const Gather = struct {
                 s = nextSeq(s);
                 const slot: usize = s & (slots - 1);
                 const word = @atomicLoad(u32, &c[layout.c_nbytes + slot], .acquire);
-                const posted = if ((word & layout.rsag_nbytes_flag) != 0) blk: {
-                    if (!g.rsag_enabled) {
-                        g.fail("RS+AG doorbell fired while rsag_enabled=false at seq {d}", .{s});
-                        return error.ProxyFailed;
-                    }
-                    const rgen = @atomicLoad(u32, &c[layout.c_rsag_gen + slot], .acquire);
-                    const nbytes = word & ~layout.rsag_nbytes_flag;
-                    const p = try g.postRsagP1(s, nbytes, rgen, 0);
-                    st.markRsagDone(slot, rgen, 0);
-                    break :blk p;
-                } else try g.post(s, word);
+                const mode = word & layout.rsag_mode_mask;
+                const nbytes = word & layout.rsag_nbytes_mask;
+                const posted = switch (mode) {
+                    layout.rsag_mode_stock => try g.post(s, nbytes),
+                    layout.rsag_mode_rsag => blk: {
+                        if (!g.rsag_enabled) {
+                            g.fail("RS+AG doorbell fired while rsag_enabled=false at seq {d}", .{s});
+                            return error.ProxyFailed;
+                        }
+                        const rgen = @atomicLoad(u32, &c[layout.c_rsag_gen + slot], .acquire);
+                        const p = try g.postRsagP1(s, nbytes, rgen, 0);
+                        st.markRsagDone(slot, rgen, mode, 0);
+                        break :blk p;
+                    },
+                    layout.rsag_mode_rs_only => blk: {
+                        if (!g.rsag_enabled) {
+                            g.fail("RS-only doorbell fired while rsag_enabled=false at seq {d}", .{s});
+                            return error.ProxyFailed;
+                        }
+                        const rgen = @atomicLoad(u32, &c[layout.c_rsag_gen + slot], .acquire);
+                        const p = try g.postRsOnlyP1(s, nbytes, rgen, 0);
+                        st.markRsagDone(slot, rgen, mode, 0);
+                        break :blk p;
+                    },
+                    layout.rsag_mode_ag_only => blk: {
+                        if (!g.rsag_enabled) {
+                            g.fail("AG-only doorbell fired while rsag_enabled=false at seq {d}", .{s});
+                            return error.ProxyFailed;
+                        }
+                        const rgen = @atomicLoad(u32, &c[layout.c_rsag_gen + slot], .acquire);
+                        const p = try g.postAgOnlyP2(s, nbytes, rgen, 0);
+                        st.markRsagDone(slot, rgen, mode, 2);
+                        break :blk p;
+                    },
+                    else => unreachable,
+                };
                 g.last_seq = s;
                 st.posted_since_drain += posted;
             }
         }
         if (g.rsag_enabled and st.rsag_active_mask != 0) {
             if (try g.serviceRsagDoorbell(st, c, layout.c_rsag_p1_1, &st.rsag_p1_1_tag, 1, 1, 1)) did_work = true;
+            if (try g.serviceRsagDoorbell(st, c, layout.c_rsag_p2_1, &st.rsag_p2_1_tag, 2, 1, 3)) did_work = true;
         }
 
         // 4. Lazy batched CQ drain (plus immediate drain when mboxFlush requests completion confirmation).
@@ -1650,6 +1872,19 @@ pub const Gather = struct {
         return bytes > 0 and bytes % 16 == 0 and bytes <= g.maxSliceBytes();
     }
 
+    /// Whether decoupled RS-only (1.00N, 0.50N/rail) and AG-only (0.75N, 0.375N/rail) collectives are available
+    /// (4-node switchless rings with RS+AG enabled).
+    pub fn canDecoupledRsAg(g: *const Gather) bool {
+        return g.rsag_enabled and g.world == 4 and g.ring != null;
+    }
+
+    /// Byte size of one rank's packed Half-BW AG(Xq + Xsc + pick + wts) shard for `m_sub_sp` SP rows.
+    pub fn agXqShardBytes(row_packs: usize, m_sub_sp: usize) usize {
+        const xq_packs = m_sub_sp * row_packs;
+        const xsc_pad_packs = ((m_sub_sp + 255) & ~@as(usize, 255)) >> 4;
+        return (xq_packs + xsc_pad_packs + 4 * m_sub_sp) * 16;
+    }
+
     /// Every rank's ``bytes`` from ``send`` into ``recv`` in rank order (as ncclAllGather); misaligned is an error.
     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
         return g.launchOp(g.f, stream, send, recv, bytes, g.layout.flags, gridFor(bytes));
@@ -1752,6 +1987,134 @@ pub const Gather = struct {
         a.add(@as(i32, g.world));
         const func = if (nq == 3) g.f_ar_cm_nq3 else g.f_ar_cm_nq1;
         try launch.launch(func, .{ .grid = .{ .x = 1 }, .block = .{ .x = 768 }, .shared = conv_mix_smem_bytes }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 1 (stage + ring RS_ONLY doorbell).
+    pub fn rsBf16HaloStage(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, row_packs: usize, q_rows: usize, halo_rows: usize) !void {
+        if (!g.canDecoupledRsAg() or in % 16 != 0) return error.Misaligned;
+        const q_packs = (q_rows + halo_rows) * row_packs;
+        const total_bytes = 4 * q_packs * 16;
+        if (q_packs < 4 or (q_packs & 1) != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = gridFor(total_bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(q_rows)));
+        a.add(@as(i32, @intCast(halo_rows)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_halo_stage, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Decoupled RS-only with 0-RTT causal overlap halo — Phase 2 (wait + canonical (0+1+2+3) FP32->BF16 reduce + advance epoch).
+    pub fn rsBf16HaloWaitReduce(
+        g: *Gather,
+        stream: abi.Stream,
+        in: abi.DevicePtr,
+        out: abi.DevicePtr,
+        out_row_stride_packs: usize,
+        row_packs: usize,
+        q_rows: usize,
+        halo_rows: usize,
+        low_cta: bool,
+    ) !void {
+        if (!g.canDecoupledRsAg() or in % 16 != 0 or out % 16 != 0 or out_row_stride_packs < row_packs) return error.Misaligned;
+        const q_packs = (q_rows + halo_rows) * row_packs;
+        const total_bytes = 4 * q_packs * 16;
+        if (q_packs < 4 or (q_packs & 1) != 0 or total_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(total_bytes) else gridFor(total_bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(i32, @intCast(out_row_stride_packs)));
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(q_rows)));
+        a.add(@as(i32, @intCast(halo_rows)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.rsag_flags);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_halo_wait_reduce, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Monolithic decoupled AG-only (0.75N, 0.375N/rail): gathers each rank's contiguous `shard_bytes` into rank order.
+    pub fn agBytes(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, shard_bytes: usize, low_cta: bool) !void {
+        if (!g.canDecoupledRsAg() or shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(shard_bytes) else gridFor(shard_bytes);
+        return g.launchOp(g.f_ag_bytes, stream, in, out, shard_bytes, g.layout.rsag_flags, gc);
+    }
+
+    /// Split-phase decoupled AG-only Phase 1 (stage + ring AG_ONLY doorbell).
+    pub fn agBytesStage(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, shard_bytes: usize) !void {
+        if (!g.canDecoupledRsAg() or shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
+        return g.launchOp(g.f_ag_bytes_stage, stream, in, in, shard_bytes, g.layout.rsag_flags, gridFor(shard_bytes));
+    }
+
+    /// Split-phase decoupled AG-only Phase 2 (wait + gather in rank order + advance epoch).
+    pub fn agBytesWaitGather(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, shard_bytes: usize, low_cta: bool) !void {
+        if (!g.canDecoupledRsAg() or shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(shard_bytes) else gridFor(shard_bytes);
+        return g.launchOp(g.f_ag_bytes_wait_gather, stream, in, out, shard_bytes, g.layout.rsag_flags, gc);
+    }
+
+    /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 1 (stage local SP shard + ring AG_ONLY doorbell).
+    pub fn agXqStage(g: *Gather, stream: abi.Stream, args: AgXqArgs) !void {
+        comptime std.debug.assert(@sizeOf(AgXqArgs) == 80);
+        if (!g.canDecoupledRsAg() or args.row_packs <= 0 or args.m_sub_sp <= 0 or (args.m_sub_sp & 31) != 0) return error.Misaligned;
+        if (args.xq_in % 16 != 0 or args.xsc_in % 16 != 0 or args.pick_in % 16 != 0 or args.wts_in % 16 != 0) return error.Misaligned;
+        const shard_bytes = agXqShardBytes(@intCast(args.row_packs), @intCast(args.m_sub_sp));
+        if (shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = gridFor(shard_bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(args);
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_ag_xq_stage, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) Phase 2 (wait + unpack to global row order + advance epoch).
+    pub fn agXqWaitUnpack(g: *Gather, stream: abi.Stream, args: AgXqArgs, low_cta: bool) !void {
+        comptime std.debug.assert(@sizeOf(AgXqArgs) == 80);
+        if (!g.canDecoupledRsAg() or args.row_packs <= 0 or args.m_sub_sp <= 0 or (args.m_sub_sp & 31) != 0) return error.Misaligned;
+        if (args.xq_in % 16 != 0 or args.xsc_in % 16 != 0 or args.pick_in % 16 != 0 or args.wts_in % 16 != 0 or
+            args.xq_out % 16 != 0 or args.xsc_out % 16 != 0 or args.pick_out % 16 != 0 or args.wts_out % 16 != 0) return error.Misaligned;
+        const shard_bytes = agXqShardBytes(@intCast(args.row_packs), @intCast(args.m_sub_sp));
+        if (shard_bytes < 64 or shard_bytes % 32 != 0 or shard_bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(shard_bytes) else gridFor(shard_bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(args);
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.rsag_flags);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_ag_xq_wait_unpack, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
         g.gathers += 1;
     }
 
@@ -2098,6 +2461,15 @@ const FakeRing4 = struct {
                 .f_rsag_bf16_stage = undefined,
                 .f_rsag_bf16_wait_reduce = undefined,
                 .f_rsag_f32_bf16 = undefined,
+                .f_ar_cm_nq1 = undefined,
+                .f_ar_cm_nq3 = undefined,
+                .f_rs_halo_stage = undefined,
+                .f_rs_halo_wait_reduce = undefined,
+                .f_ag_bytes = undefined,
+                .f_ag_bytes_stage = undefined,
+                .f_ag_bytes_wait_gather = undefined,
+                .f_ag_xq_stage = undefined,
+                .f_ag_xq_wait_unpack = undefined,
                 .rsag_enabled = true,
                 .max_bytes = max_bytes,
                 .plan = topo.plan,
@@ -2365,14 +2737,15 @@ test "RoCE ring proxy: handles seq wrap across 0x80000000 (stripe-1 skip) and 0x
     // Part A: Stripe-1 dual-stripe relay after > 2^31 single-stripe decodes must NOT skip when f2 -% relay_done is negative as i32.
     var states: [4]ProxyState = @splat(.{});
     const seq_a: u32 = 0x8000_000E; // slot = 2; 0x8000000E -% 10 = 0x80000004 (negative i32!)
+    const dual_a: u32 = 36864; // > single_stripe_max (32 KiB) -> dual-stripe
     for (0..4) |r| {
         ring.gathers[r].last_seq = seq_a - 1;
         states[r].relay_done[0][seq_a & (slots - 1)] = 10; // old stripe-0 seq in same slot > 2^31 earlier
         states[r].relay_done[1][seq_a & (slots - 1)] = 10; // old stripe-1 seq in same slot > 2^31 earlier
-        const send_buf = ring.gathers[r].region.bytes[ring.gathers[r].layout.send + (seq_a & (slots - 1)) * ring.gathers[r].layout.slot_bytes ..][0..18432];
+        const send_buf = ring.gathers[r].region.bytes[ring.gathers[r].layout.send + (seq_a & (slots - 1)) * ring.gathers[r].layout.slot_bytes ..][0..dual_a];
         for (send_buf, 0..) |*b, idx| b.* = @truncate((r * 53 +% idx * 3 +% 1) & 0xff);
         const c = ring.gathers[r].ctrl();
-        @atomicStore(u32, &c[layout.c_nbytes + (seq_a & (slots - 1))], 18432, .release);
+        @atomicStore(u32, &c[layout.c_nbytes + (seq_a & (slots - 1))], dual_a, .release);
         @atomicStore(u32, &c[layout.c_seq], seq_a, .release);
     }
     for (0..6) |_| {
@@ -2389,10 +2762,10 @@ test "RoCE ring proxy: handles seq wrap across 0x80000000 (stripe-1 skip) and 0x
             for (0..2) |st| {
                 const fptr: [*]const u32 = @ptrCast(@alignCast(gd.region.bytes.ptr + gd.layout.flagAt(seq_a & (slots - 1), p, st, 2)));
                 try std.testing.expectEqual(seq_a, fptr[0]);
-                try std.testing.expectEqual(@as(u32, 18432), fptr[1]);
+                try std.testing.expectEqual(dual_a, fptr[1]);
                 try std.testing.expectEqual(seq_a, fptr[2]);
             }
-            const got = gd.region.bytes[gd.layout.recvAt(seq_a & (slots - 1), p)..][0..18432];
+            const got = gd.region.bytes[gd.layout.recvAt(seq_a & (slots - 1), p)..][0..dual_a];
             for (got, 0..) |b, idx| {
                 try std.testing.expectEqual(@as(u8, @truncate((src * 53 +% idx * 3 +% 1) & 0xff)), b);
             }
@@ -2670,7 +3043,7 @@ fn simGpuRsagBf16(g: *Gather, seq: u32, rgen: u32, in_u16: []const u16, out_u16:
         const off = c1.base + q * c1.quarter;
         @memcpy(send_slot[off..][0..c1.quarter], in_bytes[off..][0..c1.quarter]);
     };
-    @atomicStore(u32, &ctrl_p[layout.c_rsag_p1_1], rtag, .release);
+    @atomicStore(u32, &ctrl_p[layout.c_rsag_p1_1 + slot], rtag, .release);
 
     // Helper: wait 4 RS+AG flags (kind_base .. kind_base + 3) for (slot, chunk, seq).
     const wait4 = struct {
@@ -2690,7 +3063,7 @@ fn simGpuRsagBf16(g: *Gather, seq: u32, rgen: u32, in_u16: []const u16, out_u16:
 
     // Steps 3 & 4: Wait P1(chunk), canonically reduce own quarter (rank 0..3 order) into out & send_slot, ring P2(chunk).
     const chunks = [2]layout.RsagChunk{ c0, c1 };
-    const p2_words = [2]usize{ layout.c_rsag_p2_0, layout.c_rsag_p2_1 };
+    const p2_words = [2]usize{ layout.c_rsag_p2_0 + slot, layout.c_rsag_p2_1 + slot };
     for (chunks, p2_words, 0..) |ch, p2_word, ci| {
         try wait4(g, slot, ci, 0, seq);
         const own_off = ch.base + @as(usize, g.rank) * ch.quarter;
@@ -3148,7 +3521,7 @@ test "RoCE RS+AG: 200-iter multi-threaded mixed decode/prefill + 0xFFFFFFFC..4 e
                 @atomicStore(u32, &cp[layout.c_rsag_seq + slot], s, .release);
                 @atomicStore(u32, &cp[layout.c_rsag_gen + slot], rg_cur, .release);
                 @atomicStore(u32, &cp[layout.c_seq], s, .release);
-                @atomicStore(u32, &cp[layout.c_rsag_p1_1], rtag, .release);
+                @atomicStore(u32, &cp[layout.c_rsag_p1_1 + slot], rtag, .release);
             }
             for (0..10) |_| {
                 var any = false;
@@ -3163,7 +3536,7 @@ test "RoCE RS+AG: 200-iter multi-threaded mixed decode/prefill + 0xFFFFFFFC..4 e
                 const send_s = g.region.bytes[g.layout.send + slot * g.layout.slot_bytes ..][0..nbytes];
                 const out_b = std.mem.sliceAsBytes(w_out[r][0..n_elem]);
                 const in_b = std.mem.sliceAsBytes(w_in[r][0..n_elem]);
-                for ([_]layout.RsagChunk{ c0, c1 }, [_]usize{ layout.c_rsag_p2_0, layout.c_rsag_p2_1 }, 0..) |ch, p2w, ci| {
+                for ([_]layout.RsagChunk{ c0, c1 }, [_]usize{ layout.c_rsag_p2_0 + slot, layout.c_rsag_p2_1 + slot }, 0..) |ch, p2w, ci| {
                     for (0..4) |k| {
                         const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(slot, ci, k)));
                         try std.testing.expectEqual(s, fptr[3]);
@@ -3318,7 +3691,7 @@ test "RoCE split-phase async: gridForAsync caps at 8 CTAs, stage+wait_reduce bit
                     const off = c1.base + q * c1.quarter;
                     @memcpy(send_slot[off..][0..c1.quarter], in_bytes[off..][0..c1.quarter]);
                 };
-                @atomicStore(u32, &ctrl_p[layout.c_rsag_p1_1], rtag, .release);
+                @atomicStore(u32, &ctrl_p[layout.c_rsag_p1_1 + slot], rtag, .release);
             } else {
                 @memcpy(send_slot, in_bytes);
                 @atomicStore(u32, &ctrl_p[layout.c_nbytes + slot], @intCast(nbytes), .release);
@@ -3374,7 +3747,7 @@ test "RoCE split-phase async: gridForAsync caps at 8 CTAs, stage+wait_reduce bit
                     }
                 }.go;
                 const chunks = [2]layout.RsagChunk{ c0, c1 };
-                const p2w = [2]usize{ layout.c_rsag_p2_0, layout.c_rsag_p2_1 };
+                const p2w = [2]usize{ layout.c_rsag_p2_0 + slot, layout.c_rsag_p2_1 + slot };
                 for (chunks, p2w, 0..) |ch, pw, ci| {
                     try wait4(g, slot, ci, 0, s);
                     const own_off = ch.base + @as(usize, g.rank) * ch.quarter;
@@ -3473,7 +3846,7 @@ test "RoCE Part 3 overlap: 4-slice o_proj + 4-slice MoE split-phase async pipeli
             const b = std.mem.sliceAsBytes(slice);
             const ctrl_p = g.ctrl();
             const chunks = [2]layout.RsagChunk{ c0, c1 };
-            const p2w = [2]usize{ layout.c_rsag_p2_0, layout.c_rsag_p2_1 };
+            const p2w = [2]usize{ layout.c_rsag_p2_0 + slot, layout.c_rsag_p2_1 + slot };
             for (chunks, p2w, 0..) |ch, pw, ci| {
                 for (0..4) |k| {
                     const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(slot, ci, k)));
@@ -3538,7 +3911,7 @@ test "RoCE Part 3 overlap: 4-slice o_proj + 4-slice MoE split-phase async pipeli
                 const off = c1.base + q * c1.quarter;
                 @memcpy(send_slot[off..][0..c1.quarter], in_b[off..][0..c1.quarter]);
             };
-            @atomicStore(u32, &ctrl_p[layout.c_rsag_p1_1], rtag, .release);
+            @atomicStore(u32, &ctrl_p[layout.c_rsag_p1_1 + slot], rtag, .release);
         }
 
         fn runRank(self: *@This(), r: usize) void {
@@ -3585,5 +3958,342 @@ test "RoCE Part 3 overlap: 4-slice o_proj + 4-slice MoE split-phase async pipeli
     for (0..4) |r| {
         try std.testing.expectEqualSlices(u16, ref_ao, buf_ao[r]);
         try std.testing.expectEqualSlices(u16, ref_moe, buf_moe[r]);
+    }
+}
+
+test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC active_mask clear, early AG relay, and mixed wrap stress" {
+    const gpa = std.testing.allocator;
+    const max_bytes: usize = 64 * 1024;
+
+    // 1. Synchronous single-step verification of exact completion masks (0x0333 / 0x0CCC -> rsag_active_mask == 0),
+    //    exact wire symmetry (1.00N = 0.50N CW + 0.50N CCW for RS-only; 0.75N = 0.375N CW + 0.375N CCW for AG-only),
+    //    and early AG-only relay wake from idle (rsag_active_mask == 0) with P2(0) strictly before P2(1).
+    {
+        var ring: FakeRing4 = undefined;
+        try ring.init(gpa, max_bytes);
+        defer ring.deinit(gpa);
+        var states: [4]ProxyState = @splat(.{});
+
+        // 1a. RS-only: nbytes = 65536 (Q = 16384 B/rank), adversarial non-associative BF16 across all 4 quarters
+        const rs_bytes: usize = 65536;
+        const rs_q: usize = rs_bytes / 4;
+        const rs_elems: usize = rs_bytes / 2;
+        const rs_q_elems: usize = rs_q / 2;
+        var rs_in: [4][]u16 = undefined;
+        for (0..4) |r| {
+            rs_in[r] = try gpa.alloc(u16, rs_elems);
+            for (0..rs_elems) |i| {
+                const adv = [4]u16{ 0x4e80, 0x3f80, 0xce80, 0x3f80 };
+                rs_in[r][i] = if (i % 64 == 0) adv[r] else testF32ToBf16Rn(@as(f32, @floatFromInt(@as(i32, @intCast((r * 29 +% i * 7) % 199)) - 99)) * 0.125);
+            }
+        }
+        defer for (0..4) |r| gpa.free(rs_in[r]);
+        const rs_ref = try gpa.alloc(u16, rs_elems);
+        defer gpa.free(rs_ref);
+        testRefAllReduceBf16(.{ rs_in[0], rs_in[1], rs_in[2], rs_in[3] }, rs_ref);
+
+        const seq_rs: u32 = 1;
+        const rgen_rs: u32 = 1;
+        const slot_rs: usize = seq_rs & (slots - 1);
+        const rtag_rs: u32 = (rgen_rs << 2) | @as(u32, @intCast(slot_rs));
+        for (0..4) |r| {
+            const g = &ring.gathers[r];
+            const send_s = g.region.bytes[g.layout.send + slot_rs * g.layout.slot_bytes ..][0..rs_bytes];
+            @memcpy(send_s, std.mem.sliceAsBytes(rs_in[r]));
+            const cp = g.ctrl();
+            @atomicStore(u32, &cp[layout.c_nbytes + slot_rs], @as(u32, @intCast(rs_bytes)) | layout.rsag_mode_rs_only, .release);
+            @atomicStore(u32, &cp[layout.c_rsag_seq + slot_rs], seq_rs, .release);
+            @atomicStore(u32, &cp[layout.c_rsag_gen + slot_rs], rgen_rs, .release);
+            @atomicStore(u32, &cp[layout.c_seq], seq_rs, .release);
+            @atomicStore(u32, &cp[layout.c_rsag_p1_1 + slot_rs], rtag_rs, .release);
+        }
+        for (0..12) |_| {
+            var any = false;
+            for (0..4) |r| if (try ring.gathers[r].proxyStep(&states[r])) {
+                any = true;
+            };
+            if (!any) break;
+        }
+        for (0..4) |r| {
+            const g = &ring.gathers[r];
+            // Completion mask 0x0333 MUST clear rsag_active_mask back to 0!
+            try std.testing.expectEqual(@as(u4, 0), states[r].rsag_active_mask);
+            try std.testing.expectEqual(layout.rsag_done_rs_only, states[r].rsag_slot_done[slot_rs]);
+            // Verify P1 flags arrived for both chunks and canonical reduce matches stock reference (0 bit diffs)!
+            for (0..2) |ci| for (0..4) |k| {
+                const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(slot_rs, ci, k)));
+                try std.testing.expectEqual(seq_rs, fptr[3]);
+                try std.testing.expectEqual(seq_rs, fptr[0]);
+            };
+            var ps: [3][]const u16 = undefined;
+            for (0..3) |p| ps[p] = @alignCast(std.mem.bytesAsSlice(u16, g.region.bytes[g.layout.recvAt(slot_rs, p)..][0..rs_q]));
+            const own_in = rs_in[r][r * rs_q_elems ..][0..rs_q_elems];
+            const own_ref = rs_ref[r * rs_q_elems ..][0..rs_q_elems];
+            for (0..rs_q_elems) |i| {
+                var acc: f32 = 0.0;
+                for (0..4) |rk| acc += testBf16ToF32(if (rk == r) own_in[i] else ps[peerIndex(r, rk)][i]);
+                try std.testing.expectEqual(own_ref[i], testF32ToBf16Rn(acc));
+            }
+            // Verify EXACT 1.00N wire volume: 0.50N CW + 0.50N CCW, 0 on RX-only HCAs!
+            const rg = g.ring.?;
+            const cw_h = g.plan.pairs[rg.cw].mine[0];
+            const ccw_h = g.plan.pairs[rg.ccw].mine[g.rsagCcwStripe()];
+            const cw_bytes = ring.qps[r][cw_h][peerIndex(r, rg.cw)].data_bytes_sent.load(.acquire);
+            const ccw_bytes = ring.qps[r][ccw_h][peerIndex(r, rg.ccw)].data_bytes_sent.load(.acquire);
+            try std.testing.expectEqual(@as(u64, rs_bytes / 2), cw_bytes);
+            try std.testing.expectEqual(@as(u64, rs_bytes / 2), ccw_bytes);
+            for (0..4) |h| if (h != cw_h and h != ccw_h) {
+                for (0..3) |p| try std.testing.expectEqual(@as(u64, 0), ring.qps[r][h][p].data_bytes_sent.load(.acquire));
+            };
+        }
+
+        // 1b. AG-only with intentional early-relay skew (Rank 0 posts first so Rank 1/3 receive P2 transit while
+        //     rsag_active_mask == 0, AND Rank 1 already has both c_seq + c_rsag_p2_1 written):
+        //     Verify idle probe wakes, P2(0) stays ordered before P2(1), exact 0.75N wire volume (0.375N/rail),
+        //     exact byte-for-byte gather on all 4 ranks, and 0x0CCC clears rsag_active_mask to 0!
+        const ag_shard: usize = 16384 + 32; // odd-K 32B-aligned shard (asymmetric k0 = k1 + 1!)
+        const ag_total_n: usize = 4 * ag_shard;
+        var before_cw: [4]u64 = undefined;
+        var before_ccw: [4]u64 = undefined;
+        for (0..4) |r| {
+            const g = &ring.gathers[r];
+            const rg = g.ring.?;
+            before_cw[r] = ring.qps[r][g.plan.pairs[rg.cw].mine[0]][peerIndex(r, rg.cw)].data_bytes_sent.load(.acquire);
+            before_ccw[r] = ring.qps[r][g.plan.pairs[rg.ccw].mine[g.rsagCcwStripe()]][peerIndex(r, rg.ccw)].data_bytes_sent.load(.acquire);
+        }
+        const seq_ag: u32 = 2;
+        const rgen_ag: u32 = 2;
+        const slot_ag: usize = seq_ag & (slots - 1);
+        const rtag_ag: u32 = (rgen_ag << 2) | @as(u32, @intCast(slot_ag));
+        for (0..4) |r| {
+            const g = &ring.gathers[r];
+            const send_s = g.region.bytes[g.layout.send + slot_ag * g.layout.slot_bytes ..][0..ag_shard];
+            for (send_s, 0..) |*b, idx| b.* = @truncate((r * 71 +% idx * 13 +% 7) & 0xff);
+        }
+        // Step Rank 0 ONLY first so Rank 1 & Rank 3 get early P2 transit flags while idle (rsag_active_mask == 0)!
+        {
+            const cp0 = ring.gathers[0].ctrl();
+            @atomicStore(u32, &cp0[layout.c_nbytes + slot_ag], @as(u32, @intCast(ag_shard)) | layout.rsag_mode_ag_only, .release);
+            @atomicStore(u32, &cp0[layout.c_rsag_seq + slot_ag], seq_ag, .release);
+            @atomicStore(u32, &cp0[layout.c_rsag_gen + slot_ag], rgen_ag, .release);
+            @atomicStore(u32, &cp0[layout.c_seq], seq_ag, .release);
+            @atomicStore(u32, &cp0[layout.c_rsag_p2_1 + slot_ag], rtag_ag, .release);
+            try std.testing.expect(try ring.gathers[0].proxyStep(&states[0]));
+        }
+        // Step Rank 1 BEFORE Rank 1's own doorbell fires -> idle probe must detect early P2 transit and relay it!
+        try std.testing.expectEqual(@as(u4, 0), states[1].rsag_active_mask);
+        try std.testing.expect(try ring.gathers[1].proxyStep(&states[1]));
+        try std.testing.expect(states[1].rsag_active_mask != 0);
+        try std.testing.expectEqual(layout.rsag_done_ag_only, states[1].rsag_slot_want[slot_ag]);
+        // Now ring Ranks 1..3 doorbells (both c_seq and c_rsag_p2_1 ready simultaneously) and drive to completion.
+        for (1..4) |r| {
+            const cp = ring.gathers[r].ctrl();
+            @atomicStore(u32, &cp[layout.c_nbytes + slot_ag], @as(u32, @intCast(ag_shard)) | layout.rsag_mode_ag_only, .release);
+            @atomicStore(u32, &cp[layout.c_rsag_seq + slot_ag], seq_ag, .release);
+            @atomicStore(u32, &cp[layout.c_rsag_gen + slot_ag], rgen_ag, .release);
+            @atomicStore(u32, &cp[layout.c_seq], seq_ag, .release);
+            @atomicStore(u32, &cp[layout.c_rsag_p2_1 + slot_ag], rtag_ag, .release);
+        }
+        for (0..12) |_| {
+            var any = false;
+            for (0..4) |r| if (try ring.gathers[r].proxyStep(&states[r])) {
+                any = true;
+            };
+            if (!any) break;
+        }
+        for (0..4) |r| {
+            const g = &ring.gathers[r];
+            try std.testing.expectEqual(@as(u4, 0), states[r].rsag_active_mask);
+            try std.testing.expectEqual(layout.rsag_done_ag_only, states[r].rsag_slot_done[slot_ag]);
+            for (0..2) |ci| for (4..8) |k| {
+                const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(slot_ag, ci, k)));
+                try std.testing.expectEqual(seq_ag, fptr[3]);
+                try std.testing.expectEqual(seq_ag, fptr[0]);
+            };
+            for (0..3) |p| {
+                const src = senderOf(r, p);
+                const got = g.region.bytes[g.layout.recvAt(slot_ag, p)..][0..ag_shard];
+                for (got, 0..) |b, idx| {
+                    try std.testing.expectEqual(@as(u8, @truncate((src * 71 +% idx * 13 +% 7) & 0xff)), b);
+                }
+            }
+            const rg = g.ring.?;
+            const d_cw = ring.qps[r][g.plan.pairs[rg.cw].mine[0]][peerIndex(r, rg.cw)].data_bytes_sent.load(.acquire) - before_cw[r];
+            const d_ccw = ring.qps[r][g.plan.pairs[rg.ccw].mine[g.rsagCcwStripe()]][peerIndex(r, rg.ccw)].data_bytes_sent.load(.acquire) - before_ccw[r];
+            try std.testing.expectEqual(@as(u64, (ag_total_n * 3) / 8), d_cw); // 0.375 * N CW
+            try std.testing.expectEqual(@as(u64, (ag_total_n * 3) / 8), d_ccw); // 0.375 * N CCW
+        }
+    }
+
+    // 2. Multi-threaded live-proxy stress: 80 back-to-back mixed collectives cycling RS-only, AG-only, RS+AG,
+    //    and stock decode across slot wraps + 0xFFFFFFFC..4 epoch wrap + 0x3FFFFFFE..3 rgen wrap!
+    {
+        var ring: FakeRing4 = undefined;
+        try ring.init(gpa, max_bytes);
+        defer ring.deinit(gpa);
+        for (0..4) |r| ring.gathers[r].last_seq = 0xFFFF_FFFB;
+
+        var proxies: [4]std.Thread = undefined;
+        for (0..4) |r| proxies[r] = try std.Thread.spawn(.{}, Gather.proxy, .{&ring.gathers[r]});
+        defer {
+            for (0..4) |r| ring.gathers[r].running.store(false, .release);
+            for (0..4) |r| proxies[r].join();
+        }
+
+        const Kind = enum { rs_only, ag_only, rsag, stock };
+        const pattern = [_]struct { kind: Kind, bytes: usize }{
+            .{ .kind = .rs_only, .bytes = 128 * 131 }, // odd-K RS-only
+            .{ .kind = .ag_only, .bytes = 4096 + 32 }, // odd-K AG-only
+            .{ .kind = .stock, .bytes = 9216 }, // 1-row decode
+            .{ .kind = .rsag, .bytes = 16384 }, // full RS+AG
+            .{ .kind = .ag_only, .bytes = 9216 }, // AG-only
+            .{ .kind = .rs_only, .bytes = 32768 }, // even-K RS-only
+            .{ .kind = .stock, .bytes = 18432 }, // dual-stripe stock AG
+        };
+
+        const Shared = struct {
+            ring_p: *FakeRing4,
+            fail: std.atomic.Value(u32) = .init(0),
+
+            fn wait4(g: *Gather, slot: usize, ci: usize, base_k: usize, seq: u32) !void {
+                var spins: u64 = 0;
+                for (0..4) |k| {
+                    const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.rsagFlagAt(slot, ci, base_k + k)));
+                    while (@atomicLoad(u32, &fptr[3], .acquire) != seq or @atomicLoad(u32, &fptr[0], .acquire) != seq) {
+                        if (g.failed.load(.acquire)) return error.ProxyFailed;
+                        spins += 1;
+                        if (spins > 200_000_000) return error.ExchangeTimedOut;
+                        std.atomic.spinLoopHint();
+                    }
+                }
+            }
+
+            fn worker(self: *@This(), r: usize) void {
+                const g = &self.ring_p.gathers[r];
+                var seq: u32 = 0xFFFF_FFFB;
+                var rgen: u32 = 0x3fff_fffc;
+                var in_u16: [max_bytes / 2]u16 = undefined;
+                var out_u16: [max_bytes / 2]u16 = undefined;
+                for (0..80) |iter| {
+                    const step = pattern[iter % pattern.len];
+                    seq = nextSeq(seq);
+                    if (step.kind != .stock) rgen = nextRgen(rgen);
+                    const slot: usize = seq & (slots - 1);
+                    const rtag: u32 = (rgen << 2) | @as(u32, @intCast(slot));
+                    if ((iter + r) % 3 == 0) std.Thread.yield() catch {};
+
+                    switch (step.kind) {
+                        .stock, .rsag => {
+                            const ne = step.bytes / 2;
+                            for (0..ne) |i| {
+                                in_u16[i] = if (i == 0) ([4]u16{ 0x4e80, 0x3f80, 0xce80, 0x3f80 })[r] else testF32ToBf16Rn(@as(f32, @floatFromInt(@as(i32, @intCast((r * 17 +% iter * 11 +% i) % 101)) - 50)) * 0.25);
+                            }
+                            const res = if (step.kind == .rsag)
+                                simGpuRsagBf16(g, seq, rgen, in_u16[0..ne], out_u16[0..ne])
+                            else
+                                simGpuStockArBf16(g, seq, in_u16[0..ne], out_u16[0..ne]);
+                            if (res) |_| {
+                                for (0..ne) |i| {
+                                    var acc: f32 = 0.0;
+                                    for (0..4) |rk| {
+                                        const v = if (i == 0) ([4]u16{ 0x4e80, 0x3f80, 0xce80, 0x3f80 })[rk] else testF32ToBf16Rn(@as(f32, @floatFromInt(@as(i32, @intCast((rk * 17 +% iter * 11 +% i) % 101)) - 50)) * 0.25);
+                                        acc += testBf16ToF32(v);
+                                    }
+                                    if (out_u16[i] != testF32ToBf16Rn(acc)) {
+                                        _ = self.fail.fetchAdd(1, .acq_rel);
+                                        return;
+                                    }
+                                }
+                            } else |_| {
+                                _ = self.fail.fetchAdd(1, .acq_rel);
+                                return;
+                            }
+                        },
+                        .rs_only => {
+                            const ne = step.bytes / 2;
+                            const q_bytes = step.bytes / 4;
+                            const qe = q_bytes / 2;
+                            for (0..ne) |i| {
+                                in_u16[i] = if (i % 32 == 0) ([4]u16{ 0x4e80, 0x3f80, 0xce80, 0x3f80 })[r] else testF32ToBf16Rn(@as(f32, @floatFromInt(@as(i32, @intCast((r * 19 +% iter * 13 +% i) % 97)) - 48)) * 0.25);
+                            }
+                            const send_s = g.region.bytes[g.layout.send + slot * g.layout.slot_bytes ..][0..step.bytes];
+                            const in_b = std.mem.sliceAsBytes(in_u16[0..ne]);
+                            const c0 = layout.contigChunk(q_bytes, 0);
+                            const c1 = layout.contigChunk(q_bytes, 1);
+                            for (0..4) |q| if (q != r) @memcpy(send_s[q * q_bytes + c0.off ..][0..c0.len], in_b[q * q_bytes + c0.off ..][0..c0.len]);
+                            const cp = g.ctrl();
+                            @atomicStore(u32, &cp[layout.c_nbytes + slot], @as(u32, @intCast(step.bytes)) | layout.rsag_mode_rs_only, .release);
+                            @atomicStore(u32, &cp[layout.c_rsag_seq + slot], seq, .release);
+                            @atomicStore(u32, &cp[layout.c_rsag_gen + slot], rgen, .release);
+                            @atomicStore(u32, &cp[layout.c_seq], seq, .release);
+                            for (0..4) |q| if (q != r) @memcpy(send_s[q * q_bytes + c1.off ..][0..c1.len], in_b[q * q_bytes + c1.off ..][0..c1.len]);
+                            @atomicStore(u32, &cp[layout.c_rsag_p1_1 + slot], rtag, .release);
+                            wait4(g, slot, 0, 0, seq) catch {
+                                _ = self.fail.fetchAdd(1, .acq_rel);
+                                return;
+                            };
+                            wait4(g, slot, 1, 0, seq) catch {
+                                _ = self.fail.fetchAdd(1, .acq_rel);
+                                return;
+                            };
+                            var ps: [3][]const u16 = undefined;
+                            for (0..3) |p| ps[p] = @alignCast(std.mem.bytesAsSlice(u16, g.region.bytes[g.layout.recvAt(slot, p)..][0..q_bytes]));
+                            for (0..qe) |i| {
+                                const gi = r * qe + i;
+                                var acc: f32 = 0.0;
+                                var ref_acc: f32 = 0.0;
+                                for (0..4) |rk| {
+                                    const v = if (rk == r) in_u16[gi] else ps[peerIndex(r, rk)][i];
+                                    const rv = if (gi % 32 == 0) ([4]u16{ 0x4e80, 0x3f80, 0xce80, 0x3f80 })[rk] else testF32ToBf16Rn(@as(f32, @floatFromInt(@as(i32, @intCast((rk * 19 +% iter * 13 +% gi) % 97)) - 48)) * 0.25);
+                                    acc += testBf16ToF32(v);
+                                    ref_acc += testBf16ToF32(rv);
+                                }
+                                if (testF32ToBf16Rn(acc) != testF32ToBf16Rn(ref_acc)) {
+                                    _ = self.fail.fetchAdd(1, .acq_rel);
+                                    return;
+                                }
+                            }
+                        },
+                        .ag_only => {
+                            const sb = step.bytes;
+                            const send_s = g.region.bytes[g.layout.send + slot * g.layout.slot_bytes ..][0..sb];
+                            const c0 = layout.contigChunk(sb, 0);
+                            for (0..c0.len) |idx| send_s[idx] = @truncate((r * 59 +% iter * 23 +% idx * 3) & 0xff);
+                            const cp = g.ctrl();
+                            @atomicStore(u32, &cp[layout.c_nbytes + slot], @as(u32, @intCast(sb)) | layout.rsag_mode_ag_only, .release);
+                            @atomicStore(u32, &cp[layout.c_rsag_seq + slot], seq, .release);
+                            @atomicStore(u32, &cp[layout.c_rsag_gen + slot], rgen, .release);
+                            @atomicStore(u32, &cp[layout.c_seq], seq, .release);
+                            for (c0.len..sb) |idx| send_s[idx] = @truncate((r * 59 +% iter * 23 +% idx * 3) & 0xff);
+                            @atomicStore(u32, &cp[layout.c_rsag_p2_1 + slot], rtag, .release);
+                            wait4(g, slot, 0, 4, seq) catch {
+                                _ = self.fail.fetchAdd(1, .acq_rel);
+                                return;
+                            };
+                            wait4(g, slot, 1, 4, seq) catch {
+                                _ = self.fail.fetchAdd(1, .acq_rel);
+                                return;
+                            };
+                            for (0..3) |p| {
+                                const src = senderOf(r, p);
+                                const got = g.region.bytes[g.layout.recvAt(slot, p)..][0..sb];
+                                for (got, 0..) |b, idx| {
+                                    const want: u8 = @truncate((src * 59 +% iter * 23 +% idx * 3) & 0xff);
+                                    if (b != want) {
+                                        _ = self.fail.fetchAdd(1, .acq_rel);
+                                        return;
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        };
+        var sh: Shared = .{ .ring_p = &ring };
+        var workers: [4]std.Thread = undefined;
+        for (0..4) |r| workers[r] = try std.Thread.spawn(.{}, Shared.worker, .{ &sh, r });
+        for (0..4) |r| workers[r].join();
+        try std.testing.expectEqual(@as(u32, 0), sh.fail.load(.acquire));
     }
 }
