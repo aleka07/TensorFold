@@ -19,8 +19,9 @@ pub const wide_from = 512;
 /// down_fuse: 1.03x at 128 rows, 1.34x at 512, 1.87x at 720, 3.09x at 1,024).
 pub const prompt_from = 128;
 
-/// The tiled prompt kernels' members an item.
+/// The tiled prompt kernels' members an item (64 for FP16/non-MXFP8, 240 = 3 x 80 persistent M-loop for MXFP8).
 const prompt_tile = 64;
+const prompt_persist_tile = 240;
 
 /// TF_INKLING2_EXL3_PROMPT_128 (default 0): calls of at least this many rows take the 128-member kernels
 /// (tf_exl3_prompt128_*: an expert's weights decoded once per 128 of its rows, the 64-member kernels' bits). Off by
@@ -43,6 +44,9 @@ const Fast = struct {
     dn_fuse: ?[3]cuda.Function = null, // TF_INKLING2_DOWN_FUSE: dn with tf_exl3_slots_combine in its epilogue
     nb: ?Nb = null, // TF_INKLING2_PROMPT_NB: the 64-member kernels with the item's 16-member blocks fixed at compile time
     combine_nd: ?cuda.Function = null, // TF_INKLING2_EXL3_NO_SLOT_ROWS: tf_exl3_down_combine_nd (no dead slot-row stores)
+    combine_nd_bf16: ?cuda.Function = null, // TF_INKLING2_EXL3_COMBINE_BF16: direct BF16 out for RoCE allReduceBf16 (0-ULP)
+    dec_w8_si: ?cuda.Function = null, // TF_INKLING2_EXL3_DEC_W8: unified 8-warp ring-only SI gate/up (sk=1, 0-ULP vs g_sk=2)
+    dec_dn_t: ?cuda.Function = null, // TF_INKLING2_EXL3_DEC_DN: swapped 4-warp ring-only down for all rows (0-ULP vs grouped_1/dec_1)
 
     fn resolve(m: cuda.Module) !Fast {
         const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
@@ -58,6 +62,9 @@ const Fast = struct {
             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
             .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
             .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", true)) try m.function("tf_exl3_down_combine_nd") else null,
+            .combine_nd_bf16 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_COMBINE_BF16", true)) try m.function("tf_exl3_down_combine_nd_bf16") else null,
+            .dec_w8_si = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_W8", true)) try m.function("tf_exl3_grouped_dec_w8_1_si") else null,
+            .dec_dn_t = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_DN", true)) try m.function("tf_exl3_grouped_dec_dn_1t") else null,
             .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{
                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
                 .dn = .{ try m.function("tf_exl3_prompt_down_nb_k4"), try m.function("tf_exl3_prompt_down_nb_k6"), try m.function("tf_exl3_prompt_down_nb") },
@@ -122,6 +129,10 @@ const Mxfp8 = struct {
     dn_fuse_k4: cuda.Function,
     dn_fuse_k6: cuda.Function,
     dn_fuse_k8: cuda.Function,
+    dn_nofuse_k4: cuda.Function,
+    dn_nofuse_k6: cuda.Function,
+    dn_nofuse_k8: cuda.Function,
+    combine_slice_bf16: cuda.Function,
 };
 
 /// Core's experts module and the plan kernels of the shared experts image.
@@ -154,6 +165,10 @@ pub const Kernels = struct {
                 .dn_fuse_k4 = try mm.function("tf_exl3_prompt_down_mxfp8_k4_fuse"),
                 .dn_fuse_k6 = try mm.function("tf_exl3_prompt_down_mxfp8_k6_fuse"),
                 .dn_fuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_fuse"),
+                .dn_nofuse_k4 = try mm.function("tf_exl3_prompt_down_mxfp8_k4_nofuse"),
+                .dn_nofuse_k6 = try mm.function("tf_exl3_prompt_down_mxfp8_k6_nofuse"),
+                .dn_nofuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_nofuse"),
+                .combine_slice_bf16 = try mm.function("tf_exl3_slots_combine_bf16"),
             };
         } else null;
         return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8 };
@@ -324,6 +339,57 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, 
     return runMaybeBf16With(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, want_bf16, true);
 }
 
+/// Whether `runMxfp8NoCombine` + `combineSliceBf16` (for Side.hi async RoCE MoE overlap) handles this layer/call.
+pub fn canMxfp8AsyncCombine(e: *const Kernels, l: ex.Layer, rows: usize, slots: usize, allow_mxfp8: bool) bool {
+    const f = e.fast orelse return false;
+    if (!allow_mxfp8 or e.mxfp8 == null or !promptable(l, rows)) return false;
+    if (rows >= prompt128_from and f.wide != null) return false;
+    if (f.rot_rows == null or !l.shared_gu_in or slots != 8 or l.dims % 256 != 0 or l.dims > 4608 or l.width / 128 > 16) return false;
+    const kg = promptWidth(l.uniform_k2_gu) orelse return false;
+    const kd = promptWidth(l.uniform_k2_d) orelse return false;
+    return (kg == 0 or kg == 1) and (kd == 0 or kd == 1 or kd == 2);
+}
+
+/// Unified persistent M-loop MXFP8 prompt MoE without slot combine: writes BF16 slot rows into `sc.y` (= `sc.body`),
+/// allowing the caller to slice-combine into BF16 `b.moe` overlapped with Side.hi RoCE `allReduceBf16WaitReduce`.
+pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, pick: u64, rows: usize, sc: Scratch) !void {
+    if (rows < 1 or rows > sc.rows or sc.slots != 8) return error.BadExperts;
+    if (!canMxfp8AsyncCombine(e, l, rows, sc.slots, true)) return error.BadExperts;
+    if (l.experts < 1 or l.experts > 512 or bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExperts;
+    const mx = e.mxfp8.?;
+    const c_sc = try carve(l, sc, rows, false);
+    const p = planAt(l, sc);
+    const pairs = rows * sc.slots;
+    const count = l.experts + 1;
+    const tile: usize = prompt_persist_tile;
+    const items = grouped.maxItems(pairs, count, tile);
+    if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts;
+    try e.router.route(s, pick, pairs, count, tile, p);
+    const kg = promptWidth(l.uniform_k2_gu).?;
+    const kd = promptWidth(l.uniform_k2_d).?;
+    const xq = c_sc.xu;
+    const xsc = xq + align256(rows * l.dims);
+    try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
+    const xd_q = c_sc.xd;
+    const xd_sc = c_sc.xd + align256(pairs * l.width);
+    const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
+    try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
+    const cbs = l.dims / 256;
+    const df: DownFuse = .{ .cnt = 0, .wts = 0, .out = 0, .band = -@as(i32, @intCast(cbs)), .items = @intCast(items) };
+    const mx_dn = switch (kd) {
+        0 => mx.dn_nofuse_k4,
+        1 => mx.dn_nofuse_k6,
+        else => mx.dn_nofuse_k8,
+    };
+    try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, c_sc.y, int(l.width), int(l.dims), int(l.experts), df });
+}
+
+/// Slice-wise BF16 slot combine (0-ULP identical to down_fuse_arrive) from `sc.body` (= `sc.y`) into `out` [n_rows, dims].
+pub fn combineSliceBf16(e: *const Kernels, s: cuda.Stream, sc: Scratch, wts: u64, out: u64, dims: usize, r0: usize, n_rows: usize) !void {
+    const mx = e.mxfp8 orelse return error.BadExperts;
+    try go(mx.combine_slice_bf16, s, .{ n_rows, 1, 1 }, 256, .{ sc.body, wts, out, int(dims), int(r0), int(n_rows) });
+}
+
 /// Like `runMaybeBf16`, with `allow_mxfp8` controlling whether lossy MXFP8 prompt kernels may run at `rows >= prompt_from`.
 /// Wide decode/verify calls pass `allow_mxfp8 = false` to stay on exact FP16/BF16-activation tiled prompt kernels.
 pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, want_bf16: bool, allow_mxfp8: bool) !bool {
@@ -337,7 +403,15 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
     if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16, allow_mxfp8);
     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
     var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
-    if (e.fast) |f| it.combine = f.combine_nd;
+    var out_bf16 = false;
+    if (e.fast) |f| {
+        if (want_bf16 and wts != 0 and f.combine_nd_bf16 != null) {
+            it.combine = f.combine_nd_bf16;
+            out_bf16 = true;
+        } else {
+            it.combine = f.combine_nd;
+        }
+    }
     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
     // weight tile on 64 columns, and core's 128-column kernel is ahead
     if (e.fast) |f| if (l.codebook == .mcg and rows < prompt_from) {
@@ -347,16 +421,26 @@ pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Ca
         if (core & 1 == 0) {
             const use_si = f.rot_rows != null and l.shared_gu_in;
             if (use_si) it.rot_rows = f.rot_rows;
-            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
-            if (l.dims % 64 == 0) {
-                it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
+            if (use_si and f.dec_w8_si != null and l.dims % 128 == 0 and promptWidth(l.uniform_k2_gu) != null) {
+                it.gu = .{ .f = f.dec_w8_si.?, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false };
+                it.g_sk_override = 1;
+            } else {
+                it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+                if (l.dims % 64 == 0) {
+                    it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
+                }
             }
         }
-        // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
-        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+        if (core & 2 == 0) {
+            if (f.dec_dn_t != null and promptWidth(l.uniform_k2_d) != null) {
+                it.dn = .{ .f = f.dec_dn_t.?, .cols = 64, .pdl = e.pdl, .swap = true };
+            } else if (rows > 1) {
+                it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+            }
+        }
     };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
-    return false;
+    return out_bf16;
 }
 
 fn go(f: cuda.Function, s: cuda.Stream, grid: [3]usize, threads: u32, values: anytype) !void {
@@ -386,10 +470,6 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     const pairs = rows * slots;
     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
     const wide: ?Wide = if (rows >= prompt128_from) f.wide else null;
-    const tile: usize = if (wide != null) prompt128_tile else prompt_tile;
-    const items = grouped.maxItems(pairs, count, tile);
-    if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
-    try e.router.route(s, pick, pairs, count, tile, p);
     // TF_INKLING2_EXL3_SHARED_IN: when every gate and up of the layer has one suh (the loader's byte check), rotate each
     // row once into xg and let gate/up read row member / slots of it for both matrices: rot_in's arithmetic, the same
     // bytes a slot reads, and 1/16 of the rotated traffic (64-member kernels only; down's y still aliases xg|xu)
@@ -403,6 +483,11 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     const use_mx_gu = allow_mxfp8 and e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
     const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
     const fused_rot_q = use_mx_gu and l.dims <= 4608;
+    // Persistent M-loop tile (240 = 3 x 80) when both gu and dn run the persistent MXFP8 kernels; 64/128 otherwise.
+    const tile: usize = if (use_mx_dn) prompt_persist_tile else if (wide != null) prompt128_tile else prompt_tile;
+    const items = grouped.maxItems(pairs, count, tile);
+    if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
+    try e.router.route(s, pick, pairs, count, tile, p);
     if (!fused_rot_q) {
         if (shared) {
             try go(f.rot_rows.?, s, .{ rows, l.dims / 128, 1 }, 32, .{ x, int(x_stride), @as(i32, @backingInt(ex.DType.bf16)), l.suh_g, sc.xg, int(l.dims) });

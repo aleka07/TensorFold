@@ -49,7 +49,7 @@ pub const Layer = struct {
 
 /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
 /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
-pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
+pub const Proj = struct { f: Function, cols: usize, threads: u32 = 128, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
 
 /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
 pub const Items = struct {
@@ -309,7 +309,7 @@ pub const Experts = struct {
         g.add(skip_a);
         const gx: u32 = @intCast(nx);
         const gy: u32 = @intCast(w / pg.cols);
-        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = pg.threads, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -351,7 +351,7 @@ pub const Experts = struct {
         dn.add(skip_a);
         const dx: u32 = @intCast(nx);
         const dy: u32 = @intCast(d / pd.cols);
-        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = pd.threads, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
