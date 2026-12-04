@@ -113,6 +113,11 @@ pub fn sparseRows(l: Layer, host_pos: usize, rows: usize) bool {
     return host_pos + rows - 1 >= l.dense_limit;
 }
 
+/// Prefix of `rows` starting at `host_pos` whose causal keys stay within `dense_limit` (sparse sets `counts == 0`).
+pub fn denseRows(l: Layer, host_pos: usize, rows: usize) usize {
+    return if (host_pos < l.dense_limit) @min(rows, l.dense_limit - host_pos) else 0;
+}
+
 /// The block's row-by-row part for a shared window: projections, norms, q_b, indexer, absorbed query, `qi`'s query.
 pub fn prepare(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool) !void {
     return prepareProfile(set, stream, l, s, x, x_stride, rows, qi, null);
@@ -156,13 +161,14 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
     try writeKeys(k, stream, l, c, v, rows, pos);
     const t, const tk = try tables(l, c);
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
-    if (host_pos < l.dense_limit) {
+    const dense_rows = denseRows(l, host_pos, rows);
+    if (dense_rows > 0) {
         const stamp = prof.span(k.prof, stream, .mla);
         var dc = c;
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: the visible ones, in order, into the slots
-            dc = .{ .lc = try g.visible(k.ops, stream, c.lc, c.pt, t.page_rows, pos, rows, l.dense_limit + rows), .ik = c.ik, .ig = c.ig, .pk = c.pk, .pk_rows = c.pk_rows };
+            dc = .{ .lc = try g.visible(k.ops, stream, c.lc, c.pt, t.page_rows, pos, dense_rows, l.dense_limit), .ik = c.ik, .ig = c.ig, .pk = c.pk, .pk_rows = c.pk_rows };
         };
-        try denseAttention(k, stream, l, dc, v, pos, rows, nch, part_rows, scale);
+        try denseAttention(k, stream, l, dc, v, pos, dense_rows, nch, part_rows, scale, latent.headBlock(rows));
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -198,9 +204,10 @@ pub fn attendOnly(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
     v.qa = qa;
     v.ol = ol;
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
-    if (host_pos < l.dense_limit) {
+    const dense_rows = denseRows(l, host_pos, rows);
+    if (dense_rows > 0) {
         const stamp = prof.span(k.prof, stream, .mla);
-        try denseAttention(k, stream, l, c, v, pos, rows, nch, part_rows, scale);
+        try denseAttention(k, stream, l, c, v, pos, dense_rows, nch, part_rows, scale, latent.headBlock(rows));
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -264,8 +271,8 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
 }
 
 /// forward.dense_attention: latent.attention in `part_rows`-row blocks, each at its first row's position.
-fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, pos: u64, rows: usize, nch: usize, part_rows: usize, scale: f32) !void {
-    const hb = latent.headBlock(rows);
+/// `hb` is passed explicitly from the caller's full segment `rows` so a clamped boundary prefix keeps identical tiling.
+fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, pos: u64, rows: usize, nch: usize, part_rows: usize, scale: f32, hb: usize) !void {
     var r0: usize = 0;
     while (r0 < rows) : (r0 += part_rows) {
         const n = @min(part_rows, rows - r0);
@@ -314,4 +321,129 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
 pub fn commit(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, stride: usize, rows: usize, pos: u64, host_pos: usize) !void {
     try prepareProfile(k.set, stream, l, s, x, stride, rows, sparseRows(l, host_pos, rows), k.prof);
     try writeKeys(k, stream, l, c, s, rows, pos);
+}
+
+test "GLM FP8 KV: dense_limit matches tf_glm_dsa_tokens cutoff (2051) and clamps denseAttention preserving hb and nch" {
+    const cfg = @import("config.zig").Config{};
+    const K = cfg.i_topk / cfg.kpool;
+    const limit = cfg.keyWidth();
+    try std.testing.expectEqual(@as(u32, 2051), limit);
+    try std.testing.expectEqual(@as(u32, 512), K);
+    // Exact agreement with tf_glm_dsa_tokens: npool = (q + 1) / kpool, sparse active iff npool > K.
+    for (0..2060) |q| {
+        const npool = (q + 1) / cfg.kpool;
+        const is_sparse = npool > K;
+        try std.testing.expectEqual(q >= limit, is_sparse);
+    }
+    const l: Layer = .{
+        .proj = .{ .bf16 = 0 },
+        .q_norm = 0,
+        .kv_norm = 0,
+        .q_b = .{ .bf16 = 0 },
+        .wk = 0,
+        .wv = 0,
+        .o = .{ .bf16 = 0 },
+        .index = .{ .kw = .{ .bf16 = 0 }, .gate = 0, .ln_w = 0, .ln_b = 0, .ape = 0, .qb = .{ .bf16 = 0 }, .heads = 32, .d = 128 },
+        .heads = 32,
+        .qk = 256,
+        .dv = 256,
+        .lw = 512,
+        .q_lora = 1536,
+        .dims = 4096,
+        .eps = 1e-5,
+        .dense_limit = limit,
+    };
+
+    // Boundary clamping across pos in {0, 2048, 2049, 2050, 2051}.
+    try std.testing.expectEqual(@as(usize, 2048), denseRows(l, 0, 2048));
+    try std.testing.expectEqual(@as(usize, 2051), denseRows(l, 0, 4096));
+    try std.testing.expectEqual(@as(usize, 3), denseRows(l, 2048, 2048));
+    try std.testing.expectEqual(@as(usize, 2), denseRows(l, 2049, 2));
+    try std.testing.expectEqual(@as(usize, 2), denseRows(l, 2049, 8));
+    try std.testing.expectEqual(@as(usize, 1), denseRows(l, 2050, 8));
+    try std.testing.expectEqual(@as(usize, 0), denseRows(l, 2051, 1));
+    try std.testing.expectEqual(@as(usize, 0), denseRows(l, 2051, 2048));
+
+    // Recorded launches verify attend() and attendOnly() clamp dense rows while keeping hb=32 and nch unchanged.
+    const Rec = struct {
+        const Entry = struct { id: usize, gx: u32, gz: u32, sparse_arg: c_int };
+        var log: [64]Entry = undefined;
+        var n: usize = 0;
+        fn run(f: cuda.abi.Function, gx: c_uint, _: c_uint, gz: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
+            const id = @intFromPtr(f);
+            var sp: c_int = -1;
+            if ((id == 4 or id == 5) and args != null) {
+                // chunks_fp8_paged arg 13 is sparse (qa, cache, scales, pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, pt, ps)
+                sp = @as(*const c_int, @ptrCast(@alignCast(args.?[13].?))).*;
+            }
+            if (n < log.len) {
+                log[n] = .{ .id = id, .gx = gx, .gz = gz, .sparse_arg = sp };
+                n += 1;
+            }
+            return 0;
+        }
+        fn func(out: *cuda.abi.Function, _: cuda.abi.Module, _: [*:0]const u8) callconv(.c) cuda.abi.Result {
+            out.* = @ptrFromInt(99);
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Rec.run;
+    d.api.cuLaunchKernelEx = cuda_pdl.forwardEx(Rec.run);
+    d.func_name = null;
+    d.api.cuModuleGetFunction = Rec.func;
+    var ks: glue.Kernels = undefined;
+    inline for (@typeInfo(glue.Kernels).@"struct".field_names) |name| @field(ks, name) = .{ .d = &d, .handle = @ptrFromInt(10) };
+    ks.chunks_16_fp8_paged.handle = @ptrFromInt(4);
+    ks.chunks_32_fp8_paged.handle = @ptrFromInt(5);
+    ks.merge.handle = @ptrFromInt(7);
+    const k: Kernels = .{ .set = .{ .glue = &ks }, .ops = .{ .d = &d, .handle = null } };
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    var sc = std.mem.zeroes(Scratch);
+    sc.tokens = 500;
+    sc.counts = 600;
+    const cache: Caches = .{ .lc = 200, .ls = 400, .ik = 800, .ig = 900, .pk = 1000, .pk_rows = 4096, .pt = 1200, .ps = 264_192 };
+
+    // Case 1: pos=2048, rows=2048, nch=8 -> dense clamps to 3 rows with chunks_32 (hb=32) and gz=8; sparse runs full 2048 rows.
+    for ([_]bool{ false, true }) |only| {
+        Rec.n = 0;
+        if (only) {
+            try attendOnly(k, stream, l, cache, sc, 2048, 300, 2048, 8, 512, 100, 200, sc.tokens, sc.counts);
+        } else {
+            try attend(k, stream, l, cache, sc, 0, 2048, 300, 2048, 8, 512);
+        }
+        var dense_chunks: usize = 0;
+        var sparse_chunks: usize = 0;
+        for (Rec.log[0..Rec.n]) |e| {
+            try std.testing.expect(e.id != 4); // must NEVER switch down to chunks_16!
+            if (e.id == 5 and e.sparse_arg == 0) {
+                dense_chunks += 1;
+                try std.testing.expectEqual(@as(u32, 3), e.gx);
+                try std.testing.expectEqual(@as(u32, 8), e.gz);
+            } else if (e.id == 5 and e.sparse_arg == 1) {
+                sparse_chunks += 1;
+                try std.testing.expectEqual(@as(u32, 2048), e.gx);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), dense_chunks);
+        try std.testing.expectEqual(@as(usize, 1), sparse_chunks);
+    }
+
+    // Case 2: pos=2051, rows=2048 -> dense skipped entirely, only sparse runs.
+    for ([_]bool{ false, true }) |only| {
+        Rec.n = 0;
+        if (only) {
+            try attendOnly(k, stream, l, cache, sc, 2048, 300, 2051, 8, 512, 100, 200, sc.tokens, sc.counts);
+        } else {
+            try attend(k, stream, l, cache, sc, 0, 2048, 300, 2051, 8, 512);
+        }
+        var dense_chunks: usize = 0;
+        var sparse_chunks: usize = 0;
+        for (Rec.log[0..Rec.n]) |e| {
+            if (e.id == 5 and e.sparse_arg == 0) dense_chunks += 1;
+            if (e.id == 5 and e.sparse_arg == 1) sparse_chunks += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), dense_chunks);
+        try std.testing.expectEqual(@as(usize, 1), sparse_chunks);
+    }
 }

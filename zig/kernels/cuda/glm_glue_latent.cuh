@@ -105,6 +105,7 @@ extern "C" __global__ void __launch_bounds__(512)
 extern "C" __global__ void __launch_bounds__(512)
     tf_glm_lat_write_fp8_paged(const __nv_bfloat16* lat, int64_t stride, unsigned char* cache, float* scales,
                                const int* pos, const int* pt, int64_t ps) {
+  glm_pdl::enter();
   const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
   const int64_t page = (int64_t)pt[at / 512] * ps, row = at % 512;
   const int d = threadIdx.x;
