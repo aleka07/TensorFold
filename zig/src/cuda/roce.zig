@@ -41,8 +41,8 @@ const probe_naps: u32 = 250_000; // 20 us naps a connect probe waits for every p
 
 comptime {
     std.debug.assert((@as(usize, 1) << (classes - 1)) == max_blocks);
-    // counters buffer allocates 64 u32s: [epoch, poison, stage[0..classes], tail[0..classes], rsag_gen, 5*classes rsag barriers]
-    std.debug.assert(15 + 5 * classes <= 64);
+    // counters buffer allocates 64 u32s: [epoch, poison, stage[0..classes], tail[0..classes], rsag_gen, 5*classes rsag barriers (15..44), conv-mix n=2..8 stage/tail barriers (45..58)]
+    std.debug.assert(15 + 5 * classes == 45 and 59 <= 64);
 }
 
 /// Advance a collective u32 sequence skipping 0 on wrap (1..0xFFFFFFFF -> 1); matches roce_gather.cu next_seq_u32.
@@ -247,7 +247,7 @@ pub const Gather = struct {
     mbox_min_acked: u64 = 0, // rank 0 main thread only
     mbox_rx_seq: u64 = 0, // follower main thread only
 
-    /// Arguments for the spin-hiding fused RoCE-allreduce + conv + AttnRes mix kernel (r == 1, C == 4608, nb <= 8).
+    /// Arguments for the spin-hiding fused RoCE-allreduce + conv + AttnRes mix kernel (r in 1..8, C == 4608, nb <= 8).
     /// Layout matches `RoceConvMixArgs` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
     pub const ConvMixArgs = extern struct {
         ar_in: u64,
@@ -267,8 +267,10 @@ pub const Gather = struct {
         boundary: i32,
         mode: i32,
         eps: f32,
+        rows: i32 = 1,
+        n_streams: i32 = 1,
     };
-    pub const conv_mix_smem_bytes: u32 = 77616;
+    pub const conv_mix_smem_bytes: u32 = 96048;
 
     /// Arguments for Half-BW MoE input AG(Xq + Xsc + pick + wts) in global row order.
     /// Layout matches `RoceAgXqArgs` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
@@ -1979,12 +1981,14 @@ pub const Gather = struct {
         }
     }
 
-    /// Spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r == 1, C == 4608, nb <= 8).
-    /// Must only be called when `!canUseRsag(4608 * 2)` and `nq` in {1, 3}.
+    /// Spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r in 1..8, C == 4608, nb <= 8).
+    /// Must only be called when `fitsAllReduce(rows * 9216)` and `!canUseRsag(rows * 9216)` and `nq` in {1, 3}.
     pub fn allReduceConvMixC4608(g: *Gather, stream: abi.Stream, cm: ConvMixArgs, nq: usize) !void {
-        comptime std.debug.assert(@sizeOf(ConvMixArgs) == 120);
+        comptime std.debug.assert(@sizeOf(ConvMixArgs) == 128);
         if (nq != 1 and nq != 3) return error.Misaligned;
-        if (g.canUseRsag(4608 * 2)) return error.Misaligned;
+        if (cm.rows < 1 or cm.rows > 8 or cm.n_streams < 1 or cm.n_streams > 8) return error.Misaligned;
+        const bytes: usize = @as(usize, @intCast(cm.rows)) * 4608 * 2;
+        if (!g.fitsAllReduce(bytes) or g.canUseRsag(bytes)) return error.Misaligned;
         if (cm.ar_in % 16 != 0 or cm.blocks_base % 16 != 0 or cm.bx % 16 != 0 or cm.resid % 16 != 0 or cm.mix_out % 16 != 0) return error.Misaligned;
         const base = g.region_dev;
         var a: launch.Args = .{};
@@ -2000,7 +2004,8 @@ pub const Gather = struct {
         a.add(@as(i32, @intCast(g.plan.stripes)));
         a.add(@as(i32, g.world));
         const func = if (nq == 3) g.f_ar_cm_nq3 else g.f_ar_cm_nq1;
-        try launch.launch(func, .{ .grid = .{ .x = 1 }, .block = .{ .x = 768 }, .shared = conv_mix_smem_bytes }, .{ .handle = stream, .d = g.d }, &a);
+        const grid_x: u32 = std.math.ceilPowerOfTwoAssert(u32, @intCast(cm.rows));
+        try launch.launch(func, .{ .grid = .{ .x = grid_x }, .block = .{ .x = 768 }, .shared = conv_mix_smem_bytes }, .{ .handle = stream, .d = g.d }, &a);
         g.gathers += 1;
     }
 
@@ -4439,5 +4444,22 @@ test "RoCE decoupled RS-only & AG-only: 1.00N/0.75N wire symmetry, 0x0333/0x0CCC
         for (0..4) |r| workers[r] = try std.Thread.spawn(.{}, Shared.worker, .{ &sh, r });
         for (0..4) |r| workers[r].join();
         try std.testing.expectEqual(@as(u32, 0), sh.fail.load(.acquire));
+    }
+}
+
+test "RoCE ConvMixArgs r=1..8 ABI, power-of-2 grid launch, and stripe threshold" {
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(Gather.ConvMixArgs));
+    try std.testing.expect(Gather.conv_mix_smem_bytes == 96048 and Gather.conv_mix_smem_bytes <= 99 * 1024);
+    // Single-stripe threshold (<=32 KiB) keeps r=1..3 on 1 stripe and r=4..8 on 2 stripes
+    for ([_]usize{ 1, 2, 3 }) |r| {
+        try std.testing.expectEqual(@as(u32, 1), layout.effectiveStripes(2, r * 4608 * 2));
+    }
+    for ([_]usize{ 4, 5, 6, 7, 8 }) |r| {
+        try std.testing.expectEqual(@as(u32, 2), layout.effectiveStripes(2, r * 4608 * 2));
+    }
+    // Verify ceilPowerOfTwo grid sizing across r=1..8
+    const want_gx = [_]u32{ 1, 2, 4, 4, 8, 8, 8, 8 };
+    for (1..9) |r| {
+        try std.testing.expectEqual(want_gx[r - 1], std.math.ceilPowerOfTwoAssert(u32, @intCast(r)));
     }
 }

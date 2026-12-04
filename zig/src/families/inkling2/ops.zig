@@ -91,7 +91,7 @@ pub const Kernels = struct {
     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
     roce_ar_bf16: bool, // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
-    roce_fuse_cm: bool, // TF_INKLING2_ROCE_FUSE_CM (default on): spin-hiding RoCE+conv+mix mega-kernel for r==1, C==4608
+    roce_fuse_cm: bool, // TF_INKLING2_ROCE_FUSE_CM (default on): spin-hiding RoCE+conv+mix mega-kernel for r in 1..8, C==4608
     moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
     moe_half: bool, // TF_INKLING2_MOE_HALF: the experts' whole swap beside the combine of this rank's own rows
     prompt_tail: cuda.Function,
@@ -125,11 +125,17 @@ pub const Kernels = struct {
     q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
     q8_top1: bool, // TF_INKLING2_Q8_TOP1 (default on): fuse greedy post-softcap tile top-1 into lm_head epilogue
+    head_q4_screen: bool, // TF_INKLING2_HEAD_Q4_SCREEN (default on): greedy Q4-screen + bit-exact Q8-rescore using resident DSpark head_q4
     q8_tc_bf16: [2]cuda.Function,
     q8_tc_f32: [2]cuda.Function,
     q8_tc_f32_cap: [2]cuda.Function,
     q8_tc_top1_cap: [2]cuda.Function,
     q8_tc_set: [2]cuda.Function,
+    head_xnorm: cuda.Function,
+    q4_head_screen: [2]cuda.Function,
+    q4_head_select: cuda.Function,
+    q8_head_rescore: cuda.Function,
+    q8_head_fallback: [2]cuda.Function,
     q4a32_rows: cuda.Function,
     q4a32_expand: cuda.Function,
     q4a32_to_mxfp8: cuda.Function,
@@ -220,11 +226,17 @@ pub const Kernels = struct {
             .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
             .q8_top1 = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TOP1", true),
+            .head_q4_screen = try @import("sys").environment.read(bool, "TF_INKLING2_HEAD_Q4_SCREEN", true),
             .q8_tc_bf16 = .{ try mod.function("tf_ink2_q8_tc_bf16"), try mod.function("tf_ink2_q8_tc_bf16_m2") },
             .q8_tc_f32 = .{ try mod.function("tf_ink2_q8_tc_f32"), try mod.function("tf_ink2_q8_tc_f32_m2") },
             .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
             .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
             .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
+            .head_xnorm = try mod.function("tf_ink2_head_xnorm"),
+            .q4_head_screen = .{ try mod.function("tf_ink2_q4_head_screen"), try mod.function("tf_ink2_q4_head_screen_m2") },
+            .q4_head_select = try mod.function("tf_ink2_q4_head_select"),
+            .q8_head_rescore = try mod.function("tf_ink2_q8_head_rescore"),
+            .q8_head_fallback = .{ try mod.function("tf_ink2_q8_head_fallback"), try mod.function("tf_ink2_q8_head_fallback_m2") },
             .q4a32_rows = try mod.function("tf_ink2_q4a32_rows"),
             .q4a32_expand = try mod.function("tf_ink2_q4a32_expand"),
             .q4a32_to_mxfp8 = try mod.function("tf_ink2_q4a32_to_mxfp8"),
@@ -527,6 +539,84 @@ pub fn top1PartsCount(n: usize) usize {
 
 pub fn top1PartIdsOff(rows: usize, n: usize) usize {
     return std.mem.alignForward(usize, rows * top1PartsCount(n) * 4, 256);
+}
+
+/// Borrowed pointers to the resident DSpark group-128 symmetric INT4 copy of this rank's Q8 head.
+pub const HeadQ4 = struct {
+    codes: u64,
+    scale: u64,
+    n: usize,
+    k: usize,
+};
+
+pub const head_screen_max_cands: usize = 4096;
+pub const head_screen_max_ng: usize = 64;
+const head_screen_off_max_lb: usize = q8_tc_rows_max * head_screen_max_ng * 4; // 8,192 B
+const head_screen_off_cnt: usize = head_screen_off_max_lb + 256; // 8,448 B
+const head_screen_off_ovf: usize = head_screen_off_cnt + 256; // 8,704 B
+const head_screen_off_cids: usize = head_screen_off_ovf + 256; // 8,960 B
+pub const head_screen_bytes: usize = head_screen_off_cids + q8_tc_rows_max * head_screen_max_cands * 4; // 533,248 B (~521 KiB)
+
+/// Greedy-only lm_head Q4-screen + bit-exact Q8-rescore into the same `(part_vals, part_ids)` layout in `buf`
+/// as `q8dotTop1Cap` (so `top1Parts` and CUDA graph capture stay unchanged). Falls back automatically on GPU
+/// to full `q8TcCore` if any row exceeds 4096 candidates or encounters non-finite values.
+pub fn q4HeadScreenTop1Cap(
+    k: *const Kernels,
+    s: cuda.Stream,
+    x: u64,
+    w8: Q8Linear,
+    w4: HeadQ4,
+    buf: u64,
+    screen_buf: u64,
+    rows: usize,
+    real: usize,
+    base: usize,
+    cap: f32,
+) !void {
+    if (w8.q4 or rows == 0 or rows > q8_tc_rows_max or w8.k % q8_group != 0 or w8.k / q8_group > head_screen_max_ng or w4.n != w8.n or w4.k != w8.k or cap <= 0.0) {
+        return error.Inkling2Fp8Rows;
+    }
+    const n_blocks = top1PartsCount(w8.n);
+    const rescore_blocks = @min(@as(usize, 256), n_blocks);
+    const part_ids = buf + top1PartIdsOff(rows, w8.n);
+    const nx = screen_buf;
+    const max_lb = screen_buf + head_screen_off_max_lb;
+    const cand_cnt = screen_buf + head_screen_off_cnt;
+    const overflow = screen_buf + head_screen_off_ovf;
+    const cand_ids = screen_buf + head_screen_off_cids;
+    const m2 = @intFromBool(rows > 16);
+
+    var a0: cuda.Args = .{};
+    for ([_]u64{ x, nx, max_lb, cand_cnt, overflow }) |v| a0.add(v);
+    for ([_]i32{ int(rows), int(w8.k) }) |v| a0.add(v);
+    try goDep(k, k.head_xnorm, s, .{ .x = @intCast(rows), .y = 1 }, 256, &a0);
+
+    var a1: cuda.Args = .{};
+    for ([_]u64{ x, w4.codes, w4.scale, nx, buf, max_lb, overflow }) |v| a1.add(v);
+    for ([_]i32{ int(rows), int(w8.n), int(w8.k), int(real) }) |v| a1.add(v);
+    try goDep(k, k.q4_head_screen[m2], s, .{ .x = @intCast(n_blocks), .y = 1 }, 256, &a1);
+
+    var a2: cuda.Args = .{};
+    for ([_]u64{ buf, max_lb, cand_cnt, overflow, cand_ids }) |v| a2.add(v);
+    for ([_]i32{ int(rows), int(w8.n), int(real) }) |v| a2.add(v);
+    a2.add(cap);
+    try goDep(k, k.q4_head_select, s, .{ .x = 16, .y = @intCast(rows) }, 256, &a2);
+
+    var a3: cuda.Args = .{};
+    for ([_]u64{ x, w8.codes, w8.scale, cand_ids, cand_cnt, overflow, buf, part_ids }) |v| a3.add(v);
+    for ([_]i32{ int(rows), int(w8.k) }) |v| a3.add(v);
+    a3.add(@as(u32, @intCast(base)));
+    a3.add(cap);
+    a3.add(int(n_blocks));
+    try goDep(k, k.q8_head_rescore, s, .{ .x = @intCast(rescore_blocks), .y = @intCast(rows) }, 256, &a3);
+
+    var a4: cuda.Args = .{};
+    for ([_]u64{ x, w8.codes, w8.scale, overflow, buf, part_ids }) |v| a4.add(v);
+    for ([_]i32{ int(rows), int(w8.n), int(w8.k), int(real) }) |v| a4.add(v);
+    a4.add(@as(u32, @intCast(base)));
+    a4.add(cap);
+    a4.add(int(rescore_blocks));
+    try goDep(k, k.q8_head_fallback[m2], s, .{ .x = @intCast(n_blocks), .y = 1 }, 256, &a4);
 }
 
 /// Fused Q8 TC lm_head + softcap + per-16-column-CTA greedy top-1 (writes partial vals/ids into `buf`).
@@ -898,4 +988,62 @@ test "ops: routes() accepts rows 1..32 for C=4608, E=384, K=8 and rejects rows >
     k.route_batch = null;
     try std.testing.expect(routes(&k, 32, 384, 4608, 8));
     try std.testing.expect(!routes(&k, 33, 384, 4608, 8));
+}
+
+test "ops: q4HeadScreenTop1Cap validates dims/bounds and launches 5-kernel pipeline on fake driver" {
+    const Fake = struct {
+        var ids: [8]usize = @splat(0);
+        var gx: [8]u32 = @splat(0);
+        var gy: [8]u32 = @splat(0);
+        var count: usize = 0;
+        fn launch(f: cuda.abi.Function, x: c_uint, y: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            if (count < ids.len) {
+                ids[count] = @intFromPtr(f);
+                gx[count] = x;
+                gy[count] = y;
+            }
+            count += 1;
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Fake.launch;
+    const fun = struct {
+        fn of(drv: *const cuda.Driver, i: usize) cuda.Function {
+            return .{ .d = drv, .handle = @ptrFromInt(i) };
+        }
+    };
+    var k: Kernels = undefined;
+    k.pdl = false;
+    k.head_xnorm = fun.of(&d, 101);
+    k.q4_head_screen = .{ fun.of(&d, 102), fun.of(&d, 103) };
+    k.q4_head_select = fun.of(&d, 104);
+    k.q8_head_rescore = fun.of(&d, 105);
+    k.q8_head_fallback = .{ fun.of(&d, 106), fun.of(&d, 107) };
+    const s: cuda.Stream = .{ .d = &d, .handle = null };
+    const w8: Q8Linear = .{ .codes = 0x1000, .scale = 0x2000, .n = 50176, .k = 4608, .q4 = false };
+    const w4: HeadQ4 = .{ .codes = 0x3000, .scale = 0x4000, .n = 50176, .k = 4608 };
+
+    try std.testing.expectEqual(@as(usize, 533248), head_screen_bytes);
+    // Reject invalid rows, mismatched dims, non-positive cap, or Q4 target weight
+    try std.testing.expectError(error.Inkling2Fp8Rows, q4HeadScreenTop1Cap(&k, s, 0x5000, w8, w4, 0x6000, 0x7000, 0, 50111, 0, 30.0));
+    try std.testing.expectError(error.Inkling2Fp8Rows, q4HeadScreenTop1Cap(&k, s, 0x5000, w8, w4, 0x6000, 0x7000, 33, 50111, 0, 30.0));
+    try std.testing.expectError(error.Inkling2Fp8Rows, q4HeadScreenTop1Cap(&k, s, 0x5000, w8, w4, 0x6000, 0x7000, 4, 50111, 0, 0.0));
+    try std.testing.expectError(error.Inkling2Fp8Rows, q4HeadScreenTop1Cap(&k, s, 0x5000, w8, .{ .codes = 1, .scale = 2, .n = 1024, .k = 4608 }, 0x6000, 0x7000, 4, 50111, 0, 30.0));
+
+    // rows = 8 -> m1 kernels (102, 106)
+    Fake.count = 0;
+    try q4HeadScreenTop1Cap(&k, s, 0x5000, w8, w4, 0x6000, 0x7000, 8, 50111, 100000, 30.0);
+    try std.testing.expectEqual(@as(usize, 5), Fake.count);
+    try std.testing.expectEqual([5]usize{ 101, 102, 104, 105, 106 }, Fake.ids[0..5].*);
+    try std.testing.expectEqual([5]u32{ 8, 3136, 16, 256, 3136 }, Fake.gx[0..5].*);
+    try std.testing.expectEqual([5]u32{ 1, 1, 8, 8, 1 }, Fake.gy[0..5].*);
+
+    // rows = 24 -> m2 kernels (103, 107)
+    Fake.count = 0;
+    try q4HeadScreenTop1Cap(&k, s, 0x5000, w8, w4, 0x6000, 0x7000, 24, 50111, 100000, 30.0);
+    try std.testing.expectEqual(@as(usize, 5), Fake.count);
+    try std.testing.expectEqual([5]usize{ 101, 103, 104, 105, 107 }, Fake.ids[0..5].*);
+    try std.testing.expectEqual([5]u32{ 24, 3136, 16, 256, 3136 }, Fake.gx[0..5].*);
+    try std.testing.expectEqual([5]u32{ 1, 1, 24, 24, 1 }, Fake.gy[0..5].*);
 }

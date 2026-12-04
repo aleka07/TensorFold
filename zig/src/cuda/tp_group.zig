@@ -159,13 +159,15 @@ pub const Group = struct {
         return g.fast.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
     }
 
-    /// Whether the spin-hiding fused RoCE+conv+mix mega-kernel (r == 1, C == 4608, non-RSAG) is available.
-    pub fn canRoceConvMixC4608(g: *const Group) bool {
-        if (g.fast) |f| return f.fitsAllReduce(4608 * 2) and !f.canUseRsag(4608 * 2);
+    /// Whether the spin-hiding fused RoCE+conv+mix mega-kernel (r in 1..8, C == 4608, non-RSAG) is available.
+    pub fn canRoceConvMixC4608(g: *const Group, rows: usize) bool {
+        if (rows == 0 or rows > 8) return false;
+        const bytes = rows * 4608 * 2;
+        if (g.fast) |f| return f.fitsAllReduce(bytes) and !f.canUseRsag(bytes);
         return false;
     }
 
-    /// Spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r == 1, C == 4608, nb <= 8).
+    /// Spin-hiding fused RoCE BF16 all-reduce + static-tap conv + AttnRes mix (r in 1..8, C == 4608, nb <= 8).
     pub fn allReduceConvMixC4608(g: *const Group, s: Stream, cm: roce.Gather.ConvMixArgs, nq: usize) !void {
         return g.fast.?.allReduceConvMixC4608(s.handle, cm, nq);
     }
