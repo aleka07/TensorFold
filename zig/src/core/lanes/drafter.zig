@@ -25,7 +25,9 @@ pub const Facts = struct {
     confidence_floor: ?f64 = null, // with chances: every round drafts the deepest chain and verifies drafts this likely
     slack: u32 = 0, // with chances: drafts a hold offers past the stream's last grant (0: the depth rule's own)
     copy_first: bool = false, // a hold costs a pass of its own: none is asked for a stream with a copy ahead
-    hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // that pass's ms by blocks and depth (timed at load)
+    hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // that pass's ms by blocks and depth (greedy, timed at load)
+    sampled_hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // optional sampled/filtered hold timings
+    shared_plain_wait_most: u64 = 0, // optional cap on plain_wait_most during shared rounds (s >= 2); 0 keeps core default
 };
 
 /// Target rows [start, start + features.rows) and the token after each; `rows`, when given, picks which to absorb.

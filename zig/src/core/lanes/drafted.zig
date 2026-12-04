@@ -32,6 +32,7 @@ pub const Drafted = struct {
     /// The target reads held drafts from the drafter itself (Window.held), so windows without fillers pass as they are.
     held_on_target: bool = false,
     first_rows: bool = false,
+    last_hold: be.HoldReport = .{},
     table: be.Backend.VTable = undefined,
 
     /// The wrapper, with the target told the drafter's taps before any forward.
@@ -74,6 +75,7 @@ pub const Drafted = struct {
             .verify = verify,
             .keep = keep,
             .draft = draft,
+            .last_hold = lastHold,
             .proposal_draft = if (planned) draft else null,
             .clear_proposals = if (planned) clearProposals else null,
             .held = held,
@@ -108,6 +110,8 @@ pub const Drafted = struct {
         m.head_trees = d.trees;
         m.copy_first = d.copy_first;
         m.hold_costs = d.hold_costs;
+        m.sampled_hold_costs = d.sampled_hold_costs;
+        if (d.shared_plain_wait_most > 0) m.shared_plain_wait_most = d.shared_plain_wait_most;
         if (d.chances and x.drafter.vtable.chances != null) {
             // a chain's drafts priced by the drafter's own chances; the next hold as deep as the grant and its slack
             m.draft_probabilities = d.confidence_floor == null;
@@ -377,6 +381,7 @@ pub const Drafted = struct {
     /// One absorb for every request's kept rows, then one hold for every request that wants drafts and can draft.
     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const x = self(ptr);
+        x.last_hold = .{};
         x.absorbs.clearRetainingCapacity();
         x.holds.clearRetainingCapacity();
         try x.firsts.resize(x.gpa, requests.len);
@@ -417,6 +422,9 @@ pub const Drafted = struct {
             }
             try x.holds.append(x.gpa, .{ .stream = r.stream, .pending = pending, .position = r.position, .depth = r.depth, .plan = r.plan, .lanes = r.lanes, .tokens = r.stream.context.items, .sampling = r.stream.sampling });
         }
+        var max_d: u32 = 0;
+        for (x.holds.items) |h| max_d = @max(max_d, h.depth);
+        x.last_hold = .{ .streams = @intCast(x.holds.items.len), .depth = max_d };
         if (x.drafter.vtable.draft_round) |f| {
             if ((x.drafter.proposal_head == null or x.drafter.proposal_head.?.mode == .legacy) and
                 (x.absorbs.items.len > 0 or x.holds.items.len > 0))
@@ -426,6 +434,10 @@ pub const Drafted = struct {
         }
         if (x.absorbs.items.len > 0) try x.drafter.absorb(x.absorbs.items);
         if (x.holds.items.len > 0) try x.drafter.hold(x.holds.items);
+    }
+
+    fn lastHold(ptr: *anyopaque) be.HoldReport {
+        return self(ptr).last_hold;
     }
 
     /// A drafter-grown tree's node chances (false: none, so the rule's per-depth rates price it).

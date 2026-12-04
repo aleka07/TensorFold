@@ -80,6 +80,8 @@ pub const DraftRequest = struct {
 
 pub const Committed = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
 pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
+/// Actual batched hold executed by the backend during the last `draft` call (skipping d==0 and filler lanes).
+pub const HoldReport = struct { streams: u32 = 0, depth: u32 = 0 };
 
 pub const Backend = struct {
     proposal_head: ?*const @import("proposal_head.zig").Service = null,
@@ -131,6 +133,8 @@ pub const Backend = struct {
         keep: *const fn (ptr: *anyopaque, windows: []const Window, paths: []const []const u32) anyerror!void,
         /// Absorb kept rows and hold drafts for the next round (one batch for a shared round).
         draft: *const fn (ptr: *anyopaque, requests: []const DraftRequest) anyerror!void,
+        /// Actual non-filler hold shape executed by the last `draft` call (null: derive from requests).
+        last_hold: ?*const fn (ptr: *anyopaque) HoldReport = null,
         draft_capacity: ?*const fn (*anyopaque, *Stream) u32 = null, // current per-stream proposal capacity
         proposal_draft: ?*const fn (*anyopaque, []const DraftRequest) anyerror!void = null,
         clear_proposals: ?*const fn (*anyopaque, *Stream) void = null,
@@ -213,6 +217,10 @@ pub const Backend = struct {
     pub fn draft(b: Backend, requests: []const DraftRequest) !void {
         if (b.proposals()) return error.ProposalWorkspaceRequired;
         return b.vtable.draft(b.ptr, requests);
+    }
+    pub fn lastHold(b: Backend) ?HoldReport {
+        const f = b.vtable.last_hold orelse return null;
+        return f(b.ptr);
     }
     /// Opt-in routing borrows round storage; the legacy callback receives the original requests unchanged.
     pub fn draftIn(b: Backend, arena: std.mem.Allocator, requests: []const DraftRequest) !void {

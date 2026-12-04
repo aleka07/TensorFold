@@ -53,6 +53,8 @@ pub const Model = struct {
     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off)
     copy_first: bool = false, // a copy ahead takes the round: the head holds no drafts for it (a drafter's own pass)
     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass, timed at load
+    sampled_hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // optional sampled/filtered hold timings
+    shared_plain_wait_most: u64 = 0, // optional cap on plain_wait_most for shared rounds (s >= 2)
     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
     join_tail: bool = false, // a prompt in pieces leaves its last token for the next shared round's window (Backend.join)
     piece_runs: bool = false, // a round's pieces go to the backend in one call (Backend.pieces: one forward over them)
@@ -199,6 +201,8 @@ pub const Config = struct {
                 .copy_first = m.copy_first and !m.context_copies,
                 .floor_rates = m.floor_rates,
                 .hold_costs = m.hold_costs,
+                .sampled_hold_costs = m.sampled_hold_costs,
+                .shared_plain_wait_most = m.shared_plain_wait_most,
             },
             .draft_step_ms = m.draft_step_ms,
             .shared_drafts = m.shared_drafts,
