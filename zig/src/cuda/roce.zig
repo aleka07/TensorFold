@@ -202,6 +202,11 @@ pub const Gather = struct {
     f_rsag_f32_bf16: Function,
     f_ar_cm_nq1: Function,
     f_ar_cm_nq3: Function,
+    f_gather_wait: Function = undefined,
+    f_rs_halo_stage_tp2: Function = undefined,
+    f_rs_halo_wait_reduce_tp2: Function = undefined,
+    f_ag_xq_stage_tp2: Function = undefined,
+    f_ag_xq_wait_unpack_tp2: Function = undefined,
     rsag_enabled: bool = false,
     max_bytes: usize,
     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
@@ -249,6 +254,23 @@ pub const Gather = struct {
         eps: f32,
     };
     pub const conv_mix_smem_bytes: u32 = 77616;
+
+    /// Arguments for TP=2 Half-BW MoE input AG(Xq + Xsc + pick + wts) in global row order.
+    /// Layout matches `RoceAgXqTp2Args` in `zig/kernels/cuda/roce_gather.cu` byte-for-byte.
+    pub const AgXqTp2Args = extern struct {
+        xq_in: u64,
+        xsc_in: u64,
+        pick_in: u64,
+        wts_in: u64,
+        xq_out: u64,
+        xsc_out: u64,
+        pick_out: u64,
+        wts_out: u64,
+        row_packs: i32,
+        m_sub_sp: i32,
+        sl_start: i32,
+        n_total: i32,
+    };
 
     pub const TopoReport = struct {
         ring: bool = false,
@@ -399,6 +421,11 @@ pub const Gather = struct {
         try g.f_ar_cm_nq1.allowDynamicShared(conv_mix_smem_bytes);
         g.f_ar_cm_nq3 = try g.module.function("roce_ar_conv_mix_c4608_nq3");
         try g.f_ar_cm_nq3.allowDynamicShared(conv_mix_smem_bytes);
+        g.f_gather_wait = try g.module.function("roce_gather_wait");
+        g.f_rs_halo_stage_tp2 = try g.module.function("roce_rs_bf16_halo_stage_tp2");
+        g.f_rs_halo_wait_reduce_tp2 = try g.module.function("roce_rs_bf16_halo_wait_reduce_tp2");
+        g.f_ag_xq_stage_tp2 = try g.module.function("roce_ag_xq_stage_tp2");
+        g.f_ag_xq_wait_unpack_tp2 = try g.module.function("roce_ag_xq_wait_unpack_tp2");
         errdefer g.closeHcas();
         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
     }
@@ -1653,6 +1680,142 @@ pub const Gather = struct {
     /// Every rank's ``bytes`` from ``send`` into ``recv`` in rank order (as ncclAllGather); misaligned is an error.
     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
         return g.launchOp(g.f, stream, send, recv, bytes, g.layout.flags, gridFor(bytes));
+    }
+
+    /// Background-stream (Side.hi) RoCE all-gather capped at `max_async_blocks` CTAs so main-stream compute keeps SMs.
+    pub fn gatherLowCta(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+        if (!g.fits(bytes)) return error.Misaligned;
+        return g.launchOp(g.f, stream, send, recv, bytes, g.layout.flags, gridForAsync(bytes));
+    }
+
+    /// Split-phase RoCE all-gather Phase 1 (main stream): stages ``bytes`` and rings stock doorbell, returning immediately.
+    pub fn gatherStage(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, bytes: usize) !void {
+        if (!g.fits(bytes)) return error.Misaligned;
+        return g.launchOp(g.f_ar_bf16_stage, stream, send, send, bytes, g.layout.flags, gridFor(bytes));
+    }
+
+    /// Split-phase RoCE all-gather Phase 2 (Side.hi or main stream): waits RDMA flags, gathers shards in rank order, advances K_EPOCH.
+    pub fn gatherWait(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize, low_cta: bool) !void {
+        if (!g.fits(bytes)) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(bytes) else gridFor(bytes);
+        return g.launchOp(g.f_gather_wait, stream, send, recv, bytes, g.layout.flags, gc);
+    }
+
+    /// Byte size of one rank's packed TP=2 Half-BW AG(Xq + Xsc + pick + wts) shard for `m_sub_sp` SP rows.
+    pub fn agXqTp2ShardBytes(row_packs: usize, m_sub_sp: usize) usize {
+        const xq_packs = m_sub_sp * row_packs;
+        const xsc_pad_packs = (m_sub_sp + 15) >> 4;
+        return (xq_packs + xsc_pad_packs + 4 * m_sub_sp) * 16;
+    }
+
+    /// TP=2 Split-phase RS-only with 0-RTT causal overlap halo — Phase 1 (stage peer half + halo, ring stock doorbell).
+    pub fn rsBf16HaloStageTp2(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, row_packs: usize, q_rows: usize, halo_rows: usize) !void {
+        if (g.world != 2 or in % 16 != 0 or q_rows < halo_rows or row_packs == 0) return error.Misaligned;
+        const bytes = (q_rows + halo_rows) * row_packs * 16;
+        if (bytes == 0 or bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(q_rows)));
+        a.add(@as(i32, @intCast(halo_rows)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_halo_stage_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// TP=2 Split-phase RS-only with 0-RTT causal overlap halo — Phase 2 (wait + reduce into out[:, col0_packs..) + advance K_EPOCH).
+    pub fn rsBf16HaloWaitReduceTp2(
+        g: *Gather,
+        stream: abi.Stream,
+        in: abi.DevicePtr,
+        out: abi.DevicePtr,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        row_packs: usize,
+        q_rows: usize,
+        halo_rows: usize,
+        low_cta: bool,
+    ) !void {
+        if (g.world != 2 or in % 16 != 0 or out % 16 != 0 or q_rows < halo_rows or row_packs == 0 or col0_packs + row_packs > out_row_stride_packs) return error.Misaligned;
+        const bytes = (q_rows + halo_rows) * row_packs * 16;
+        if (bytes == 0 or bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(bytes) else gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(i32, @intCast(out_row_stride_packs)));
+        a.add(@as(i32, @intCast(col0_packs)));
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(q_rows)));
+        a.add(@as(i32, @intCast(halo_rows)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.flags);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, @intCast(g.plan.stripes)));
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_halo_wait_reduce_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// TP=2 Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) — Phase 1 (stage + stock doorbell).
+    pub fn agXqStageTp2(g: *Gather, stream: abi.Stream, args: AgXqTp2Args) !void {
+        comptime std.debug.assert(@sizeOf(AgXqTp2Args) == 80);
+        if (g.world != 2 or args.row_packs <= 0 or args.m_sub_sp <= 0) return error.Misaligned;
+        if (args.xq_in % 16 != 0 or args.pick_in % 16 != 0 or args.wts_in % 16 != 0) return error.Misaligned;
+        const bytes = agXqTp2ShardBytes(@intCast(args.row_packs), @intCast(args.m_sub_sp));
+        if (bytes == 0 or bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(args);
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_ag_xq_stage_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// TP=2 Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) — Phase 2 (wait + unpack to global row order + advance K_EPOCH).
+    pub fn agXqWaitUnpackTp2(g: *Gather, stream: abi.Stream, args: AgXqTp2Args, low_cta: bool) !void {
+        comptime std.debug.assert(@sizeOf(AgXqTp2Args) == 80);
+        if (g.world != 2 or args.row_packs <= 0 or args.m_sub_sp <= 0) return error.Misaligned;
+        if (args.xq_in % 16 != 0 or args.pick_in % 16 != 0 or args.wts_in % 16 != 0 or
+            args.xq_out % 16 != 0 or args.pick_out % 16 != 0 or args.wts_out % 16 != 0) return error.Misaligned;
+        const bytes = agXqTp2ShardBytes(@intCast(args.row_packs), @intCast(args.m_sub_sp));
+        if (bytes == 0 or bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(bytes) else gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(args);
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.flags);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, @intCast(g.plan.stripes)));
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_ag_xq_wait_unpack_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
     }
 
     /// One-round BF16 all-reduce of ``bytes`` (16B-aligned) from ``in`` into ``out`` (may alias ``in``).

@@ -180,3 +180,121 @@ test "forward: layoutFull aligns async_conv to 16 bytes for int4 LDG.E.128 even 
     const l_noasync = fw.layoutFull(2562, 1, nt_odd, 0, 0, 0);
     try std.testing.expectEqual(l_noasync.async_segs[1], l_noasync.end);
 }
+
+test "forward: canSpPrefill enforces strict fail-closed TP=2 EXL3 RoCE gate and leaves TF_ROCE=0 untouched" {
+    const gpa = std.testing.allocator;
+    var w: weights.Weights = .{ .gpa = gpa, .d = undefined, .config = try cfg.parse(gpa, @embedFile("fixtures/config.json")), .share = undefined };
+    w.share = try shard.Share.of(&w.config, 201088, 0, 2);
+    var ex_layer: weights.Layer = undefined;
+    ex_layer.experts = .{ .exl3 = .{
+        .layer = .{
+            .gate = 0,
+            .up = 0,
+            .down = 0,
+            .gate_k2 = 0,
+            .up_k2 = 0,
+            .down_k2 = 0,
+            .suh_g = 0,
+            .suh_u = 0,
+            .svh_g = 0,
+            .svh_u = 0,
+            .suh_d = 0,
+            .svh_d = 0,
+            .experts = 384,
+            .dims = 4608,
+            .width = 1152,
+            .codebook = .mcg,
+            .shared_gu_in = true,
+            .uniform_k2_gu = 4,
+            .uniform_k2_d = 6,
+        },
+        .bits = .{ .lo = 4, .hi = 6 },
+    } };
+    w.layers = (&ex_layer)[0..1];
+
+    var fast: cuda.roce.Gather = undefined;
+    fast.world = 2;
+    fast.rank = 0;
+    fast.max_bytes = 2048 * 4608 * 4; // 36 MiB (TP=2 Engine.roceBytes)
+    fast.rsag_enabled = false;
+    fast.ring = null;
+
+    var grp: cuda.tp_group.Group = .{ .lib = undefined, .comm = null, .rank = 0, .world = 2, .fast = &fast };
+
+    var mods: fw.Modules = undefined;
+    mods.ops.roce_ar_bf16 = true;
+    mods.ops.pre_on = true;
+    mods.ops.router_gemm = true;
+    mods.ops.mix_rows_pre_v_off = .{ undefined, undefined };
+    mods.side.hi = .{ .d = undefined, .handle = null };
+    mods.bf16_gemm = @as(@TypeOf(mods.bf16_gemm.?), undefined);
+    var fast_ex: @TypeOf(mods.experts.fast.?) = undefined;
+    fast_ex.wide = null;
+    fast_ex.rot_rows = @as(@TypeOf(fast_ex.rot_rows.?), undefined);
+    mods.experts.fast = fast_ex;
+    mods.experts.mxfp8 = @as(@TypeOf(mods.experts.mxfp8.?), undefined);
+
+    var bufs: fw.Buffers = .{ .gpa = gpa, .ids = .{ .d = undefined, .ptr = 0, .len = 0 }, .logits = .{ .d = undefined, .ptr = 0, .len = 0 } };
+    bufs.async_roce_on = true;
+    bufs.sp_prefill_on = true;
+    bufs.expert_rows = 8192;
+    bufs.parts.slots = 2048 * 24 * 64;
+    bufs.pre = @as(@TypeOf(bufs.pre.?), undefined);
+
+    var f: fw.Forward = .{
+        .d = undefined,
+        .m = &mods,
+        .w = &w,
+        .b = &bufs,
+        .shape = .{ .rows = 8192, .context = 524288, .heads = 24, .kv = 4 },
+        .stream = .{ .d = undefined, .handle = null },
+        .exchange = .{ .nccl = .{ .lib = undefined, .comm = null, .group = &grp, .ordered = true } },
+    };
+
+    const p8192: fw.Plan = .{ .n = 8192, .ni = 1, .nt = 1, .last = 8191, .stride = 16, .async_slices = 4 };
+    const p4096: fw.Plan = .{ .n = 4096, .ni = 1, .nt = 1, .last = 4095, .stride = 16, .async_slices = 2 };
+    const p3072: fw.Plan = .{ .n = 3072, .ni = 1, .nt = 1, .last = 3071, .stride = 16, .async_slices = 2 };
+    const p2054: fw.Plan = .{ .n = 2054, .ni = 1, .nt = 1, .last = 2053, .stride = 16, .async_slices = 2 };
+    try std.testing.expect(f.canSpPrefill(p8192));
+    try std.testing.expect(f.canSpPrefill(p4096));
+    try std.testing.expect(f.canSpPrefill(p3072));
+    try std.testing.expect(f.canSpPrefill(p2054));
+
+    // Reject odd n, tiny tail (< 6), single-slice (<= 2048), multi-item, decode, exact, hist, decode_items, TF_ROCE=0, world!=2, flag=0, ModelOpt.
+    const p_odd: fw.Plan = .{ .n = 4097, .ni = 1, .nt = 1, .last = 4096, .stride = 16, .async_slices = 3 };
+    const p_tiny: fw.Plan = .{ .n = 2052, .ni = 1, .nt = 1, .last = 2051, .stride = 16, .async_slices = 2 };
+    const p_1024: fw.Plan = .{ .n = 1024, .ni = 1, .nt = 1, .last = 1023, .stride = 16, .async_slices = 1 };
+    const p_ni2: fw.Plan = .{ .n = 8192, .ni = 2, .nt = 1, .last = 8191, .stride = 16, .async_slices = 4 };
+    try std.testing.expect(!f.canSpPrefill(p_odd));
+    try std.testing.expect(!f.canSpPrefill(p_tiny));
+    try std.testing.expect(!f.canSpPrefill(p_1024));
+    try std.testing.expect(!f.canSpPrefill(p_ni2));
+
+    f.decode = true;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    f.decode = false;
+    f.exact_mode = true;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    f.exact_mode = false;
+    f.decode_items = 1;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    f.decode_items = 0;
+    f.hist = .{ .base = 0, .rows = 8, .kvw = 512, .hidden = 4608 };
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    f.hist = null;
+
+    grp.fast = null; // TF_ROCE=0
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    grp.fast = &fast;
+
+    bufs.sp_prefill_on = false;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    bufs.sp_prefill_on = true;
+
+    w.share.world = 4;
+    try std.testing.expect(!f.canSpPrefill(p8192));
+    w.share.world = 2;
+
+    ex_layer.experts = .{ .modelopt = undefined };
+    try std.testing.expect(!f.canSpPrefill(p8192));
+}

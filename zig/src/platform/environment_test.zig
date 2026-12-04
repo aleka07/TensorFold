@@ -150,6 +150,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_PREEXP_SLAB", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_ASYNC_ROCE", .raw = "0", .n = 0 },
     .{ .name = "TF_INKLING2_ASYNC_ROCE", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_SP_PREFILL", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_SP_PREFILL", .raw = "1", .n = 1 },
     .{ .name = "TF_ROCE_RSAG", .raw = "0", .n = 0 },
     .{ .name = "TF_ROCE_RSAG", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_COPY_BURST", .raw = "0", .n = 0 },

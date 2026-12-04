@@ -60,6 +60,24 @@ pub const ConvArgs = extern struct {
     mode: i32,
 };
 
+/// ops.cu's ConvSpArgs, field for field: TP2/TP4 SP static-tap uint4 conv over [col0, col0 + cols) with 0-RTT +3-row halo.
+pub const ConvSpArgs = extern struct {
+    x: u64,
+    state: u64,
+    w: u64,
+    base: u64 = 0,
+    resid: u64 = 0,
+    out: u64 = 0,
+    c: i32,
+    rows: i32,
+    col0: i32 = 0,
+    cols: i32,
+    mode: i32,
+    read_state: i32 = 0,
+    write_state: i32 = 0,
+    pad: i32 = 0,
+};
+
 pub const Kernels = struct {
     mod: cuda.Module,
     rows_mod: cuda.Module,
@@ -82,6 +100,7 @@ pub const Kernels = struct {
     mix_pre: cuda.Function, // tf_ink2_mix_pre: a completed block's rr and its later mix scores (TF_INKLING2_MIX_PRE)
     mix_rows_pre_c: ?cuda.Function = null, // TF_INKLING2_MIX_PRE_C: mix_rows_pre at C = 4608, blends kept in registers
     mix_rows_pre_v: ?[2]cuda.Function = null, // TF_INKLING2_MIX_PRE_V: vectorized multi-query mix_rows_pre (nq=1,3)
+    mix_rows_pre_v_off: ?[2]cuda.Function = null, // SP prefill offset-indexed mix_rows_pre_v (nq=1,3)
     mix_rows_pre: cuda.Function, // tf_ink2_mix_rows_pre: tf_ink2_mix_rows with completed blocks' rr and scores read
     pre_on: bool, // TF_INKLING2_MIX_PRE: wide mixes take precomputed block scores (forward.zig MixPlan)
     rowdot: cuda.Function,
@@ -120,6 +139,7 @@ pub const Kernels = struct {
     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
     conv: cuda.Function,
     conv_vec8: cuda.Function, // prefill-only (rows >= 128) uint4 vectorized static-tap conv (0-ULP vs tf_ink2_conv)
+    conv_vec8_sp: cuda.Function, // SP prefill uint4 static-tap conv with 0-RTT +3-row overlap halo (0-ULP vs conv_vec8)
     softcap: cuda.Function,
     top1: cuda.Function,
     tobf: cuda.Function,
@@ -162,6 +182,7 @@ pub const Kernels = struct {
             .mix_rows_pre = try mod.function("tf_ink2_mix_rows_pre"),
             .mix_rows_pre_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_C", true)) try mod.function("tf_ink2_mix_rows_pre_c") else null,
             .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) .{ try mod.function("tf_ink2_mix_rows_pre_v1"), try mod.function("tf_ink2_mix_rows_pre_v3") } else null,
+            .mix_rows_pre_v_off = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) .{ try mod.function("tf_ink2_mix_rows_pre_v1_off"), try mod.function("tf_ink2_mix_rows_pre_v3_off") } else null,
             .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true),
             .rowdot = try mod.function("tf_ink2_rowdot"),
             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
@@ -208,6 +229,7 @@ pub const Kernels = struct {
             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
             .conv = try mod.function("tf_ink2_conv"),
             .conv_vec8 = try mod.function("tf_ink2_conv_vec8"),
+            .conv_vec8_sp = try mod.function("tf_ink2_conv_vec8_sp"),
             .softcap = try mod.function("tf_ink2_softcap"),
             .top1 = try mod.function("tf_ink2_top1"),
             .tobf = try mod.function("tf_ink2_tobf"),
@@ -301,6 +323,18 @@ pub fn mixWithExact(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64, exa
         return go(v[@intFromBool(m.nq == 3)], s, .{ .x = @intCast(m.rows) }, 576, &a);
     };
     try go(if (k.mix_rows_pre_c) |f| (if (m.c == 4608) f else k.mix_rows_pre) else k.mix_rows_pre, s, .{ .x = @intCast(m.rows) }, 512, &a);
+}
+
+/// SP prefill offset-indexed vectorized residual mix (`pre_row0` row offset into `MixPre`), C = 4608, nq in {1, 3}.
+pub fn mixWithPreOffset(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64, pre_row0: usize) !void {
+    if (m.c != 4608 or (m.nq != 1 and m.nq != 3)) return error.Inkling2MixWidth;
+    if (m.rows <= 0) return;
+    const v = k.mix_rows_pre_v_off orelse return error.Inkling2MixWidth;
+    var a: cuda.Args = .{};
+    a.add(m);
+    a.add(pre);
+    a.add(int(pre_row0));
+    try go(v[@intFromBool(m.nq == 3)], s, .{ .x = @intCast(m.rows) }, 576, &a);
 }
 
 /// The residual mix of each row and query, normed: a block a row (decode rows with a query: a cluster a row).
@@ -647,6 +681,17 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
         return go(k.conv_vec8, s, .{ .x = gx, .y = @intCast(streams), .z = gz }, 192, &a);
     }
     try goDep(k, k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
+}
+
+/// SP prefill static-tap uint4 short conv over [col0, col0 + cols) with 0-RTT +3-row overlap halo (0-ULP vs conv_vec8).
+pub fn convVec8Sp(k: *const Kernels, s: cuda.Stream, c: ConvSpArgs) !void {
+    comptime std.debug.assert(@sizeOf(ConvSpArgs) == 80);
+    if (c.rows <= 0 or c.cols <= 0 or @rem(c.c, 8) != 0 or @rem(c.col0, 8) != 0 or @rem(c.cols, 8) != 0) return error.Inkling2MixWidth;
+    var a: cuda.Args = .{};
+    a.add(c);
+    const gx: u32 = @intCast(std.math.divCeil(i32, @divExact(c.cols, 8), 192) catch unreachable);
+    const gz: u32 = @intCast(std.math.divCeil(i32, c.rows, 128) catch unreachable);
+    try go(k.conv_vec8_sp, s, .{ .x = gx, .y = 1, .z = gz }, 192, &a);
 }
 
 /// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.

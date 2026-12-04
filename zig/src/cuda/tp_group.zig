@@ -170,6 +170,58 @@ pub const Group = struct {
         return g.fast.?.allReduceConvMixC4608(s.handle, cm, nq);
     }
 
+    /// Maximum single-launch RoCE slice bytes (0 if RoCE is inactive).
+    pub fn maxRoceSliceBytes(g: *const Group) usize {
+        if (g.fast) |f| return f.maxSliceBytes();
+        return 0;
+    }
+
+    /// Background-stream (Side.hi) RoCE all-gather (low CTA count).
+    pub fn gatherRoceLowCta(g: *const Group, s: Stream, mine: u64, all: u64, bytes: usize) !void {
+        return g.fast.?.gatherLowCta(s.handle, mine, all, bytes);
+    }
+
+    /// Split-phase RoCE all-gather Phase 1 (stage + stock doorbell).
+    pub fn gatherRoceStage(g: *const Group, s: Stream, mine: u64, bytes: usize) !void {
+        return g.fast.?.gatherStage(s.handle, mine, bytes);
+    }
+
+    /// Split-phase RoCE all-gather Phase 2 (wait + gather in rank order + advance K_EPOCH).
+    pub fn gatherRoceWait(g: *const Group, s: Stream, mine: u64, all: u64, bytes: usize, low_cta: bool) !void {
+        return g.fast.?.gatherWait(s.handle, mine, all, bytes, low_cta);
+    }
+
+    /// TP=2 Split-phase RS-only with 0-RTT +3-row causal overlap halo — Phase 1 (stage).
+    pub fn rsBf16HaloStageTp2(g: *const Group, s: Stream, in: u64, row_packs: usize, q_rows: usize, halo_rows: usize) !void {
+        return g.fast.?.rsBf16HaloStageTp2(s.handle, in, row_packs, q_rows, halo_rows);
+    }
+
+    /// TP=2 Split-phase RS-only with 0-RTT +3-row causal overlap halo — Phase 2 (wait + reduce + advance K_EPOCH).
+    pub fn rsBf16HaloWaitReduceTp2(
+        g: *const Group,
+        s: Stream,
+        in: u64,
+        out: u64,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        row_packs: usize,
+        q_rows: usize,
+        halo_rows: usize,
+        low_cta: bool,
+    ) !void {
+        return g.fast.?.rsBf16HaloWaitReduceTp2(s.handle, in, out, out_row_stride_packs, col0_packs, row_packs, q_rows, halo_rows, low_cta);
+    }
+
+    /// TP=2 Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) — Phase 1 (stage).
+    pub fn agXqStageTp2(g: *const Group, s: Stream, args: roce.Gather.AgXqTp2Args) !void {
+        return g.fast.?.agXqStageTp2(s.handle, args);
+    }
+
+    /// TP=2 Split-phase Half-BW MoE input AG(Xq + Xsc + pick + wts) — Phase 2 (wait + unpack + advance K_EPOCH).
+    pub fn agXqWaitUnpackTp2(g: *const Group, s: Stream, args: roce.Gather.AgXqTp2Args, low_cta: bool) !void {
+        return g.fast.?.agXqWaitUnpackTp2(s.handle, args, low_cta);
+    }
+
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
     fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
         if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;
