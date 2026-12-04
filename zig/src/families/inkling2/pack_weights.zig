@@ -430,8 +430,15 @@ const Loader = struct {
     }
 };
 
+fn beginLayerPrefetch(ck: *const core.Checkpoint, i: usize, count: usize) !core.checkpoint_read_ahead.Scope {
+    if (count == 0) return .{};
+    var buf: [160]u8 = undefined;
+    return core.checkpoint_read_ahead.checkpoint(ck, try std.fmt.bufPrint(&buf, prefix ++ "layers.{d}.", .{i}), count);
+}
+
 /// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
+    const readers = try core.checkpoint_read_ahead.readers();
     const book: ?exl3.Codebook = blk: {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
@@ -470,13 +477,24 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
     const u = w.units();
     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
     errdefer w.deinit();
+    var prefetch_hold = core.checkpoint.cache.Load.begin(io, readers > 0);
+    defer prefetch_hold.deinit();
     var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
     w.layers = try gpa.alloc(Layer, c.layers);
+    var ahead: u64 = 0;
+    var cur: core.checkpoint_read_ahead.Scope = if (w.layers.len > 0) try beginLayerPrefetch(&ck, 0, readers) else .{};
+    defer cur.deinit();
     for (w.layers, 0..) |*l, i| {
+        ahead += try cur.check();
+        cur.deinit();
+        var next: core.checkpoint_read_ahead.Scope = if (i + 1 < w.layers.len) try beginLayerPrefetch(&ck, i + 1, readers) else .{};
+        errdefer next.deinit();
         l.* = try L.layer(@intCast(i));
         if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
         ck.release(); // the pages read so far, before they crowd the device's allocations
+        cur = next;
     }
+    if (readers > 0) std.log.info("inkling2: {d} readers read {d:.1} GiB ahead of the loader", .{ readers, @as(f64, @floatFromInt(ahead)) / (1 << 30) });
     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
     w.embed_norm = try L.vector("embed_norm.weight", .{}, .bf16, c.hidden);
     w.norm = try L.vector("norm.weight", .{}, .bf16, c.hidden);
@@ -490,5 +508,15 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
         w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
     }
     try stream.synchronize();
+    prefetch_hold.finish();
     return w;
+}
+
+test "pack_weights: beginLayerPrefetch returns empty scope at count 0 and TF_LOAD_PREFETCH defaults to 16" {
+    var s0 = try beginLayerPrefetch(undefined, 0, 0);
+    defer s0.deinit();
+    try std.testing.expectEqual(@as(u64, 0), try s0.check());
+    try std.testing.expectEqual(@as(usize, 16), try core.checkpoint_read_ahead.readerCount(null));
+    try std.testing.expectEqual(@as(usize, 0), try core.checkpoint_read_ahead.readerCount("0"));
+    try std.testing.expectEqual(@as(usize, 8), try core.checkpoint_read_ahead.readerCount("8"));
 }

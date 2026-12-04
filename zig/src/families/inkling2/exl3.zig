@@ -92,6 +92,7 @@ pub fn cut(gpa: std.mem.Allocator, g: Group, n: usize, k: usize, c: Cut, out: *s
         },
         .cols => |s| {
             if (s.lo % 128 != 0 or s.len() % 128 != 0 or s.hi > n or s.len() == 0) return error.BadSplit;
+            try out.ensureUnusedCapacity(gpa, (k / 16) * (s.len() / 16) * tb);
             for (0..k / 16) |kt| try out.appendSlice(gpa, tr[(kt * nt + s.lo / 16) * tb ..][0 .. s.len() / 16 * tb]);
             try suh.appendSlice(gpa, g.suh.bytes);
             try svh.appendSlice(gpa, g.svh.bytes[2 * s.lo .. 2 * s.hi]);
@@ -161,8 +162,10 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
         defer tr.deinit(gpa);
         var su: std.ArrayList(u8) = .empty;
         defer su.deinit(gpa);
+        try su.ensureTotalCapacity(gpa, count * (if (down) span.len() else k) * 2);
         var sv: std.ArrayList(u8) = .empty;
         defer sv.deinit(gpa);
+        try sv.ensureTotalCapacity(gpa, count * (if (down) n else span.len()) * 2);
         const at = try gpa.alloc(usize, count);
         defer gpa.free(at);
         const widths = try gpa.alloc(i32, count);
@@ -175,6 +178,7 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
                 return error.UnsupportedExl3;
             };
             book = g.codebook;
+            if (e == 0) try tr.ensureTotalCapacity(gpa, count * (d / 16) * (span.len() / 16) * g.tile());
             at[e] = tr.items.len;
             widths[e] = @intCast(g.halves);
             if (e == 0) uniform[m] = g.halves else if (uniform[m] != g.halves) uniform[m] = 0;
@@ -199,7 +203,6 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
         k2[m] = try sink.put(sink.ctx, std.mem.sliceAsBytes(widths));
         suh[m] = try sink.put(sink.ctx, su.items);
         svh[m] = try sink.put(sink.ctx, sv.items);
-        ck.release();
     }
     return .{ .bits = bits, .layer = .{
         .gate = ptrs[0],
