@@ -209,11 +209,15 @@ struct CappedArgs {
     float gate_cap, up_cap;
 };
 
-extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
+template <bool PARITY>
+__device__ __forceinline__ void gateup_capped_body(const CappedArgs& c, int parity_mode) {
     const GateUpArgs& a = c.g;
     const int p = blockIdx.x, blk = blockIdx.y;
     const int e = a.pick[p];
     if (e < 0 || e >= a.experts) return;
+    if constexpr (PARITY) {
+        if (blk * 128 >= parity_width(a.n, e, parity_mode)) return;
+    }
     const int lane = threadIdx.x;
     const int n = blk * 128 + 4 * lane;
     float gv[4], uv[4];
@@ -229,6 +233,14 @@ extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
         v[j] = __fmul_rn(act, __half2float(a.suh_d[(size_t)e * a.n + n + j]));
     }
     gateup_store(a, p, n, lane, v);
+}
+
+extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
+    gateup_capped_body<false>(c, 0);
+}
+
+extern "C" __global__ void tf_exl3_gateup_capped_parity(const CappedArgs c, int parity_mode) {
+    gateup_capped_body<true>(c, parity_mode);
 }
 
 // Program (member row, 128-block of the width): down epilogue and combine in one launch, the same bits as the two.
@@ -363,7 +375,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const 
 template <int K2>
 __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip) {
+        float* __restrict__ y, int K, int D, int skip, int parity_mode = 0) {
 
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
     __shared__ int rows_sh[TPM];
@@ -375,8 +387,9 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
     if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int e_K = parity_width(K, e, parity_mode);
     float acc[TMT][TNB][4];
-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K);
     float* Ed = reinterpret_cast<float*>(smem_raw);
     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
         if (hf) __syncthreads();
@@ -421,27 +434,27 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
 // mcg decode rows, 64 columns by 16 members: tf_exl3_grouped_1's sums (the same z), 3-bit tiles through a cp.async ring.
 // Inkling 2's decode graphs launch it dependent (TF_INKLING2_PDL): the item plan, the rotated inputs and z only after
 // tf_pdl::enter() (GroupedArgs' pointers carry no __restrict__, so their loads stay coherent and below the wait).
-extern "C" __global__ void tf_exl3_grouped_dec_1(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void tf_exl3_grouped_dec_1(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+    tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z, parity_mode);
 }
 
 // tf_exl3_grouped_dec_1 with the grid's x and y swapped (TF_INKLING2_EXL3_DEC_SWAP): x the 64-column block, y the item,
 // so CTAs dispatched one after another read adjacent column strips of one expert. Each CTA's work and z are the same.
-extern "C" __global__ void tf_exl3_grouped_dec_1t(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void tf_exl3_grouped_dec_1t(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+    tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.y, blockIdx.x, blockIdx.z, parity_mode);
 }
 
 // Shared-input gate/up decode: reads x0[r / slots] for both gate and up (16x less rot_in traffic).
-extern "C" __global__ void tf_exl3_grouped_dec_1_si(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void tf_exl3_grouped_dec_1_si(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, parity_mode);
 }
 
-extern "C" __global__ void tf_exl3_grouped_dec_1t_si(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void tf_exl3_grouped_dec_1t_si(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, parity_mode);
 }
 
 // Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
@@ -449,14 +462,15 @@ template <int K2>
 __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
-        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap,
+        int parity_mode) {
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     if (items[3 * item] == skip) return;
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
     __shared__ int rows_sh[TPM];
-    if (xdiv > 1) tgateup<TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
-    else tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
+    if (xdiv > 1) tgateup<TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap, parity_mode);
+    else tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap, parity_mode);
 }
 
 #define TF_EXL3_PROMPT_GU_CAPPED(K2_)                                                                                              \
@@ -464,9 +478,9 @@ __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, co
             const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
             const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
             const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
-            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
+            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap, int parity_mode) {          \
         prompt_gu_capped<K2_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip,  \
-                              gate_cap, up_cap);                                                                                   \
+                              gate_cap, up_cap, parity_mode);                                                                      \
     }
 TF_EXL3_PROMPT_GU_CAPPED(4)
 TF_EXL3_PROMPT_GU_CAPPED(6)
@@ -479,6 +493,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k4(cons
         float* __restrict__ y, int K, int D, int skip) {
     prompt_down<4>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
 }
+
+// Parity-aware prompt down wrappers (Inkling 2 TP4 parity balancing; GLM's 10-arg tf_exl3_prompt_down* stay untouched).
+#define TF_EXL3_PROMPT_DOWN_PARITY(K2_)                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_parity_k##K2_(const half* __restrict__ Xd,            \
+            const uint64_t* __restrict__ Td, const int* __restrict__ items, const int* __restrict__ counts,                        \
+            const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip,        \
+            int parity_mode) {                                                                                                     \
+        prompt_down<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, parity_mode);                                       \
+    }
+TF_EXL3_PROMPT_DOWN_PARITY(4)
+TF_EXL3_PROMPT_DOWN_PARITY(6)
+TF_EXL3_PROMPT_DOWN_PARITY(8)
+#undef TF_EXL3_PROMPT_DOWN_PARITY
 
 // Block (row, 128-block of the width): out[row] = sum over slots of wts * y[row * slots + slot], tf_exl3_down_combine's order.
 extern "C" __global__ void tf_exl3_slots_combine(const float* __restrict__ y, const float* __restrict__ wts, float* __restrict__ out,
@@ -505,21 +532,21 @@ template <int K2>
 __device__ __forceinline__ void gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K,
-        int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
+        int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap, int parity_mode) {
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     if (items[3 * item] == skip) return;
     extern __shared__ __align__(16) unsigned char smem_dyn[];
     __shared__ int rows_sh[TPM];
-    if (xdiv > 1) tgateup<TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_dyn, rows_sh, gate_cap, up_cap);
-    else tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_dyn, rows_sh, gate_cap, up_cap);
+    if (xdiv > 1) tgateup<TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_dyn, rows_sh, gate_cap, up_cap, parity_mode);
+    else tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_dyn, rows_sh, gate_cap, up_cap, parity_mode);
 }
 
 // tf_exl3_prompt_down's body on 128-member items.
 template <int K2>
 __device__ __forceinline__ void down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, const int* __restrict__ items,
         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K,
-        int D, int skip) {
+        int D, int skip, int parity_mode) {
     extern __shared__ __align__(16) unsigned char smem_dyn[];
     __shared__ int rows_sh[TPM];
     const int cb = blockIdx.x, item = blockIdx.y;
@@ -530,8 +557,9 @@ __device__ __forceinline__ void down(const half* __restrict__ Xd, const uint64_t
     if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int e_K = parity_width(K, e, parity_mode);
     float acc[TMT][TNB][4];
-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_dyn), acc);
+    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_dyn), acc, e_K);
     float* Ed = reinterpret_cast<float*>(smem_dyn);
     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
         if (hf) __syncthreads();
@@ -565,14 +593,15 @@ extern "C" __device__ int tf_exl3_prompt128_smem[3] = {tf_exl3_prompt128::tsmem_
             const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
             const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
             const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
-            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
+            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap, int parity_mode) {          \
         tf_exl3_prompt128::gu_capped<K2_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit,     \
-                                          act_mode, skip, gate_cap, up_cap);                                                       \
+                                          act_mode, skip, gate_cap, up_cap, parity_mode);                                          \
     }                                                                                                                              \
     extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3_prompt128_down_k##K2_(const half* __restrict__ Xd,                \
             const uint64_t* __restrict__ Td, const int* __restrict__ items, const int* __restrict__ counts,                        \
-            const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {      \
-        tf_exl3_prompt128::down<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);                                        \
+            const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip,        \
+            int parity_mode) {                                                                                                     \
+        tf_exl3_prompt128::down<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, parity_mode);                           \
     }
 TF_EXL3_PROMPT128(4)
 TF_EXL3_PROMPT128(6)
@@ -677,7 +706,7 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float*
 template <int K2, bool NB = false>
 __device__ __forceinline__ void prompt_down_fuse(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip, const DownFuse f) {
+        float* __restrict__ y, int K, int D, int skip, const DownFuse f, int parity_mode) {
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
     __shared__ int rows_sh[TPM];
     const int per = f.band * f.items, at = (int)blockIdx.x % per;
@@ -689,16 +718,17 @@ __device__ __forceinline__ void prompt_down_fuse(const half* __restrict__ Xd, co
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (e != skip) {
+        const int e_K = parity_width(K, e, parity_mode);
         float acc[TMT][TNB][4];
         if constexpr (NB) {
             switch ((cnt + 15) >> 4) {
-                case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
-                case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
-                case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
-                default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
+                case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
+                case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
+                case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
+                default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
             }
         } else {
-            tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+            tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K);
         }
         float* Ed = reinterpret_cast<float*>(smem_raw);
         for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
@@ -727,8 +757,8 @@ __device__ __forceinline__ void prompt_down_fuse(const half* __restrict__ Xd, co
 #define TF_EXL3_PROMPT_DOWN_FUSE(NAME_, K2_)                                                                                       \
     extern "C" __global__ void __launch_bounds__(256, 2) NAME_(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,      \
             const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
-            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const DownFuse f) {                    \
-        prompt_down_fuse<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, f);                                            \
+            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const DownFuse f, int parity_mode) {    \
+        prompt_down_fuse<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, f, parity_mode);                               \
     }
 TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_k4_fuse, 4)
 TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_k6_fuse, 6)
@@ -742,7 +772,8 @@ template <int K2>
 __device__ __forceinline__ void prompt_gu_capped_nb(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
-        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap,
+        int parity_mode) {
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     if (items[3 * item] == skip) return;
@@ -751,7 +782,7 @@ __device__ __forceinline__ void prompt_gu_capped_nb(const half* __restrict__ Xg,
     const int nb = (items[3 * item + 2] + 15) >> 4;
     if (xdiv > 1) {
         switch (nb) {
-#define TF_NB_CASE(B_) case B_: tgateup<TPM, K2, true, B_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
+#define TF_NB_CASE(B_) case B_: tgateup<TPM, K2, true, B_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap, parity_mode); break;
             TF_NB_CASE(1)
             TF_NB_CASE(2)
             TF_NB_CASE(3)
@@ -759,7 +790,7 @@ __device__ __forceinline__ void prompt_gu_capped_nb(const half* __restrict__ Xg,
 #undef TF_NB_CASE
         }
     } else {
-        tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
+        tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap, parity_mode);
     }
 }
 #define TF_EXL3_PROMPT_GU_NB(K2_)                                                                                                  \
@@ -767,9 +798,9 @@ __device__ __forceinline__ void prompt_gu_capped_nb(const half* __restrict__ Xg,
             const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
             const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
             const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
-            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
+            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap, int parity_mode) {          \
         prompt_gu_capped_nb<K2_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode,    \
-                                 skip, gate_cap, up_cap);                                                                          \
+                                 skip, gate_cap, up_cap, parity_mode);                                                             \
     }
 TF_EXL3_PROMPT_GU_NB(4)
 TF_EXL3_PROMPT_GU_NB(6)
@@ -779,7 +810,7 @@ TF_EXL3_PROMPT_GU_NB(6)
 template <int K2>
 __device__ __forceinline__ void prompt_down_nb(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip) {
+        float* __restrict__ y, int K, int D, int skip, int parity_mode) {
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
     __shared__ int rows_sh[TPM];
     const int cb = blockIdx.x, item = blockIdx.y;
@@ -790,12 +821,13 @@ __device__ __forceinline__ void prompt_down_nb(const half* __restrict__ Xd, cons
     if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int e_K = parity_width(K, e, parity_mode);
     float acc[TMT][TNB][4];
     switch ((cnt + 15) >> 4) {
-        case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
-        case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
-        case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
-        default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
+        case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
+        case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
+        case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
+        default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc, e_K); break;
     }
     float* Ed = reinterpret_cast<float*>(smem_raw);
     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
@@ -821,8 +853,8 @@ __device__ __forceinline__ void prompt_down_nb(const half* __restrict__ Xd, cons
 #define TF_EXL3_PROMPT_DOWN_NB(NAME_, K2_)                                                                                         \
     extern "C" __global__ void __launch_bounds__(256, 2) NAME_(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,      \
             const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
-            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {                                       \
-        prompt_down_nb<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);                                                 \
+            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, int parity_mode) {                      \
+        prompt_down_nb<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, parity_mode);                                    \
     }
 TF_EXL3_PROMPT_DOWN_NB(tf_exl3_prompt_down_nb_k4, 4)
 TF_EXL3_PROMPT_DOWN_NB(tf_exl3_prompt_down_nb_k6, 6)
@@ -831,8 +863,8 @@ TF_EXL3_PROMPT_DOWN_NB(tf_exl3_prompt_down_nb, 8)
 #define TF_EXL3_PROMPT_DOWN_FUSE_NB(NAME_, K2_)                                                                                    \
     extern "C" __global__ void __launch_bounds__(256, 2) NAME_(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,      \
             const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
-            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const DownFuse f) {                    \
-        prompt_down_fuse<K2_, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, f);                                      \
+            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const DownFuse f, int parity_mode) {    \
+        prompt_down_fuse<K2_, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, f, parity_mode);                         \
     }
 TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_k4_fuse_nb, 4)
 TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_k6_fuse_nb, 6)
@@ -929,22 +961,27 @@ extern "C" __global__ void tf_exl3_down_combine_nd_bf16(const DownArgs a) {
     *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(a.out) + (size_t)r * a.d + n) = packed;
 }
 
+// Parity-aware fallback for core mcg 128-col grouped kernel (when TF_INKLING2_EXL3_FAST=0 or TAIL_CORE!=0).
+extern "C" __global__ void tf_exl3_grouped_1_parity(tf_exl3::GroupedArgs a, int parity_mode) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 1, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, parity_mode);
+}
+
 // Unified 8-warp ring-only mcg decode gate/up (k2 in {4, 6, 8}, SHARED_IN, sk=1, 0-ULP vs stock W=4 g_sk=2).
-extern "C" __global__ void tf_exl3_grouped_dec_w8_1_si(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void tf_exl3_grouped_dec_w8_1_si(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true, 1>(a, blockIdx.x, blockIdx.y, blockIdx.z, parity_mode);
 }
 
 // Identical body and accumulation order (0-ULP guaranteed) with 4 CTAs/SM (<=64 regs, 192 CTAs/wave on 48-SM GB10)
 // to eliminate the 16-CTA tail wave at TP4 width=640 for r <= 2 (160 CTAs -> 1 wave instead of 144 + 16).
-extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_grouped_dec_w8_1_si_4cta(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_grouped_dec_w8_1_si_4cta(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true, 1>(a, blockIdx.x, blockIdx.y, blockIdx.z, parity_mode);
 }
 
 // Swapped 4-warp ring-only mcg decode down (k2 in {4, 6, 8}, grid x=col_block y=item, 0-ULP vs grouped_1 & dec_1).
-extern "C" __global__ void tf_exl3_grouped_dec_dn_1t(tf_exl3::GroupedArgs a) {
+extern "C" __global__ void tf_exl3_grouped_dec_dn_1t(tf_exl3::GroupedArgs a, int parity_mode) {
     tf_pdl::enter();
-    tf_exl3::dec_body_ring<1, 4, 4, 3, 1, false, false>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+    tf_exl3::dec_body_ring<1, 4, 4, 3, 1, false, false, 2>(a, blockIdx.y, blockIdx.x, blockIdx.z, parity_mode);
 }
 }  // namespace tf_exl3

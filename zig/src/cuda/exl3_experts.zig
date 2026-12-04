@@ -45,11 +45,14 @@ pub const Layer = struct {
     act_mode: i32 = 0,
     alpha: f32 = 0, // SwiGLU-OAI's sigmoid scale (act_mode 2)
     caps: [2]f32 = .{ 0, 0 }, // the gate and up softcaps (act_mode 3, Inkling 2)
+    /// Intra-layer TP4 EXL3 parity mode (Wave 5 W5-1): 0 = uniform width (legacy/TP1/TP2/mul1),
+    /// 1 = odd experts are (width - 128) [Ranks 0/1], 2 = even experts are (width - 128) [Ranks 2/3].
+    parity_mode: i32 = 0,
 };
 
 /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
 /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
-pub const Proj = struct { f: Function, cols: usize, threads: u32 = 128, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
+pub const Proj = struct { f: Function, cols: usize, threads: u32 = 128, pdl: bool = false, swap: bool = false, takes_parity: bool = false }; // swap: grid x the column block, y the item
 
 /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
 pub const Items = struct {
@@ -156,6 +159,8 @@ pub const Experts = struct {
     down_combine: Function,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
     capped: Function = undefined, // the gate/up epilogue for act_mode 3
+    grouped_1_parity: Function = undefined, // parity-aware fallback for core mcg 128-col grouped kernel
+    capped_parity: Function = undefined, // parity-aware gate/up epilogue for act_mode 3
     prompt: prompt.Kernels = undefined,
     plan_rotate: Function = undefined,
     plan_finish: Function = undefined,
@@ -187,6 +192,8 @@ pub const Experts = struct {
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.wide = try e.mod.function("tf_exl3_grouped_wide_2");
         e.capped = try e.mod.function("tf_exl3_gateup_capped");
+        e.grouped_1_parity = try e.mod.function("tf_exl3_grouped_1_parity");
+        e.capped_parity = try e.mod.function("tf_exl3_gateup_capped_parity");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
         return e;
     }
@@ -215,9 +222,13 @@ pub const Experts = struct {
         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
         // SwiGLU-OAI: Grouped only
         if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
+        if (l.parity_mode != 0) {
+            if ((l.parity_mode != 1 and l.parity_mode != 2) or l.codebook != .mcg or l.act_mode != 3 or l.gu_stride != 0 or w < 256 or w % 128 != 0) return error.BadExperts;
+        }
         const g_sk_plan = try plan(d, w, true);
         const g_sk = if (it) |i| (if (i.g_sk_override) |o| @min(o, g_sk_plan) else g_sk_plan) else g_sk_plan;
         const d_sk = try plan(w, d, false);
+        if (l.parity_mode != 0 and d_sk != 1) return error.BadExperts;
         const p = rows * slots;
         const maxu = @min(p, l.experts);
         const mt = (rows + 15) / 16;
@@ -238,9 +249,15 @@ pub const Experts = struct {
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
-        const base: Proj = if (wide) .{ .f = e.wide, .cols = 64 } else .{ .f = e.grouped[@backingInt(l.codebook)], .cols = 128 };
+        const base: Proj = if (wide)
+            .{ .f = e.wide, .cols = 64 }
+        else if (l.parity_mode != 0)
+            .{ .f = e.grouped_1_parity, .cols = 128, .takes_parity = true }
+        else
+            .{ .f = e.grouped[@backingInt(l.codebook)], .cols = 128 };
         const pg: Proj = if (items and !wide) it.?.gu orelse base else base;
         const pd: Proj = if (items and !wide) it.?.dn orelse base else base;
+        if (l.parity_mode != 0 and (!pg.takes_parity or !pd.takes_parity)) return error.BadExperts;
         if (pg.cols == 0 or pd.cols == 0 or w % pg.cols != 0 or d % pd.cols != 0) return error.TileNotBuilt;
         const std_a: i32 = if (items) 1 else 0;
         const skip_a: i32 = if (items) i32d(l.experts) else -1;
@@ -307,6 +324,7 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(std_a);
         g.add(skip_a);
+        if (pg.takes_parity) g.add(l.parity_mode);
         const gx: u32 = @intCast(nx);
         const gy: u32 = @intCast(w / pg.cols);
         try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = pg.threads, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
@@ -325,7 +343,9 @@ pub const Experts = struct {
         ep.add(l.limit);
         ep.add(l.act_mode);
         if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
-        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+        if (l.act_mode == 3 and l.parity_mode != 0) ep.add(l.parity_mode);
+        const ep_fn = if (l.act_mode == 3) (if (l.parity_mode != 0) e.capped_parity else e.capped) else e.gateup;
+        try launch_.launch(ep_fn, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
@@ -349,6 +369,7 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(std_a);
         dn.add(skip_a);
+        if (pd.takes_parity) dn.add(l.parity_mode);
         const dx: u32 = @intCast(nx);
         const dy: u32 = @intCast(d / pd.cols);
         try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = pd.threads, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);

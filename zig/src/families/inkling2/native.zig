@@ -161,6 +161,23 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (own.group.?.fast) |f| f.deinit();
     own.link.?.fast = own.group.?.fast;
     own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.?, .ordered = try @import("forward.zig").orderedFromEnv() } };
+    // Gate 3 Guardrail #4: all-gather loaded EXL3 expert width/parity digest across all TP ranks (fail closed on mismatch).
+    if (!own.e.w.is_modelopt) {
+        const exl3 = @import("exl3.zig");
+        const mine = own.e.w.exl3LayoutDigest();
+        const stride = @sizeOf(exl3.LayoutDigest);
+        var buf = try cuda.DeviceBuffer.alloc(ctx.d, stride * p.world);
+        defer buf.free();
+        try buf.upload(p.rank * stride, std.mem.asBytes(&mine));
+        try own.lib.?.check(own.lib.?.api.ncclAllGather(buf.ptr + p.rank * stride, buf.ptr, stride, .u8, own.comm, own.e.stream.handle), "ncclAllGather");
+        try own.e.stream.synchronize();
+        var all: [8]exl3.LayoutDigest = undefined;
+        try buf.download(0, std.mem.sliceAsBytes(all[0..p.world]));
+        exl3.verifyAllRanks(all[0..p.world], own.e.c.intermediate, own.e.c.layers, own.e.c.experts) catch |err| {
+            std.log.err("inkling2: EXL3 expert parity/width mismatch across TP ranks (rank {d}: parity_mode={d}, width_max={d}, hash=0x{x:0>16})", .{ p.rank, mine.parity_mode, mine.width_max, mine.spans_hash });
+            return err;
+        };
+    }
     const hashing = content.?;
     content = null;
     own.e.checkpoint_digest = readyDigest(try hashing.finish(), &own.e.c, cap, lim, kvFormat(o));
