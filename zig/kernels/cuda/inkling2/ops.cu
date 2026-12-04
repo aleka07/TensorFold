@@ -962,6 +962,184 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_route_m8(const uint16_
     routeBody<8>(x, W, scores, E, C, bias, pick, wts, K, scale, done, rows);
 }
 
+// Lossless 0-ULP 2D cp.async double-buffered multi-row fused router (TF_INKLING2_ROUTE_BATCH=1, default ON on sm_80+):
+// Each CTA computes BR = WR*R rows x BJ = (8/WR)*J experts over kCols = 256 bf16 (32 uint4s/row), matching Ring 2's
+// uint4 fmaf(s0, s1) + warpSum order bit-for-bit across all rows (0-ULP vs tf_ink2_route / route_m4 / route_m8,
+// 0 B stack/spills, <=64 regs for 4 CTAs/SM).
+namespace route_batch {
+__device__ __forceinline__ void topk_warp(const float* __restrict__ sr, const float* __restrict__ bias,
+                                          int* __restrict__ pick_r, float* __restrict__ wts_r,
+                                          int E, int K, float scale, int lane) {
+    constexpr int kPer = 16;  // E <= 32 * kPer = 512
+    float sel[kPer];
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+        const int e = lane + i * 32;
+        sel[i] = e < E ? __ldcg(sr + e) + __ldg(bias + e) : -INFINITY;
+    }
+    float t = 0.0f, chosen = 0.0f;
+    int chosen_id = 0;
+    for (int k = 0; k < K; ++k) {
+        float v = -INFINITY;
+        int id = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < kPer; ++i) {
+            const int e = lane + i * 32;
+            if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        const float sc = __ldcg(sr + id);
+        if (lane == k) { chosen = sc; chosen_id = id; }
+        t += sc;
+#pragma unroll
+        for (int i = 0; i < kPer; ++i)
+            if (lane + i * 32 == id) sel[i] = -INFINITY;
+    }
+    if (lane < K) {
+        pick_r[lane] = chosen_id;
+        wts_r[lane] = chosen / (t + 1e-20f) * scale;
+    }
+}
+
+template <int R, int J, int WR>
+__device__ __forceinline__ void body(const uint16_t* x, const uint16_t* __restrict__ W, float* __restrict__ scores,
+                                     int rows, int E, int C, const float* __restrict__ bias, int* __restrict__ pick,
+                                     float* __restrict__ wts, int K, float scale, unsigned* __restrict__ done) {
+#if __CUDA_ARCH__ < 800
+    __trap();
+#else
+    tf_pdl::enter();
+    constexpr int kCols = 256;
+    constexpr int kVecs = kCols / 8;  // 32 uint4s/row -> exact i = lane + 32*step match with routeBody
+    constexpr int WJ = 8 / WR;
+    constexpr int BR = WR * R;
+    constexpr int BJ = WJ * J;
+    constexpr int T = BR + BJ;
+    constexpr int L = (T * kVecs + 255) / 256;
+    __shared__ __align__(16) uint4 sm[2][T][kVecs];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int rg = warp % WR, og = warp / WR;
+    const int j0 = blockIdx.x * BJ;
+    const int r0 = blockIdx.y * BR;
+
+    const uint16_t* gp[L];
+    unsigned sp[L];
+    bool gok[L];
+#pragma unroll
+    for (int k = 0; k < L; ++k) {
+        const int e = tid + 256 * k;
+        const int row_t = e / kVecs;
+        const int col_v = e % kVecs;
+        const bool wrow = row_t >= BR;
+        const int src = wrow ? (j0 + row_t - BR) : (r0 + row_t);
+        gok[k] = (e < T * kVecs) && (src < (wrow ? E : rows));
+        gp[k] = (wrow ? W : x) + (gok[k] ? static_cast<size_t>(src) * C + col_v * 8 : 0);
+        sp[k] = static_cast<unsigned>(__cvta_generic_to_shared(&sm[0][e < T * kVecs ? row_t : 0][col_v]));
+    }
+    auto load = [&](int st, int c0) {
+#pragma unroll
+        for (int k = 0; k < L; ++k) {
+            if (T * kVecs % 256 != 0 && tid + 256 * k >= T * kVecs) continue;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sp[k] + st * T * kVecs * 16),
+                         "l"(gp[k] + (gok[k] ? c0 : 0)), "r"(gok[k] ? 16 : 0));
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    float s0[R][J], s1[R][J];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int j = 0; j < J; ++j) { s0[i][j] = 0.0f; s1[i][j] = 0.0f; }
+
+    const int n = C / kCols;
+    load(0, 0);
+    for (int step = 0; step < n; ++step) {
+        if (step + 1 < n) load((step + 1) & 1, (step + 1) * kCols);
+        else asm volatile("cp.async.commit_group;\n" ::: "memory");
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        __syncthreads();
+        const int st = step & 1;
+        uint4 wv[J];
+#pragma unroll
+        for (int j = 0; j < J; ++j) wv[j] = sm[st][BR + og * J + j][lane];
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const uint4 xvi = sm[st][rg * R + i][lane];
+            const float2 fx0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xvi.x));
+            const float2 fx1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xvi.y));
+            const float2 fx2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xvi.z));
+            const float2 fx3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xvi.w));
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+                const float2 fw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv[j].x));
+                const float2 fw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv[j].y));
+                const float2 fw2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv[j].z));
+                const float2 fw3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv[j].w));
+                s0[i][j] = fmaf(fx0.x, fw0.x, s0[i][j]); s1[i][j] = fmaf(fx0.y, fw0.y, s1[i][j]);
+                s0[i][j] = fmaf(fx1.x, fw1.x, s0[i][j]); s1[i][j] = fmaf(fx1.y, fw1.y, s1[i][j]);
+                s0[i][j] = fmaf(fx2.x, fw2.x, s0[i][j]); s1[i][j] = fmaf(fx2.y, fw2.y, s1[i][j]);
+                s0[i][j] = fmaf(fx3.x, fw3.x, s0[i][j]); s1[i][j] = fmaf(fx3.y, fw3.y, s1[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        const int rr = r0 + rg * R + i;
+        if (rr < rows) {
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+                const int ee = j0 + og * J + j;
+                const float v = warpSum(s0[i][j] + s1[i][j]);
+                if (lane == 0 && ee < E) scores[static_cast<size_t>(rr) * E + ee] = 1.0f / (1.0f + expf(-v));
+            }
+        }
+    }
+
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned old = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(done + blockIdx.y) : "memory");
+        last = (old == gridDim.x - 1u);
+    }
+    __syncthreads();
+    if (!last) return;
+    const int r_cnt = min(BR, rows - r0);
+    for (int r = warp; r < r_cnt; r += 8) {
+        const size_t row = static_cast<size_t>(r0 + r);
+        topk_warp(scores + row * E, bias, pick + row * K, wts + row * K, E, K, scale, lane);
+    }
+    __syncthreads();
+    if (tid == 0) done[blockIdx.y] = 0u;
+#endif
+}
+}  // namespace route_batch
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_route_batch_r4(
+    const uint16_t* x, const uint16_t* __restrict__ W, float* __restrict__ scores, int rows, int E, int C,
+    const float* __restrict__ bias, int* __restrict__ pick, float* __restrict__ wts, int K, float scale,
+    unsigned* __restrict__ done) {
+    route_batch::body<2, 2, 2>(x, W, scores, rows, E, C, bias, pick, wts, K, scale, done);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_route_batch_r8(
+    const uint16_t* x, const uint16_t* __restrict__ W, float* __restrict__ scores, int rows, int E, int C,
+    const float* __restrict__ bias, int* __restrict__ pick, float* __restrict__ wts, int K, float scale,
+    unsigned* __restrict__ done) {
+    route_batch::body<4, 2, 2>(x, W, scores, rows, E, C, bias, pick, wts, K, scale, done);
+}
+
 // Short causal conv over a stream's rows (4 taps, last 3 inputs in `state`): static [C][4] or dynamic [4][C] + dyn.
 struct ConvArgs {
     const void* x;          // [rows, C]: fp32 (`parts` rank partials, part_stride apart, added in rank order) or bf16

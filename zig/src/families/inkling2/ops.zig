@@ -120,6 +120,7 @@ pub const Kernels = struct {
     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
     route_m4: cuda.Function, // tf_ink2_route_m4: multi-row (up to 4 rows/CTA) weight-reusing fused router
     route_m8: cuda.Function, // tf_ink2_route_m8: multi-row (up to 8 rows/CTA) weight-reusing fused router
+    route_batch: ?[2]cuda.Function = null, // TF_INKLING2_ROUTE_BATCH (default on, sm_80+): 0-ULP 2D cp.async multi-row router (rows 5..32)
     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
     conv: cuda.Function,
     softcap: cuda.Function,
@@ -207,6 +208,7 @@ pub const Kernels = struct {
             .route = try mod.function("tf_ink2_route"),
             .route_m4 = try mod.function("tf_ink2_route_m4"),
             .route_m8 = try mod.function("tf_ink2_route_m8"),
+            .route_batch = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_BATCH", true) and try d.currentCapability() >= 80) .{ try mod.function("tf_ink2_route_batch_r4"), try mod.function("tf_ink2_route_batch_r8") } else null,
             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
             .conv = try mod.function("tf_ink2_conv"),
             .softcap = try mod.function("tf_ink2_softcap"),
@@ -606,6 +608,20 @@ pub fn routes(k: *const Kernels, rows: usize, experts: usize, c: usize, top: usi
 /// (the same bits) from the last block of each row group. `done`: a zeroed u32 per row group, left zero by the kernel.
 pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bias: u64, pick: u64, wts: u64, done: u64, rows: usize, experts: usize, c: usize, top: usize, scale: f32) !void {
     if (!routes(k, rows, experts, c, top)) return error.Inkling2RouterShape;
+    if (k.route_batch) |rb| if (rows >= 5 and rows <= 32 and c % 256 == 0 and x % 16 == 0 and w % 16 == 0) {
+        const use_r8 = rows >= 9;
+        const br: usize = if (use_r8) 8 else 4;
+        var a: cuda.Args = .{};
+        for ([_]u64{ x, w, scores }) |v| a.add(v);
+        a.add(int(rows));
+        a.add(int(experts));
+        a.add(int(c));
+        for ([_]u64{ bias, pick, wts }) |v| a.add(v);
+        a.add(int(top));
+        a.add(scale);
+        a.add(done);
+        return goDep(k, rb[@intFromBool(use_r8)], s, .{ .x = @intCast((experts + 7) / 8), .y = @intCast((rows + br - 1) / br) }, 256, &a);
+    };
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, scores }) |v| a.add(v);
     a.add(int(experts));
@@ -782,4 +798,18 @@ test "ops: q8dotSet and q8dot refuse Q4 weights when Q8_TC is off" {
     try std.testing.expectError(error.Inkling2Fp8Rows, q8dot(&k, s, 0x3000, q4w, 0x4000, 1, true, false));
     try std.testing.expectError(error.Inkling2Fp8Rows, q8dotCap(&k, s, 0x3000, q4w, 0x4000, 1, 30.0));
     try std.testing.expectError(error.Inkling2Fp8Rows, q8dotTop1Cap(&k, s, 0x3000, q4w, 0x4000, 1, 1536, 0, 30.0));
+}
+
+test "ops: routes() accepts rows 1..32 for C=4608, E=384, K=8 and rejects rows > 32" {
+    var k: Kernels = undefined;
+    k.route_fused = true;
+    k.route_batch = .{ .{ .d = undefined, .handle = null }, .{ .d = undefined, .handle = null } };
+    try std.testing.expect(routes(&k, 1, 384, 4608, 8));
+    try std.testing.expect(routes(&k, 5, 384, 4608, 8));
+    try std.testing.expect(routes(&k, 16, 384, 4608, 8));
+    try std.testing.expect(routes(&k, 32, 384, 4608, 8));
+    try std.testing.expect(!routes(&k, 33, 384, 4608, 8));
+    k.route_batch = null;
+    try std.testing.expect(routes(&k, 32, 384, 4608, 8));
+    try std.testing.expect(!routes(&k, 33, 384, 4608, 8));
 }
