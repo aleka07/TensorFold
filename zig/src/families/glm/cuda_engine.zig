@@ -20,6 +20,9 @@ const prof_mod = @import("cuda_prof.zig");
 const pages_mod = @import("cuda_pages.zig");
 const l2pf_mod = @import("cuda_l2pf.zig");
 const prompt_pair = @import("cuda_prompt_pair.zig");
+const kv_shard = @import("cuda_kv_shard.zig");
+const kv_attn = @import("cuda_kv_shard_attn.zig");
+const kv_keep = @import("cuda_kv_shard_keep.zig");
 const tp = @import("tp");
 const mesh_mod = @import("mesh");
 pub const Options = @import("cuda_engine_types.zig").Options;
@@ -107,6 +110,9 @@ pub const Engine = struct {
     index_splits: u64 = 0, // prompt steps whose indexer rows split (glm-split-check counts them)
     share_pages: bool = false, // TF_KV_SHARE: a kept state leaves its prefix's pages to the shared store that holds them
     l2pf: ?l2pf_mod.L2pf = null, // TF_GLM_L2PF: the prefetch's side stream, kernels and table, made after the weights tile
+    kv_room: ?cuda.DeviceBuffer = null, // TF_GLM_KV_SHARD: owner-computed attention's peer queries and outputs
+    kv_stage: ?cuda.DeviceBuffer = null, // ...and a resume's carry pieces (cuda_kv_shard_keep.piece_bytes)
+    kv_ctx: kv_attn.Ctx = undefined, // ...their place for the forward (read only with settings.kv_shard.on)
 
     /// Opens rank `rank` of `world` over `comm`; the ranks agree on settings (cuda_ranks) before the weights load.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *const cuda.Context, checkpoint: []const u8, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, rank: usize, world: usize, o: Options) !*Engine {
@@ -144,6 +150,8 @@ pub const Engine = struct {
         fp.mtp += @intFromBool(o.drafter);
         try ranks.agree(d, lib, comm, stream, fp, try a.alloc(ranks.Fingerprint, world));
         try ranks.probeStart(d, lib, comm, stream, o.settings, rank, world);
+        // TF_GLM_KV_SHARD's refusals, alike on every rank from the agreed fingerprint, before anything loads
+        try kv_shard.refuse(o.settings.kv_shard, .{ .world = world, .kv8 = o.settings.kv8, .pages = o.settings.pages, .mtp_drafts = o.mtp and !o.drafter });
         const place = mesh_mod.Mesh.init(.{ .tensor = std.math.cast(u32, world) orelse 0 }, std.math.cast(u32, rank) orelse std.math.maxInt(u32)) catch return error.BadRank;
         const tg = place.group(.tensor);
         const share = try shard.Share.of(&c, tg.rank, tg.world);
@@ -209,6 +217,8 @@ pub const Engine = struct {
         errdefer e.bm.deinit();
         if (o.mtp) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity);
         errdefer if (e.bs) |*b| b.deinit();
+        if (o.settings.kv_shard.on) try e.initKvShard(); // before the room is read: its bytes are the rank's own
+        errdefer e.freeKvShard();
         e.pairs = try cuda.DeviceBuffer.alloc(d, pair_bytes * world * pick_rows);
         errdefer e.pairs.free();
         try d.check(d.api.cuMemsetD8_v2(e.pairs.ptr, 0, pair_bytes * world * pick_rows), "cuMemsetD8"); // each pair's padding stays zero
@@ -253,6 +263,7 @@ pub const Engine = struct {
         e.bd.deinit();
         if (e.pair) |*p| p.deinit();
         e.bp.deinit();
+        e.freeKvShard();
         if (e.pages) |p| p.deinit();
         for (0..e.seqs.items.len) |i| e.free(i);
         e.seqs.deinit(e.gpa);
@@ -283,7 +294,41 @@ pub const Engine = struct {
     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null };
+        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
+    }
+
+    /// TF_GLM_KV_SHARD: the exchange room for owner-computed attention (a prompt chunk's rows of this rank's heads,
+    /// twice: 256 MiB at TP2) and a carry's staging piece, made once at start.
+    fn initKvShard(e: *Engine) !void {
+        e.kv_room = null;
+        e.kv_stage = null;
+        errdefer e.freeKvShard();
+        const rows = @max(fw.prefill_rows, shared_rows);
+        const hl = e.share.mla.len();
+        const half = rows * hl * e.c.kv_lora * 2;
+        e.kv_room = try cuda.DeviceBuffer.alloc(e.d, kv_attn.roomBytes(rows, hl, e.c.kv_lora));
+        e.kv_stage = try cuda.DeviceBuffer.alloc(e.d, kv_keep.piece_bytes);
+        e.kv_ctx = .{ .rank = e.share.rank, .lib = e.lib, .comm = e.comm, .pq = e.kv_room.?.ptr, .po = e.kv_room.?.ptr + half, .rows = rows };
+    }
+
+    fn freeKvShard(e: *Engine) void {
+        if (!e.settings.kv_shard.on) return;
+        if (e.kv_room) |*b| b.free();
+        if (e.kv_stage) |*b| b.free();
+        e.kv_room = null;
+        e.kv_stage = null;
+    }
+
+    /// The forward's exchange room under TF_GLM_KV_SHARD (null off).
+    pub fn kvCtx(e: *Engine) ?*const kv_attn.Ctx {
+        return if (e.settings.kv_shard.on and e.kv_room != null) &e.kv_ctx else null;
+    }
+
+    /// TF_GLM_KV_SHARD: the bound stream's prompt twin goes back before its first decode round (every rank, at the
+    /// same step); no-op off or without one.
+    fn giveTwin(e: *Engine, slot: u32) !void {
+        if (!e.settings.kv_shard.on) return;
+        if (e.pages) |p| try p.giveTwin(slot);
     }
 
     /// Binds slot `slot`'s sequence for the steps that follow, making it (a zeroed state) on first use.
@@ -385,6 +430,10 @@ pub const Engine = struct {
         var one: [1]fw.Rank = undefined;
         var f = e.view(&e.bp, &one);
         f.index_split = split;
+        if (kv_attn.wanted(&f, one[0])) { // TF_GLM_KV_SHARD, no twin: its exchanges on the main stream, whole
+            f.pieces = null;
+            if (e.kv_ctx.counts) |c| c.owner_prompts += 1;
+        }
         if (start + rows <= len -| @as(usize, @intCast(dflash.WIN))) f.taps = null; // none read (dflash.promptRun)
         const as_i32: []const i32 = @ptrCast(part);
         if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
@@ -451,6 +500,7 @@ pub const Engine = struct {
     /// A verify window: `ids` (pending token, then drafts) at the committed position; `out[r]` drawn at pos + 1 + r.
     pub fn verify(e: *Engine, ids: []const u32, out: []u32, bits: u64) !void {
         if (ids.len == 0 or ids.len > fw.window_rows) return error.WindowTooWide;
+        try e.giveTwin(e.slot);
         var one: [1]fw.Rank = undefined;
         var f = e.view(&e.bd, &one);
         const at = e.cur.st.pos;
@@ -476,12 +526,13 @@ pub const Engine = struct {
             if (p.ids.len == 0 or p.ids.len > fw.window_rows or rows + p.ids.len > shared_rows) return error.WindowTooWide;
             for (parts[0..i]) |q| if (q.slot == p.slot) return error.SlotTwice;
             try e.bind(p.slot);
+            try e.giveTwin(p.slot);
             segs[i] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.ids.len };
             @memcpy(ids[rows..][0..p.ids.len], p.ids);
             rows += p.ids.len;
         }
         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null };
+        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
         try f.run(@ptrCast(ids[0..rows]));
         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
         for (parts, segs[0..parts.len]) |p, g| {

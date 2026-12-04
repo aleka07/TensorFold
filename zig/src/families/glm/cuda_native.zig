@@ -78,6 +78,7 @@ pub const Loaded = struct {
     layout: ?kv.Layout = null, // every stream's memory as one pool of KV pages (null: a window each, by TF_KV_PAGES)
     engine_paged: bool = false, // with a layout, the engine's own sequence takes pages too: the plan sets a window aside
     host_snaps: bool = false, // TF_GLM_HOST_CACHE: kept states in pinned host memory, --prompt-cache-gib of it
+    kv_parts: ?lanes.kv_parts.Source = null, // TF_GLM_KV_SHARD: the pool's parts and counters for /health and /metrics
 };
 
 pub fn benchmark(p: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
@@ -89,9 +90,12 @@ pub fn benchmark(p: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
 pub fn attach(p: *anyopaque, streams: u32, pages: usize) !void {
     const own: *Owned = @ptrCast(@alignCast(p));
     const l = own.layout orelse return error.NoPages;
+    // TF_GLM_KV_SHARD: rank 0 refuses one stream (a part would stay idle) and a part too short, before the step
+    try @import("cuda_kv_shard.zig").refusePool(own.e.settings.kv_shard, streams + 1, @import("cuda_kv_shard.zig").Geometry.half(pages), own.e.capacity);
     const kept = @import("cuda_kv_host.zig").pagesFor(@import("cuda_state.zig").pageBytes(&own.e.w), own.e.capacity, pages);
     try own.lanes.x.pool(streams + 1, kept, l.pageBytes());
     own.e.pages = try pages_mod.Pages.init(own.gpa, own.e, l, streams + 1, kept, true);
+    if (own.e.kvCtx() != null) own.e.kv_ctx.counts = &own.e.pages.?.shard.?.parts.counts; // rank 0's counters
 }
 
 /// TF_KV_SHARE: the plan's `snaps` slots on each rank, a state each at the window's last mark (the layout's slot).
@@ -391,7 +395,15 @@ fn finishRank(a: OpenArgs) !Loaded {
         .layout = own.layout,
         .engine_paged = set.pages,
         .host_snaps = try snapshots.pages.onHost(),
+        .kv_parts = if (set.kv_shard.on) .{ .ctx = own, .read = readKvParts } else null,
     };
+}
+
+/// /health and /metrics' KV parts (TF_GLM_KV_SHARD): rank 0's pool, on its engine thread (none before the attach).
+fn readKvParts(ctx: *anyopaque, out: *lanes.kv_parts.Stats) void {
+    const own: *Owned = @ptrCast(@alignCast(ctx));
+    const p = own.e.pages orelse return;
+    pages_mod.Pages.readStats(p, out);
 }
 
 // Each rank keeps a copy under rank 0's id, in the room rank 0 admitted by (the smallest over the ranks).
@@ -514,6 +526,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoCommId => "GLM-5.3-Flash's ranks meet over NCCL: with TF_GLM_WORLD 2 or more, set NCCL_COMM_ID to rank 0's address:port on every host",
         error.RankMismatch => "the ranks' settings differ (each rank's log names the one): start them alike",
         error.Fp8OnPages => "--kv-cache fp8 keeps a window per stream: unset TF_KV_PAGES, or set it to auto or off",
+        error.BadKvPages => "TF_KV_PAGES: give auto, on (or 1, all) or off (or 0)",
+        error.PoolTooSmall => "this request's prompt needs more KV pages than the whole pool holds, even with every other stream done: shorten the prompt, raise TENSORFOLD_MEMORY_RESERVE_GIB? No — lower it or --context to give the pool more room",
         error.BadKvShare => "TF_KV_SHARE: give how many states the prompt store over the KV pages keeps, or 0 or unset for off",
         error.GlmKvShareMoved => "TF_GLM_KV_SHARE is now TF_KV_SHARE, the prompt store every family on the KV pool shares: set that instead",
         error.GlmRequestStartsWithSharedKv => "TF_GLM_REQUEST_STARTS=1 cannot be used with TF_KV_SHARE above 0: unset request starts or disable shared KV",
@@ -527,9 +541,10 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
             "GLM-5.3-Flash on CUDA runs on at most {d} ranks: set TF_GLM_WORLD to {d} or fewer",
             .{ ranks.max_world, ranks.max_world },
         ),
-        error.NotModelOpt, error.UnsupportedQuant => "GLM-5.3-Flash on CUDA reads ModelOpt NVFP4 and MIXED_PRECISION checkpoints (the log names what config.json has)",
+        error.NotModelOpt, error.UnsupportedQuant => "GLM-5.3-Flash on CUDA reads ModelOpt NVFP4, MIXED_PRECISION and EXL3 mcg checkpoints (the log names what config.json has)",
+        error.UnreadableExl3 => "an EXL3 routed expert is not an mcg trellis of 1 to 8 bits with its marker and fp16 scales (the log names the tensor)",
         error.UnreadableFormat => "a projection is stored in a format GLM-5.3-Flash on CUDA does not read (the log names its module, recipe and tensors)",
-        else => null,
+        else => @import("cuda_kv_shard.zig").why(err),
     };
 }
 
@@ -541,14 +556,14 @@ test "a place inside its world of at most 16 ranks serves; a larger world is ref
 }
 
 test "a checkpoint refused for its format, at the entry or by the loader, is explained" {
-    for ([_]anyerror{ error.NotModelOpt, error.UnsupportedQuant, error.UnreadableFormat }) |e| try std.testing.expect(explain(null, e) != null);
+    for ([_]anyerror{ error.NotModelOpt, error.UnsupportedQuant, error.UnreadableFormat, error.UnreadableExl3 }) |e| try std.testing.expect(explain(null, e) != null);
 }
 
 test "TF_KV_SHARE past the slots a startup plan holds is refused, and the refusal is explained" {
     try std.testing.expect(share_mod.tooMany(kv.most_snaps + 1) and explain(null, error.GlmShareTooMany) != null);
 }
 
-test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and other values page like on" {
+test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and 1 page like on, others are refused" {
     try std.testing.expect(!try paging(null, 1, false));
     try std.testing.expect(!try paging("auto", 1, false));
     for ([_]usize{ 2, 3, 16 }) |w| {
@@ -561,18 +576,21 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
         try std.testing.expect(!try paging("off", w, false));
         try std.testing.expect(!try paging("0", w, false));
         try std.testing.expect(try paging("all", w, false));
+        try std.testing.expectError(error.BadKvPages, paging("yes", w, false));
     }
+    try std.testing.expect(explain(null, error.BadKvPages) != null);
 }
 
-test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank count, on and all are refused by name" {
+test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank count, on and all page" {
     for ([_]usize{ 1, 2, 3, 16 }) |w| {
         try std.testing.expect(!try paging(null, w, true));
         try std.testing.expect(!try paging("auto", w, true));
         try std.testing.expect(!try paging("off", w, true));
         try std.testing.expect(!try paging("0", w, true));
-        for ([_][]const u8{ "on", "1", "all" }) |v| try std.testing.expectError(error.Fp8OnPages, paging(v, w, true));
+        for ([_][]const u8{ "on", "1", "all" }) |v| try std.testing.expect(try paging(v, w, true));
     }
     try std.testing.expect(explain(null, error.Fp8OnPages) != null);
+    try std.testing.expect(explain(null, error.PoolTooSmall) != null);
     try std.testing.expect(explain(null, error.GlmKvHostNeedsPages) != null);
 }
 

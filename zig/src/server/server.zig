@@ -22,6 +22,7 @@ const clock = @import("clock.zig");
 const tool_grammar = @import("tool_grammar.zig");
 const chunk_plan = @import("chunk_plan.zig");
 const log = @import("log.zig");
+const extra_eos = @import("extra_eos.zig");
 const live = @import("live.zig");
 const slide_graph = @import("slide_graph.zig");
 const slide_lesson = @import("slide_lesson.zig");
@@ -227,11 +228,20 @@ pub const Server = struct {
             };
         };
         const a = srv.arena.allocator();
-        srv.eos = try a.dupe(u32, text.eosIds());
+        srv.eos = blk: {
+            const base = try a.dupe(u32, text.eosIds());
+            const raw = extra_eos.fromEnv() orelse break :blk base;
+            var unknown: []const u8 = "";
+            break :blk extra_eos.merge(a, base, raw, text, model_text.Text.tokenId, &unknown) catch |e| {
+                if (e == error.UnknownExtraEos) log.line("TF_EXTRA_EOS: token \"{s}\" is not in this tokenizer", .{unknown});
+                return e;
+            };
+        };
         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
         if (minimax) srv.markers = reply_text.mm_markers;
         srv.close_id = text.tokenId(srv.markers.close);
+        if (@import("think_off_split.zig").hold() > 0) log.line("TF_THINK_OFF_SPLIT: a thinking-off reply that writes {s} in its first {d} tokens has its text before it as reasoning{s}", .{ srv.markers.close, @import("think_off_split.zig").hold(), if (srv.close_id == null) " (off: the tokenizer has no such token)" else "" });
         srv.recipients = recipient_reply.detect(text);
         const source = text.templateSource();
         srv.effort_levels = try fields.effortLevels(a, source);

@@ -8,6 +8,7 @@ const recipient_reply = @import("recipient_reply.zig");
 const tool_stream = @import("tool_stream.zig");
 const tool_parse = @import("tool_parse.zig");
 const tool_lfm2 = @import("tool_lfm2.zig");
+const think_off_split = @import("think_off_split.zig");
 const log = @import("log.zig");
 const cached_tokens = @import("cached_tokens.zig");
 const clock = @import("clock.zig");
@@ -48,6 +49,7 @@ pub const Generation = struct {
     seed: ?u64 = null,
     sink: ?Sink,
     thinking: bool,
+    think_off_split: u32 = 0, // TF_THINK_OFF_SPLIT's hold for this thinking-off chat reply; 0: not split
     chat: bool = true,
     stops: reply_text.Stops,
     ignore_eos: bool,
@@ -74,6 +76,12 @@ pub const Generation = struct {
     lp: ?@import("logprob_parts.zig").Live = null, // the request asked for logprobs: its rows, copied with each round
     loop_stop: bool = false, // --loop-guard-stop: the engine ends the reply where the loop guard fires
     recover: bool = false, // a chat request with no forced tool or structure: an unclosed think block may be the answer
+
+    /// TF_THINK_OFF_SPLIT: whether a thinking-off reply's text before its close token is its reasoning, so far.
+    fn strayClose(g: *const Generation, finished: bool) think_off_split.Decision {
+        if (g.thinking) return .off;
+        return think_off_split.decide(g.collected.items, g.srv.close_id, g.think_off_split, finished);
+    }
 
     fn eos(g: *const Generation, t: u32) bool {
         return !g.ignore_eos and std.mem.indexOfScalar(u32, g.srv.eos, t) != null;
@@ -151,9 +159,15 @@ pub const Generation = struct {
         if (g.srv.text.vtable.format == .kimi) return @import("chat_kimi.zig").stream(g, sink);
         const raw_visible = g.stops.visible(all, true);
         const text = try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools); // MiniMax-M3's calls as DSML
+        var think_now = g.thinking;
+        switch (g.strayClose(false)) {
+            .hold => return, // TF_THINK_OFF_SPLIT: held until the close token, the hold's end or the reply's
+            .split => think_now = true,
+            .off, .release => {},
+        }
         var answer = text;
         var thought: []const u8 = "";
-        if (g.thinking or g.recipient != null) {
+        if (think_now or g.recipient != null) {
             const split = if (g.recipient) |*r| try r.split(g.a, text, .streaming) else blk: {
                 const original_close = try g.visible.closeOf(g.a, reply_text.decodeText, g.srv.text, g.srv.close_id);
                 const close = try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.tools, original_close);
@@ -297,7 +311,9 @@ pub const Generation = struct {
         const native = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else null;
         const raw_visible = g.stops.visible(raw, false);
         const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.tools);
-        const close_at: ?reply_text.Close = if (native == null and g.thinking)
+        const stray = g.strayClose(true) == .split; // TF_THINK_OFF_SPLIT: a thinking-off reply that closed a think block
+        const think = g.thinking or stray;
+        const close_at: ?reply_text.Close = if (native == null and think)
             try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.tools, try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id))
         else
             null;
@@ -307,7 +323,7 @@ pub const Generation = struct {
         const text = if (close.len > 0) try std.mem.concat(a, u8, &.{ visible, close }) else visible;
         var content: []const u8 = text;
         var reasoning: ?[]const u8 = null;
-        const read = g.thinking or g.recipient != null; // the reply's split text is its content
+        const read = think or g.recipient != null; // the reply's split text is its content
         if (native) |n| {
             const r = reply_text.pyStrip(n.reasoning);
             reasoning = if (r.len > 0) r else null;
@@ -398,7 +414,7 @@ pub const Generation = struct {
             .ok => |v| try spec.put(a, "proposer", v),
             .err => {},
         };
-        const think_end: ?u32 = if (reasons) g.srv.text.tokenId(g.srv.markers.close) else null;
+        const think_end: ?u32 = if (reasons or stray) g.srv.text.tokenId(g.srv.markers.close) else null;
         const reply: Reply = .{
             .content = content,
             .stop_sequence = g.stops.matched(raw),

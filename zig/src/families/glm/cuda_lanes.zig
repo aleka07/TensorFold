@@ -293,6 +293,10 @@ pub const Lanes = struct {
         const marks: []const u32 = if (share) (try share_mod.begin(self.x.e, s, &owner, &adopt)).marks else &.{};
         var held = true;
         errdefer if (held) gpa.free(marks);
+        if (self.x.e.pages) |p| if (p.replyFor(ids.len, s.max_new)) |capped| if (capped < s.max_new) {
+            std.log.info("kv pool: a request of {d} prompt tokens asks {d} reply tokens and opens with {d}: the pool holds no more pages", .{ ids.len, s.max_new, capped });
+            s.max_new = @intCast(capped);
+        };
         const pages = try self.seat(s, ids.len, s.max_new, adopt.items);
         errdefer {
             self.x.e.release(self.lanes.get(s).?.slot);
@@ -334,25 +338,35 @@ pub const Lanes = struct {
             if (self.x.e.pages) |p| p.close(l.slot);
             _ = self.lanes.remove(s);
         }
-        const pages = try self.pagesFor(l.slot, prompt, max_new, adopted);
+        const sharded = self.x.e.settings.kv_shard.on and if (self.x.e.pages) |p| p.shard != null else false; // only then is a kept state's part read
+        const pages = try self.pagesFor(l.slot, prompt, max_new, if (sharded) self.homeOf(s) else null, adopted);
         try self.x.bind(l.slot);
         return pages;
     }
 
-    /// A slot's pages for a prompt and its reply (none without a pool); LaneMemory: the pool lacks them now.
-    fn pagesFor(self: *Lanes, slot: u32, prompt: usize, max_new: usize, adopted: []const u32) ![]const u32 {
+    /// A slot's pages for a prompt and its reply (none without a pool); LaneMemory: the pool lacks them now. Sharded
+    /// (TF_GLM_KV_SHARD), in its kept state's home part when that has the room (`home`).
+    fn pagesFor(self: *Lanes, slot: u32, prompt: usize, max_new: usize, home: ?u8, adopted: []const u32) ![]const u32 {
         const p = self.x.e.pages orelse return &.{};
         if (!p.paged(slot)) { // every paged sequence is taken
             p.give(adopted);
             return error.LaneMemory;
         }
         p.close(slot); // a stream that opens again gives its earlier pages back first
-        return p.openWith(slot, prompt, max_new, adopted);
+        return p.openWithFor(slot, prompt, max_new, home, adopted);
+    }
+
+    /// The home part of the kept state a stream may resume (TF_GLM_KV_SHARD; null: none, or unsharded).
+    fn homeOf(self: *const Lanes, s: *const lanes.Stream) ?u8 {
+        const saved = s.reuse.saved orelse return null;
+        const k: *const engine.Kept = @ptrCast(@alignCast(saved));
+        const snap = self.x.e.snaps.get(k.id) orelse return null;
+        return snap.home;
     }
 
     /// The lane host's admission: with a pool, a paged sequence and the request's pages are free.
     pub fn fits(self: *const Lanes, prompt: usize, max_tokens: usize) bool {
-        const p = self.x.e.pages orelse return true;
+        const p = self.x.e.pages orelse return true; // its wait note is rank 0's, on the engine thread
         return p.fits(prompt, max_tokens);
     }
 
@@ -386,8 +400,26 @@ pub const Lanes = struct {
             s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at or !engine.prompt_cuts.resumes(len, s.chunks, k.at, k.below)) error.SnapshotOutOfStep else error.SnapshotStale;
             return null;
         }
+        if (!self.resumesHere(k.id)) { // sharded: the stream lies outside the state's home part and carries are off
+            s.reuse_failed = true;
+            s.reuse_error = error.KvShardNotHome;
+            return null;
+        }
         s.cached = k.at;
         return .{ .id = k.id, .at = k.at };
+    }
+
+    /// Whether the bound stream can resume kept state `id` (TF_GLM_KV_SHARD): in the state's home part, or with
+    /// TF_GLM_KV_SHARD_CARRY its rows carried there; unsharded always.
+    pub fn resumesHere(self: *Lanes, id: u64) bool {
+        if (!self.x.e.settings.kv_shard.on) return true;
+        const p = self.x.e.pages orelse return true;
+        const sh = p.shard orelse return true;
+        const home = (self.x.e.snaps.get(id) orelse return true).home orelse return true;
+        const hold = self.x.e.cur.st.hold orelse return true;
+        if (hold.owner == home or sh.switches.carry) return true;
+        sh.parts.counts.resumes_dropped += 1;
+        return false;
     }
 
     /// The prompt pass stands at a mark: the lane host keeps the state there (cuda_native's snap_save).

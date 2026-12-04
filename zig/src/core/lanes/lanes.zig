@@ -48,6 +48,7 @@ pub const logprob = @import("logprob.zig");
 pub const grammar = @import("grammar.zig");
 pub const grammar_time = @import("grammar_time.zig");
 pub const grammar_fake = @import("grammar_fake.zig"); // a stand-in libtfgrammar for tests
+pub const kv_parts = @import("kv_parts.zig");
 
 pub const Engine = engine.Engine;
 pub const Config = config.Config;

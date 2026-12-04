@@ -10,6 +10,7 @@ const messages = @import("messages.zig");
 const tool_specs = @import("tool_specs.zig");
 const tool_parse = @import("tool_parse.zig");
 const tool_stream = @import("tool_stream.zig");
+const tool_guard = @import("tool_guard.zig");
 const token_stream = @import("token_stream.zig");
 const ids = @import("ids.zig");
 const log = @import("log.zig");
@@ -147,6 +148,11 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
         if (p != .bool) return cx.refuse("parallel_tool_calls must be a boolean");
         policy.single = !p.bool;
     }
+    // TF_TOOL_CALL_GUARD: no tools offered, but the history called them
+    if (is_chat and input.tools.len == 0 and tool_guard.on() and tool_guard.usedTools(input.messages)) {
+        input.messages = try tool_guard.withNote(cx.a, input.messages);
+        policy.guard = true;
+    } else if (is_chat and input.tools.len > 0 and tool_guard.on()) policy.drop_rejected = true;
     const options = body.get("stream_options");
     return .{
         .input = input,
@@ -393,6 +399,10 @@ pub const Run = struct {
             if (!s.tools) {
                 // completions stream text only, with its logprob rows when asked
                 if (!r.is_chat and delta != .string and (delta != .object or delta.object.get("content") == null)) return;
+                if (r.plan.policy.guard) {
+                    const d = (r.policyDelta(delta) catch return error.Closed) orelse return;
+                    return r.emit(r.chunk(d, null) catch return error.Closed);
+                }
                 return r.emit(r.chunk(delta, null) catch return error.Closed);
             }
             @import("openai_calls.zig").streamed(r, delta) catch return error.Closed;
@@ -406,7 +416,7 @@ pub const Run = struct {
 
     /// The one-call policy on a streamed delta: text filtered, tool_calls dropped; null when nothing is left.
     fn policyDelta(r: *Run, delta: Value) Allocator.Error!?Value {
-        if (!r.plan.policy.single) return if (delta.truthy()) delta else null;
+        if (!r.plan.policy.filtering()) return if (delta.truthy()) delta else null;
         if (delta == .string) {
             const t = try r.plan.policy.text(r.a, delta.string);
             return if (t.len > 0) Value{ .string = t } else null;
@@ -511,6 +521,10 @@ pub const Run = struct {
             } else if (r.plan.policy.kept(reply.content, r.prose_sent.items)) |rest| {
                 r.emit(r.chunk(.{ .string = rest }, null) catch return) catch return;
             }
+        } else if (r.plan.policy.guard) {
+            const tail = r.plan.policy.flush();
+            if (tail.len > 0) r.emit(r.chunk(.{ .string = tail }, null) catch return) catch return;
+            if (r.plan.policy.filter.hid) log.line("tool-call guard: hid call markup from {s}, a streamed reply to a request without tools", .{r.id});
         }
         @import("logprobs.zig").project(r.srv, &cx, &reply, r.plan.input.tools, calls) catch |e| return r.streamFailed(if (e == error.Refused) cx.message else "out of memory");
         // the entries no chunk carried yet, once the stop and tool policies are final

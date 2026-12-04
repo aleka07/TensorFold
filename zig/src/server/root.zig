@@ -17,6 +17,8 @@ pub const Server = server.Server;
 pub const Config = server.Config;
 
 test {
+    _ = @import("extra_eos.zig");
+    _ = @import("think_off_split.zig");
     _ = @import("drafter_test.zig");
     _ = @import("startup_receipt.zig");
     _ = @import("kimi_prompt_test.zig");
@@ -123,6 +125,7 @@ test {
     _ = @import("process_resident.zig");
     _ = @import("log.zig");
     _ = @import("log_test.zig");
+    _ = @import("think_off_split_test.zig");
     _ = @import("request_log.zig");
     _ = @import("request_journal_test.zig");
     _ = @import("messages.zig");

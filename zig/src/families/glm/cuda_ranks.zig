@@ -4,6 +4,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const heat = @import("heat");
 const l2pf = @import("cuda_l2pf.zig");
+const kv_shard = @import("cuda_kv_shard.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// The forward's knobs a rank reads from its environment (the Python family's names and defaults).
@@ -30,6 +31,7 @@ pub const Settings = struct {
     kv_host_gib: f64 = 0, // TF_GLM_KV_HOST_GIB: the host pages' GiB (0: one full window)
     l2pf: l2pf.Options = .{}, // TF_GLM_L2PF and its knobs: a decode window's next weights read into L2 beside it
     kv_live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1: a keep carries the live KDA half alone (cuda_snapshot_layout.zig)
+    kv_shard: kv_shard.Switches = .{}, // TF_GLM_KV_SHARD and its knobs: each stream's latent rows on one rank
 
     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
@@ -144,6 +146,10 @@ pub const Settings = struct {
             problem.* = "TF_HEAT_HIGH and TF_HEAT_LOW: both or neither, in degrees, with low at or under high";
             return error.BadSetting;
         };
+        s.kv_shard = kv_shard.Switches.read(get) catch |err| {
+            problem.* = kv_shard.why(err).?;
+            return error.BadSetting;
+        };
         if (s.prompt_fixed_k and !s.tiled) {
             problem.* = "TF_GLM_PROMPT_K=shape requires TF_GLM_MM=1";
             return error.BadSetting;
@@ -207,7 +213,7 @@ fn wireOpens(get: *const fn ([:0]const u8) ?[]const u8) bool {
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 21, // this struct's version (20, main's kv_live_half, plus roce_wide)
+    layout: u32 = 22, // this struct's version (21 had no kv_shard words)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -233,6 +239,8 @@ pub const Fingerprint = extern struct {
     solo: u32 = 0, // TF_GLM_CHUNK_SOLO: rank 0's solo passes need the wider prompt buffers on every rank
     l2pf: [4]u32 = @splat(0), // TF_GLM_L2PF's words: every rank prefetches alike, so none waits on a slower one's windows
     bits: u32 = 16 << 8 | 16, // TF_GLM_DENSE_BITS << 8 | TF_GLM_HEAD_BITS: every rank's matmuls read the same codes
+    kv_shard: u32 = 0, // TF_GLM_KV_SHARD and _CARRY, _TWINS (kv_shard.Switches.word; 0: off)
+    kv_shard_check: u32 = 0, // TF_GLM_KV_SHARD_CHECK when on (0 off)
     capacity: u64, // tokens a sequence holds
     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
     heat_low: f64,
@@ -268,6 +276,8 @@ pub const Fingerprint = extern struct {
         solo,
         l2pf,
         bits,
+        kv_shard,
+        kv_shard_check,
         capacity,
         heat_high,
         heat_low,
@@ -309,6 +319,8 @@ pub const Fingerprint = extern struct {
             .solo = @intFromBool(s.solo),
             .l2pf = s.l2pf.words(),
             .bits = @as(u32, s.dense_bits) << 8 | s.head_bits,
+            .kv_shard = s.kv_shard.word(),
+            .kv_shard_check = s.kv_shard.checkWord(),
             .capacity = capacity,
             .heat_high = if (s.heat) |b| b.high_c else 0,
             .heat_low = if (s.heat) |b| b.low_c else 0,
@@ -352,6 +364,8 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "solo",
             "l2pf",
             "bits",
+            "kv_shard",
+            "kv_shard_check",
             "capacity",
             "heat_high",
             "heat_low",
@@ -477,6 +491,8 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .solo => "TF_GLM_CHUNK_SOLO",
         .l2pf => "TF_GLM_L2PF, _MB, _CTAS or _PACE_GBPS",
         .bits => "TF_GLM_DENSE_BITS or TF_GLM_HEAD_BITS",
+        .kv_shard => "TF_GLM_KV_SHARD, TF_GLM_KV_SHARD_CARRY or TF_GLM_KV_SHARD_TWINS",
+        .kv_shard_check => "TF_GLM_KV_SHARD_CHECK",
         .capacity => "the sequence capacity (the context)",
         .heat_high => "TF_HEAT_HIGH",
         .heat_low => "TF_HEAT_LOW",

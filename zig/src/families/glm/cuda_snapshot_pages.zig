@@ -81,11 +81,49 @@ pub const Pool = struct {
 
     /// The plan's parts to (`into`) or from the lease's pages, queued on `stream`: the core walk, a copy a piece.
     pub fn move(p: *const Pool, stream: cuda.Stream, lease: *const Lease, plan: *const Plan, into: bool) !void {
+        return p.moveParts(stream, lease, plan, into, true);
+    }
+
+    /// `move`, its latent parts too or not (`latent` false: TF_GLM_KV_SHARD's home rank restoring a state into a
+    /// stream whose latent rows it does not hold; those parts keep their place in the lease, untouched).
+    pub fn moveParts(p: *const Pool, stream: cuda.Stream, lease: *const Lease, plan: *const Plan, into: bool, latent: bool) !void {
         if (plan.len > lease.ids.items.len * page) return error.SnapshotSize;
         const arena = p.arena orelse return error.NoSnapshotRoom;
         const kept: walk.Kept = .{ .ids = lease.ids.items, .base = arena.ptr() };
         const c: Copy = .{ .d = arena.driver(), .s = stream, .into = into };
-        try walk.Device.each(plan.parts[0..plan.count], plan.ids, kept, c, Copy.run);
+        var off: usize = 0;
+        for (plan.parts[0..plan.count], 0..) |part, i| {
+            if (plan.part_lat[i] and !latent) {
+                off += part.len;
+                continue;
+            }
+            const ids = if (plan.part_lat[i]) plan.lids else plan.ids;
+            var done: usize = 0;
+            while (done < part.len) {
+                const at = off + done;
+                const src = walk.Device.piece(ids, part, done);
+                const len = @min(src.len, page - at % page);
+                const k = kept.base + @as(u64, kept.ids[at / page]) * page + at % page;
+                try Copy.run(c, src.live, k, len);
+                done += len;
+            }
+            off += part.len;
+        }
+    }
+
+    /// `n` bytes of the lease from byte `at` into device memory at `dst` (a carry's staging), on `stream`.
+    pub fn copyOut(p: *const Pool, stream: cuda.Stream, lease: *const Lease, at: usize, dst: u64, n: usize) !void {
+        if (at + n > lease.ids.items.len * page) return error.SnapshotSize;
+        const arena = p.arena orelse return error.NoSnapshotRoom;
+        const d = arena.driver();
+        var done: usize = 0;
+        while (done < n) {
+            const x = at + done;
+            const len = @min(n - done, page - x % page);
+            const src = arena.ptr() + @as(u64, lease.ids.items[x / page]) * page + x % page;
+            try d.check(d.api.cuMemcpyDtoDAsync_v2(dst + done, src, len, stream.handle), "cuMemcpyDtoDAsync");
+            done += len;
+        }
     }
 };
 

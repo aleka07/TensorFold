@@ -47,6 +47,17 @@ pub const Caches = struct {
     pt: u64 = 0, // on pages: the stream's table (i32 page ids), lc and pk then this cache's place in page 0; 0: rows
     ps: u64 = 0, // on pages: bytes from one page to the next
     pks: u64 = 0, // TF_GLM_KV_HOST: the pooled keys' own page stride (their pages on the device); 0: ps
+    lpt: u64 = 0, // sharded (TF_GLM_KV_SHARD): the latent rows' own table and stride (lc, ls); 0: pt and ps
+    lps: u64 = 0,
+
+    /// The latent rows' table and page stride: pt and ps, or sharded the latent pages' own.
+    pub fn latPt(c: Caches) u64 {
+        return if (c.lpt != 0) c.lpt else c.pt;
+    }
+
+    pub fn latPs(c: Caches) u64 {
+        return if (c.lpt != 0) c.lps else c.ps;
+    }
 };
 
 /// The block's scratch for up to `rows` rows.
@@ -124,18 +135,24 @@ pub fn prepareProfile(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, 
     if (qi) try projection.matmul(set, stream, ix.qb, s.qr, l.q_lora, s.qi, s.mm_part, rows, ix.heads * ix.d, l.q_lora, false);
 }
 
+fn attendScratch(l: Layer, s: Scratch, r0: usize) Scratch {
+    const ix = l.index;
+    var v = s; // the scratch from row r0
+    v.lat += r0 * l.lw * 2;
+    v.ikr += r0 * (ix.d + ix.heads) * 2;
+    v.igr += r0 * ix.d * 4;
+    v.qa += r0 * l.heads * l.lw * 2;
+    v.ol += r0 * l.heads * l.lw * 2;
+    v.qi += r0 * ix.heads * ix.d * 2;
+    return v;
+}
+
 /// One sequence's rows r0..r0 + rows at pos: latent and index keys written, dense then sparse attention into s.ol.
 pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
     const set = k.set;
     const ix = l.index;
     const kw_rows = ix.d + ix.heads;
-    var v = s; // the scratch from row r0
-    v.lat += r0 * l.lw * 2;
-    v.ikr += r0 * kw_rows * 2;
-    v.igr += r0 * ix.d * 4;
-    v.qa += r0 * l.heads * l.lw * 2;
-    v.ol += r0 * l.heads * l.lw * 2;
-    v.qi += r0 * ix.heads * ix.d * 2;
+    const v = attendScratch(l, s, r0);
     try writeKeys(k, stream, l, c, v, rows, pos);
     const t, const tk = try tables(l, c);
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
@@ -156,7 +173,40 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
             const slots = try g.gather(k.ops, stream, ix.gate, c.lc, c.pt, t.page_rows, pos, v.tokens, v.counts, rows, sparse.width);
             return latent.sparseAttentionFormat(set, stream, v.qa, slots, 0, .{}, v.tokens, v.counts, sparse.width, v.partials, v.ol, rows, l.heads, l.lw, scale);
         };
-        try latent.sparseAttentionFormat(set, stream, v.qa, c.lc, c.ls, t, v.tokens, v.counts, sparse.width, v.partials, v.ol, rows, l.heads, l.lw, scale);
+        try latent.sparseAttentionFormat(set, stream, v.qa, c.lc, c.ls, latTable(l, c), v.tokens, v.counts, sparse.width, v.partials, v.ol, rows, l.heads, l.lw, scale);
+    }
+}
+
+/// attend without its attention, for a rank that holds none of the stream's latent rows (TF_GLM_KV_SHARD): the rows'
+/// latents written (into this rank's trash page), their index keys and gates, and the token lists (every rank picks,
+/// and a split selection all-gathers); the holder attends for both ranks' heads.
+pub fn attendNoLatent(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64, host_pos: usize) !Scratch {
+    const ix = l.index;
+    _, const tk = try tables(l, c);
+    const v = attendScratch(l, s, r0);
+    try writeKeys(k, stream, l, c, v, rows, pos);
+    if (sparseRows(l, host_pos, rows)) try sparse.selectTokensProfile(k.set, k.ops, stream, v.qi, v.ikr + ix.d * 2, ix.d + ix.heads, c.pk, tk, pos, host_pos, rows, ix.heads, ix.d, c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
+    return v;
+}
+
+/// attend's attention alone, for `rows` rows whose latents, keys and token lists are in place: the queries at `qa`, the
+/// outputs into `ol` ([rows][heads][lw] bf16), the lists at `tokens` and `counts` (sparse rows), the scratch's partials
+/// and position slot; the same launches `attend` makes for those rows. Owner-computed attention (cuda_kv_shard_attn)
+/// runs it for the other rank's heads, with that rank's queries.
+pub fn attendOnly(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize, qa: u64, ol: u64, tokens: u64, counts: u64) !void {
+    var v = s;
+    v.qa = qa;
+    v.ol = ol;
+    const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
+    if (host_pos < l.dense_limit) {
+        const stamp = prof.span(k.prof, stream, .mla);
+        try denseAttention(k, stream, l, c, v, pos, rows, nch, part_rows, scale);
+        stamp.end();
+    }
+    if (sparseRows(l, host_pos, rows)) {
+        const stamp = prof.span(k.prof, stream, .mla);
+        defer stamp.end();
+        try latent.sparseAttentionFormat(k.set, stream, qa, c.lc, c.ls, latTable(l, c), tokens, counts, sparse.width, v.partials, ol, rows, l.heads, l.lw, scale);
     }
 }
 
@@ -201,7 +251,7 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
     if (host_pos < l.dense_limit) { // the same keys today's whole-chunk call read for this row
         var stamp = prof.span(k.prof, stream, .mla);
-        try latent.attentionFormat(k.set, stream, v.qa, c.lc, c.ls, .{ .pt = c.pt, .ps = c.ps }, at, v.partials, v.ol, v.dummy, 1, l.heads, l.lw, nch, scale, latent.headBlock(rows));
+        try latent.attentionFormat(k.set, stream, v.qa, c.lc, c.ls, .{ .pt = c.latPt(), .ps = c.latPs() }, at, v.partials, v.ol, v.dummy, 1, l.heads, l.lw, nch, scale, latent.headBlock(rows));
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -229,24 +279,31 @@ fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
             at = s.at;
         }
         const off = r0 * l.heads * l.lw * 2;
-        try latent.attentionFormat(k.set, stream, s.qa + off, c.lc, c.ls, .{ .pt = c.pt, .ps = c.ps }, at, s.partials, s.ol + off, s.dummy, n, l.heads, l.lw, nch, scale, hb);
+        try latent.attentionFormat(k.set, stream, s.qa + off, c.lc, c.ls, .{ .pt = c.latPt(), .ps = c.latPs() }, at, s.partials, s.ol + off, s.dummy, n, l.heads, l.lw, nch, scale, hb);
     }
 }
 
 /// A cache's tables: latent rows `t`, and pooled keys `tk` (on their own device pages under TF_GLM_KV_HOST).
+/// The latent table is the latent pages' own (`latPt`/`latPs`): sharded (TF_GLM_KV_SHARD) they are not the key pages'.
 fn tables(l: Layer, c: Caches) !struct { latent.Table, latent.Table } {
-    if (c.ps % (l.lw * 2) != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
-    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / (l.lw * 2) };
-    return .{ t, .{ .pt = c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows } };
+    if (c.ps % (l.lw * 2) != 0 or c.latPs() % (l.lw * 2) != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
+    const t = latTable(l, c);
+    // the pooled keys' table decides how tf_glm_dsa_tokens writes the lists, so it carries the latent table's units too
+    return .{ t, .{ .pt = c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = c.ps / (l.lw * 2), .logical = t.logical } };
+}
+
+/// The latent rows' table (`tables`[0] but through Caches.latPt/latPs: the same unsharded).
+fn latTable(l: Layer, c: Caches) latent.Table {
+    return .{ .pt = c.latPt(), .ps = c.latPs(), .page_rows = c.latPs() / (l.lw * 2), .logical = c.ls != 0 };
 }
 
 fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {
     const set = k.set;
     const ix = l.index;
     const kw_rows = ix.d + ix.heads;
-    const t, const tk = try tables(l, c);
+    _, const tk = try tables(l, c);
     var stamp = prof.span(k.prof, stream, .cache_write);
-    try latent.latentWriteFormat(set, stream, s.lat, l.lw, c.lc, c.ls, t, pos, rows, l.lw);
+    try latent.latentWriteFormat(set, stream, s.lat, l.lw, c.lc, c.ls, latTable(l, c), pos, rows, l.lw);
     stamp.end();
     stamp = prof.span(k.prof, stream, .index_update);
     try sparse.indexUpdate(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows);
