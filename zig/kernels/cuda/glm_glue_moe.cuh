@@ -23,9 +23,10 @@ extern "C" __global__ void __launch_bounds__(128)
 }
 
 // glue._topk, a warp a row: top_k by sigmoid + bias (ties to lower id), normed if `norm`, x scale; then shared expert.
+// Opt-in confidence-gated tail pruning (tau > 0): keeps ranks < k_min or normalized weight >= tau, drops tail to ne + 1 / 0.
 extern "C" __global__ void __launch_bounds__(32)
     tf_glm_topk(const float* logits, const float* bias, int* pick, float* wts, float scale, int ne, int top_k,
-                int norm) {
+                int norm, float tau, int k_min, int renorm) {
   glm_pdl::enter();
   constexpr int MAXE = 16;  // 512 experts a row
   const int64_t r = blockIdx.x;
@@ -59,10 +60,33 @@ extern "C" __global__ void __launch_bounds__(32)
       mine_id = id;
     }
   }
+  if (tau <= 0.0f) {
+    if (lane < top_k) {
+      const float v = norm ? div_full(mine, total + 1e-20f) : mine;
+      pick[r * (top_k + 1) + lane] = mine_id;
+      wts[r * (top_k + 1) + lane] = __fmul_rn(v, scale);
+    } else if (lane == top_k) {
+      pick[r * (top_k + 1) + lane] = ne;
+      wts[r * (top_k + 1) + lane] = 1.0f;
+    }
+    return;
+  }
+  const float p_norm = lane < top_k ? div_full(mine, total + 1e-20f) : 0.0f;
+  const bool keep = lane < top_k && (lane < k_min || p_norm >= tau);
+  float kept_sum = 0.0f;
+  if (renorm) {
+    const float contrib = keep ? mine : 0.0f;
+    for (int k = 0; k < top_k; ++k) kept_sum = kept_sum + __shfl_sync(0xffffffffu, contrib, k);
+  }
   if (lane < top_k) {
-    const float v = norm ? div_full(mine, total + 1e-20f) : mine;
-    pick[r * (top_k + 1) + lane] = mine_id;
-    wts[r * (top_k + 1) + lane] = __fmul_rn(v, scale);
+    if (keep) {
+      const float v = norm ? (renorm ? div_full(mine, kept_sum + 1e-20f) : p_norm) : mine;
+      pick[r * (top_k + 1) + lane] = mine_id;
+      wts[r * (top_k + 1) + lane] = __fmul_rn(v, scale);
+    } else {
+      pick[r * (top_k + 1) + lane] = ne + 1;
+      wts[r * (top_k + 1) + lane] = 0.0f;
+    }
   } else if (lane == top_k) {
     pick[r * (top_k + 1) + lane] = ne;
     wts[r * (top_k + 1) + lane] = 1.0f;

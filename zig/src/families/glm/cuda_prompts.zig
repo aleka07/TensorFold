@@ -39,6 +39,11 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
     try e.gate(null);
     var one: [1]Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = &e.bp, .segs = segs[0..parts.len] }};
     var f: Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = &e.pieces, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(true) else null };
+    if (comptime @hasField(Forward, "topk_tau") and @hasField(@TypeOf(e.settings), "topk_tau")) {
+        f.topk_tau = e.settings.topk_tau;
+        f.topk_min = e.settings.topk_min;
+        f.topk_renorm = e.settings.topk_renorm;
+    }
     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
         f.kv = e.kvCtx();

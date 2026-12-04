@@ -207,8 +207,9 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = picks[p];
-    pk[p] = e;
-    atomicAdd(&cnt[e], 1);
+    const int v = (e >= 0 && e < E) ? e : -1;
+    pk[p] = v;
+    if (v >= 0) atomicAdd(&cnt[v], 1);
   }
   __syncthreads();
   const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
@@ -216,6 +217,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = pk[p];
+    if (e < 0) continue;
     int rank = 0;
     for (int q = 0; q < p; ++q) rank += pk[q] == e;
     members[off[e] + rank] = p;
@@ -235,8 +237,9 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = picks[p];
-    pk[p] = e;
-    atomicAdd(&cnt[e], 1);
+    const int v = (e >= 0 && e < E) ? e : -1;
+    pk[p] = v;
+    if (v >= 0) atomicAdd(&cnt[v], 1);
   }
   __syncthreads();
   const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
@@ -244,6 +247,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = pk[p];
+    if (e < 0) continue;
     int rank = 0;
     for (int q = 0; q < p; ++q) rank += pk[q] == e;
     members[off[e] + rank] = p;
@@ -257,8 +261,9 @@ __device__ __forceinline__ void rank_pairs(const int* __restrict__ picks, int P,
   for (int e = tid; e < E; e += PLAN_THREADS) cnt[e] = 0;
   __syncthreads();
   const int p = blockIdx.x * PLAN_THREADS + tid;
-  const bool ok = p < P;
-  const int e = ok ? picks[p] : -1 - lane;
+  const int raw = p < P ? picks[p] : -1;
+  const bool ok = p < P && raw >= 0 && raw < E;
+  const int e = ok ? raw : -1 - lane;
   const unsigned same = __match_any_sync(0xffffffffu, e);
   const int below = __popc(same & ((1u << lane) - 1u));
   for (int w = 0; w < PLAN_THREADS / 32; ++w) {
@@ -304,7 +309,10 @@ __global__ void __launch_bounds__(PLAN_THREADS)
 __global__ void plan_scatter(const int* __restrict__ picks, int P, int E, const int* __restrict__ rank,
                              const int* __restrict__ hist, int* __restrict__ members) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p < P) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
+  if (p < P) {
+    const int e = picks[p];
+    if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
+  }
 }
 
 // plan_scatter over the first *rows rows' pairs (per a row).
@@ -312,7 +320,10 @@ __global__ void plan_scatter_rows(const int* __restrict__ picks, int P, int E, c
                                   const int* __restrict__ hist, int* __restrict__ members, const int* __restrict__ rows,
                                   int per) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p < min(P, *rows * per)) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
+  if (p < min(P, *rows * per)) {
+    const int e = picks[p];
+    if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
+  }
 }
 
 } // namespace tf_experts

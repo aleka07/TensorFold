@@ -39,9 +39,9 @@ __device__ __forceinline__ void hist_add(int* hist, int b) {
 __device__ __forceinline__ void digit_of(const int* hist, int need, uint32_t prefix, int shift, uint32_t* sh_prefix,
                                          int* sh_need) {
   const int lane = threadIdx.x & 31;
-  int h[8], own = 0;
+  int own = 0;
 #pragma unroll
-  for (int j = 0; j < 8; ++j) own += h[j] = hist[255 - 8 * lane - j];
+  for (int j = 0; j < 8; ++j) own += hist[255 - 8 * lane - j];
   int upto = own;
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) {
@@ -52,11 +52,12 @@ __device__ __forceinline__ void digit_of(const int* hist, int need, uint32_t pre
   if (lane == (hit ? __ffs(hit) - 1 : 31)) {  // no bin reaching need: digit 0 and need less every key, as select_rows
     int above = upto - own, digit = 0;
     for (int j = 0; j < 8; ++j) {
-      if (above + h[j] >= need) {
+      const int hj = hist[255 - 8 * lane - j];
+      if (above + hj >= need) {
         digit = 255 - 8 * lane - j;
         break;
       }
-      above += h[j];
+      above += hj;
     }
     *sh_need = need - above;
     *sh_prefix = prefix | ((uint32_t)digit << shift);
@@ -76,7 +77,7 @@ __device__ __forceinline__ int block_scan(int v, int (*wsum)[T / 32], int slot, 
   if (lane == 31) wsum[slot][warp] = inc;
   __syncthreads();
   int before = inc - v, all = 0;
-#pragma unroll
+#pragma unroll 4
   for (int w = 0; w < T / 32; ++w) {
     const int s = wsum[slot][w];
     if (w < warp) before += s;
@@ -131,6 +132,7 @@ __device__ void select_core(Sel<T>& sh, const Src& src, int n, int K, int64_t* _
   const int t = threadIdx.x;
   uint32_t prefix = 0, fixed = 0;
   int need = K;
+#pragma unroll 1
   for (int shift = 24; shift >= 0; shift -= 8) {  // four 8-bit radix passes find the K-th best key
     for (int b = t; b < 256; b += T) sh.hist[b] = 0;
     __syncthreads();
@@ -269,68 +271,65 @@ extern "C" __global__ void __launch_bounds__(glm_dsel::T2)
   int64_t* out = OUT + r * K;
   const int t = threadIdx.x;
   const RowSrc whole{row, NP, (reinterpret_cast<uintptr_t>(row) & 15) == 0};
-  if (NP <= CAP) {  // path 0: the whole row in one select
-    select_core<T2>(sm.sel, whole, NP, K, out);
-    if (PATH != nullptr && t == 0) PATH[r] = 0;
-    return;
-  }
-  const uint32_t* gt = bits + r * 2 * words;
-  const uint32_t* eq = gt + words;
-  const int nw = (NP + 31) / 32, per = (nw + T2 - 1) / T2;
-  const int wa = min(nw, t * per), wb = min(nw, wa + per);  // this thread's words, in pool order
-  int cg = 0, ce = 0;
-  for (int w = wa; w < wb; ++w) {
-    cg += __popc(gt[w]);
-    ce += __popc(eq[w]);
-  }
-  int n_gt, n_eq;
-  const int gt_before = block_scan<T2>(cg, sm.sel.wsum, 0, &n_gt);
-  const int eq_before = block_scan<T2>(ce, sm.sel.wsum, 1, &n_eq);
-  const int n_ge = n_gt + n_eq;
-  int path;
-  if (n_gt < K && K <= n_ge) {
-    // Path 3, ties at the floor: every gt pool, and the eq pools of eq rank under K - n_gt, in pool order.
-    const int need = K - n_gt;
-    int seen = eq_before, cs = 0;
+  int path = 0;
+  if (NP > CAP) {
+    const uint32_t* gt = bits + r * 2 * words;
+    const uint32_t* eq = gt + words;
+    const int nw = (NP + 31) / 32, per = (nw + T2 - 1) / T2;
+    const int wa = min(nw, t * per), wb = min(nw, wa + per);  // this thread's words, in pool order
+    int cg = 0, ce = 0;
     for (int w = wa; w < wb; ++w) {
-      const uint32_t e = eq[w];
-      uint32_t take = 0, m = e;
-      for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
-        take |= m & (0u - m);
-        m &= m - 1;
-      }
-      cs += __popc(gt[w] | take);
-      seen += __popc(e);
+      cg += __popc(gt[w]);
+      ce += __popc(eq[w]);
     }
-    int all;
-    int at = block_scan<T2>(cs, sm.sel.wsum, 0, &all);
-    seen = eq_before;
-    for (int w = wa; w < wb; ++w) {
-      const uint32_t e = eq[w];
-      uint32_t take = 0, m = e;
-      for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
-        take |= m & (0u - m);
-        m &= m - 1;
+    int n_gt, n_eq;
+    const int gt_before = block_scan<T2>(cg, sm.sel.wsum, 0, &n_gt);
+    const int eq_before = block_scan<T2>(ce, sm.sel.wsum, 1, &n_eq);
+    const int n_ge = n_gt + n_eq;
+    if (n_gt < K && K <= n_ge) {
+      // Path 3, ties at the floor: every gt pool, and the eq pools of eq rank under K - n_gt, in pool order.
+      const int need = K - n_gt;
+      int seen = eq_before, cs = 0;
+      for (int w = wa; w < wb; ++w) {
+        const uint32_t e = eq[w];
+        uint32_t take = 0, m = e;
+        for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
+          take |= m & (0u - m);
+          m &= m - 1;
+        }
+        cs += __popc(gt[w] | take);
+        seen += __popc(e);
       }
-      seen += __popc(e);
-      for (uint32_t s = gt[w] | take; s != 0; s &= s - 1) out[at++] = (int64_t)w * 32 + (__ffs(s) - 1);
+      int all;
+      int at = block_scan<T2>(cs, sm.sel.wsum, 0, &all);
+      seen = eq_before;
+      for (int w = wa; w < wb; ++w) {
+        const uint32_t e = eq[w];
+        uint32_t take = 0, m = e;
+        for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
+          take |= m & (0u - m);
+          m &= m - 1;
+        }
+        seen += __popc(e);
+        for (uint32_t s = gt[w] | take; s != 0; s &= s - 1) out[at++] = (int64_t)w * 32 + (__ffs(s) - 1);
+      }
+      path = 3;
+    } else if ((K <= n_ge && n_ge <= CAP) || (K <= n_gt && n_gt <= CAP)) {
+      // Path 1: every pool at or above the floor (or above it, when those hold K) in pool order holds the K best.
+      const bool with_eq = n_ge <= CAP;
+      const int n = with_eq ? n_ge : n_gt;
+      int at = with_eq ? gt_before + eq_before : gt_before;
+      for (int w = wa; w < wb; ++w)
+        for (uint32_t s = gt[w] | (with_eq ? eq[w] : 0u); s != 0; s &= s - 1) sm.idx[at++] = w * 32 + (__ffs(s) - 1);
+      __syncthreads();  // then their keys, spread over the threads (candidates may crowd a few threads' words)
+      for (int c = t; c < n; c += T2) sm.key[c] = order_key(row[sm.idx[c]]);
+      __syncthreads();
+      select_core<T2>(sm.sel, CandSrc{sm.key, sm.idx, n}, n, K, out);
+      path = 1;
+    } else {  // path 2: the floor overshot, or far too many above it: the whole row after the candidates missed
+      path = 2;
     }
-    path = 3;
-  } else if ((K <= n_ge && n_ge <= CAP) || (K <= n_gt && n_gt <= CAP)) {
-    // Path 1: every pool at or above the floor (or above it, when those hold K) in pool order holds the K best.
-    const bool with_eq = n_ge <= CAP;
-    const int n = with_eq ? n_ge : n_gt;
-    int at = with_eq ? gt_before + eq_before : gt_before;
-    for (int w = wa; w < wb; ++w)
-      for (uint32_t s = gt[w] | (with_eq ? eq[w] : 0u); s != 0; s &= s - 1) sm.idx[at++] = w * 32 + (__ffs(s) - 1);
-    __syncthreads();  // then their keys, spread over the threads (candidates may crowd a few threads' words)
-    for (int c = t; c < n; c += T2) sm.key[c] = order_key(row[sm.idx[c]]);
-    __syncthreads();
-    select_core<T2>(sm.sel, CandSrc{sm.key, sm.idx, n}, n, K, out);
-    path = 1;
-  } else {  // path 2: the floor overshot, or far too many above it: the whole row after the candidates missed
-    select_core<T2>(sm.sel, whole, NP, K, out);
-    path = 2;
   }
+  if (path == 0 || path == 2) select_core<T2>(sm.sel, whole, NP, K, out);
   if (PATH != nullptr && t == 0) PATH[r] = path;
 }

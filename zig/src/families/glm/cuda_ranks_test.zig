@@ -79,6 +79,72 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are 
     try std.testing.expectEqual(Mismatch{ .field = .vision, .rank = 1 }, mismatch(&all).?);
     all[1] = Fingerprint.of(2, 1, .{ .dense_bits = 4 }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37")); // packed on rank 1 only
     try std.testing.expectEqual(Mismatch{ .field = .bits, .rank = 1 }, mismatch(&all).?);
+    all[1] = Fingerprint.of(2, 1, .{ .topk_tau = 0.08 }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+    try std.testing.expectEqual(Mismatch{ .field = .topk_tau_bits, .rank = 1 }, mismatch(&all).?);
+    all[1] = Fingerprint.of(2, 1, .{ .topk_min = 5 }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+    try std.testing.expectEqual(Mismatch{ .field = .topk_cfg, .rank = 1 }, mismatch(&all).?);
+}
+
+test "TF_GLM_TOPK_TAU, _MIN, _RENORM: off by default, bounded parsing, refusals and rank agreement" {
+    const Env = struct {
+        fn empty(_: [:0]const u8) ?[]const u8 {
+            return null;
+        }
+        fn valid(k: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) return "0.08";
+            if (std.mem.eql(u8, k, "TF_GLM_TOPK_MIN")) return "5";
+            if (std.mem.eql(u8, k, "TF_GLM_TOPK_RENORM")) return "0";
+            return null;
+        }
+        fn neg_zero(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "-0.0" else null;
+        }
+        fn tau_one(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "1.0" else null;
+        }
+        fn tau_neg(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "-0.05" else null;
+        }
+        fn tau_nan(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "nan" else null;
+        }
+        fn min_zero(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_MIN")) "0" else null;
+        }
+        fn min_nine(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_MIN")) "9" else null;
+        }
+        fn bad_renorm(k: [:0]const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_RENORM")) "yes" else null;
+        }
+    };
+    var problem: []const u8 = "";
+    const def = try Settings.read(&Env.empty, &problem);
+    try std.testing.expectEqual(@as(f32, 0.0), def.topk_tau);
+    try std.testing.expectEqual(@as(u8, 6), def.topk_min);
+    try std.testing.expect(def.topk_renorm);
+
+    const nz = try Settings.read(&Env.neg_zero, &problem);
+    try std.testing.expectEqual(@as(u32, 0), Fingerprint.of(2, 0, nz, 8192, true, @splat(0), @splat(0), hashBytes("/c")).topk_tau_bits);
+
+    const on = try Settings.read(&Env.valid, &problem);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.08), on.topk_tau, 1e-7);
+    try std.testing.expectEqual(@as(u8, 5), on.topk_min);
+    try std.testing.expect(!on.topk_renorm);
+    const f_on = Fingerprint.of(2, 0, on, 8192, true, @splat(0), @splat(0), hashBytes("/c"));
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.08))), f_on.topk_tau_bits);
+    try std.testing.expectEqual(@as(u32, 5 << 1), f_on.topk_cfg);
+
+    inline for (.{ &Env.tau_one, &Env.tau_neg, &Env.tau_nan }) |g| {
+        try std.testing.expectError(error.BadSetting, Settings.read(g, &problem));
+        try std.testing.expectEqualStrings("TF_GLM_TOPK_TAU: float in [0, 1) (0: off)", problem);
+    }
+    inline for (.{ &Env.min_zero, &Env.min_nine }) |g| {
+        try std.testing.expectError(error.BadSetting, Settings.read(g, &problem));
+        try std.testing.expectEqualStrings("TF_GLM_TOPK_MIN: 1 to 8", problem);
+    }
+    try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_renorm, &problem));
+    try std.testing.expectEqualStrings("TF_GLM_TOPK_RENORM: 0 or 1", problem);
 }
 
 /// A world seen from `rank`: a group that sends to or receives from a rank it cannot reach fails at its end.
@@ -190,7 +256,7 @@ test "every media limit is part of the ranks' agreement" {
 test "every scheduling and identity field that differs stops the ranks" {
     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
         var all = [_]Fingerprint{ zero, one };
         @field(all[1], name) += 1;
         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);

@@ -128,13 +128,14 @@ extern "C" __global__ void tf_glm_combine(
   const int64_t r = blockIdx.x;
   float a[8] = {};
   for (int k = 0; k < slots; ++k) {
+    const float w = wts[r * slots + k];
+    if (w == 0.0f) continue;
     const int64_t i = (r * slots + k) * d + c;
     float v[8];
     if (y_f32)
       glm_glue::ld8(static_cast<const float*>(y) + i, v);
     else
       glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
-    const float w = wts[r * slots + k];
     for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
   }
   float* o = out + r * d + c;

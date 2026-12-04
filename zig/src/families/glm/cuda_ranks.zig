@@ -32,6 +32,9 @@ pub const Settings = struct {
     l2pf: l2pf.Options = .{}, // TF_GLM_L2PF and its knobs: a decode window's next weights read into L2 beside it
     kv_live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1: a keep carries the live KDA half alone (cuda_snapshot_layout.zig)
     kv_shard: kv_shard.Switches = .{}, // TF_GLM_KV_SHARD and its knobs: each stream's latent rows on one rank
+    topk_tau: f32 = 0.0, // TF_GLM_TOPK_TAU: opt-in tail-expert pruning threshold in [0, 1) (0: off, stock exact)
+    topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled (1..8)
+    topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
 
     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
@@ -179,6 +182,28 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        if (get("TF_GLM_TOPK_TAU")) |v| {
+            const tau = std.fmt.parseFloat(f32, v) catch std.math.nan(f32);
+            if (!std.math.isFinite(tau) or tau < 0.0 or tau >= 1.0) {
+                problem.* = "TF_GLM_TOPK_TAU: float in [0, 1) (0: off)";
+                return error.BadSetting;
+            }
+            s.topk_tau = if (tau == 0.0) 0.0 else tau;
+        }
+        if (get("TF_GLM_TOPK_MIN")) |v| {
+            const km = std.fmt.parseInt(u8, v, 10) catch 0;
+            if (km < 1 or km > 8) {
+                problem.* = "TF_GLM_TOPK_MIN: 1 to 8";
+                return error.BadSetting;
+            }
+            s.topk_min = km;
+        }
+        if (get("TF_GLM_TOPK_RENORM")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.topk_renorm = true else if (std.mem.eql(u8, v, "0")) s.topk_renorm = false else {
+                problem.* = "TF_GLM_TOPK_RENORM: 0 or 1";
+                return error.BadSetting;
+            }
+        }
         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
@@ -242,6 +267,8 @@ pub const Fingerprint = extern struct {
     bits: u32 = 16 << 8 | 16, // TF_GLM_DENSE_BITS << 8 | TF_GLM_HEAD_BITS: every rank's matmuls read the same codes
     kv_shard: u32 = 0, // TF_GLM_KV_SHARD and _CARRY, _TWINS (kv_shard.Switches.word; 0: off)
     kv_shard_check: u32 = 0, // TF_GLM_KV_SHARD_CHECK when on (0 off)
+    topk_tau_bits: u32 = 0, // TF_GLM_TOPK_TAU IEEE-754 f32 bits (0: off, stock exact)
+    topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
     capacity: u64, // tokens a sequence holds
     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
     heat_low: f64,
@@ -280,6 +307,8 @@ pub const Fingerprint = extern struct {
         bits,
         kv_shard,
         kv_shard_check,
+        topk_tau_bits,
+        topk_cfg,
         capacity,
         heat_high,
         heat_low,
@@ -324,6 +353,8 @@ pub const Fingerprint = extern struct {
             .bits = @as(u32, s.dense_bits) << 8 | s.head_bits,
             .kv_shard = s.kv_shard.word(),
             .kv_shard_check = s.kv_shard.checkWord(),
+            .topk_tau_bits = @bitCast(if (s.topk_tau == 0.0) @as(f32, 0.0) else s.topk_tau),
+            .topk_cfg = (@as(u32, s.topk_min) << 1) | @intFromBool(s.topk_renorm),
             .capacity = capacity,
             .heat_high = if (s.heat) |b| b.high_c else 0,
             .heat_low = if (s.heat) |b| b.low_c else 0,
@@ -370,6 +401,8 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "bits",
             "kv_shard",
             "kv_shard_check",
+            "topk_tau_bits",
+            "topk_cfg",
             "capacity",
             "heat_high",
             "heat_low",
@@ -498,6 +531,8 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .bits => "TF_GLM_DENSE_BITS or TF_GLM_HEAD_BITS",
         .kv_shard => "TF_GLM_KV_SHARD, TF_GLM_KV_SHARD_CARRY or TF_GLM_KV_SHARD_TWINS",
         .kv_shard_check => "TF_GLM_KV_SHARD_CHECK",
+        .topk_tau_bits => "TF_GLM_TOPK_TAU",
+        .topk_cfg => "TF_GLM_TOPK_MIN or TF_GLM_TOPK_RENORM",
         .capacity => "the sequence capacity (the context)",
         .heat_high => "TF_HEAT_HIGH",
         .heat_low => "TF_HEAT_LOW",
