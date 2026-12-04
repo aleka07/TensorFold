@@ -35,6 +35,11 @@ pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, ro
         inline for (.{ q, wk, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
         return cuda_pdl.launch(set.glue.absorb_q_mma, .{ .grid = .{ .x = @intCast(lw / 128), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
     }
+    if (set.prompt) {
+        var a: cuda.Args = .{};
+        inline for (.{ q, wk, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.absorb_q_exact, .{ .grid = .{ .x = @intCast(lw / 64), .y = cdiv(rows, 32), .z = @intCast(heads) }, .block = .{ .x = 128 } }, stream, &a);
+    }
     try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
 }
 
@@ -53,6 +58,11 @@ pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, r
         var a: cuda.Args = .{};
         inline for (.{ ol, wv, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
         return cuda_pdl.launch(set.glue.expand_v_mma, .{ .grid = .{ .x = @intCast(dv / 128), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+    if (set.prompt) {
+        var a: cuda.Args = .{};
+        inline for (.{ ol, wv, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.expand_v_exact, .{ .grid = .{ .x = @intCast(dv / 64), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
     }
     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
 }

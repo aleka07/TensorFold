@@ -648,14 +648,31 @@ test "GLM FP8 KV: absorbQ and expandV MMA dispatch strictly on prompt flag and r
         try t.expectEqualSlices(u64, &.{ 0x400, 0x500, 0x600, rows, 32 }, Rec.args[1][0..5]);
     }
 
-    // Decode (!prompt) or TF_GLM_LATENT_MMA=0: stock scalar kernels
-    for ([_]glue.Set{
-        .{ .glue = &ks, .prompt = false, .latent_mma = true },
-        .{ .glue = &ks, .prompt = true, .latent_mma = false },
-    }) |set| {
+    // Prompt + latent_mma=false (default bit-exact): W3-1 zero-SHFL bit-exact kernels
+    {
+        const prompt_exact: glue.Set = .{ .glue = &ks, .prompt = true, .latent_mma = false };
+        Rec.arity[kid(ks.absorb_q_exact)] = 5;
+        Rec.arity[kid(ks.expand_v_exact)] = 5;
+        for ([_]usize{ 1, 32, 64, 65, 2048 }) |rows| {
+            Rec.n = 0;
+            try latent.absorbQ(prompt_exact, stream, 0x100, 0x200, 0x300, rows, 32, 256, 512);
+            try latent.expandV(prompt_exact, stream, 0x400, 0x500, 0x600, rows, 32, 256, 512);
+            try t.expectEqual(@as(usize, 2), Rec.n);
+            try t.expectEqual(kid(ks.absorb_q_exact), Rec.ids[0]);
+            try t.expectEqual([3]u32{ 8, @intCast((rows + 31) / 32), 32 }, Rec.grid[0]);
+            try t.expectEqual(@as(u32, 128), Rec.blocks[0]);
+            try t.expectEqual(kid(ks.expand_v_exact), Rec.ids[1]);
+            try t.expectEqual([3]u32{ 4, @intCast((rows + 63) / 64), 32 }, Rec.grid[1]);
+            try t.expectEqual(@as(u32, 256), Rec.blocks[1]);
+        }
+    }
+
+    // Decode (!prompt): multi-row register-blocked bit-exact scalar kernels
+    {
+        const decode_set: glue.Set = .{ .glue = &ks, .prompt = false, .latent_mma = true };
         Rec.n = 0;
-        try latent.absorbQ(set, stream, 0x100, 0x200, 0x300, 64, 32, 256, 512);
-        try latent.expandV(set, stream, 0x400, 0x500, 0x600, 64, 32, 256, 512);
+        try latent.absorbQ(decode_set, stream, 0x100, 0x200, 0x300, 64, 32, 256, 512);
+        try latent.expandV(decode_set, stream, 0x400, 0x500, 0x600, 64, 32, 256, 512);
         try t.expectEqual(@as(usize, 2), Rec.n);
         try t.expectEqual(kid(ks.absorb_q), Rec.ids[0]);
         try t.expectEqual(kid(ks.expand_v), Rec.ids[1]);
