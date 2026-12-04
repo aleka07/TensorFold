@@ -1134,6 +1134,136 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
     state[2 * C + c] = last ? h2 : input(end - 1);
 }
 
+// Prefill-only (rows >= 128) uint4 (8x BF16 / 2x float4) vectorized static-tap short convolution.
+// Processes 128 rows per z-CTA (4x less 3-row halo recomputation than 32-row blocks) with 192 threads/CTA
+// (576/192 = 3 exact CTAs across C=4608, 0-ULP bit-exact vs tf_ink2_conv, 0 B spills).
+// Requires C % 8 == 0, parts == 1, dyn == nullptr, hist == nullptr, and 16B-aligned buffers.
+extern "C" __global__ void __launch_bounds__(192) tf_ink2_conv_vec8(const ConvArgs a) {
+    const int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    const int C = a.C, r0 = blockIdx.z * 128;
+    const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
+    if (c0 >= C || r0 >= sg.y) return;
+    float* state = a.state + sg.z * a.state_stride;
+
+    const auto load_f32x8 = [&](const float* p, float (&dst)[8]) {
+        const float4 v0 = *reinterpret_cast<const float4*>(p);
+        const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
+        dst[0] = v0.x; dst[1] = v0.y; dst[2] = v0.z; dst[3] = v0.w;
+        dst[4] = v1.x; dst[5] = v1.y; dst[6] = v1.z; dst[7] = v1.w;
+    };
+    const auto store_f32x8 = [&](float* p, const float (&src)[8]) {
+        *reinterpret_cast<float4*>(p) = make_float4(src[0], src[1], src[2], src[3]);
+        *reinterpret_cast<float4*>(p + 4) = make_float4(src[4], src[5], src[6], src[7]);
+    };
+    const auto load_bf16x8 = [&](const uint16_t* p, float (&dst)[8]) {
+        const uint4 u = *reinterpret_cast<const uint4*>(p);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+        dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
+        dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+    };
+    const auto store_bf16x8 = [&](uint16_t* p, const float (&src)[8]) {
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(src[0], src[1]);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(src[2], src[3]);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(src[4], src[5]);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(src[6], src[7]);
+        uint4 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&b0);
+        u.y = *reinterpret_cast<const uint32_t*>(&b1);
+        u.z = *reinterpret_cast<const uint32_t*>(&b2);
+        u.w = *reinterpret_cast<const uint32_t*>(&b3);
+        *reinterpret_cast<uint4*>(p) = u;
+    };
+    const auto input8 = [&](int t, float (&dst)[8]) {
+        const size_t at = static_cast<size_t>(t) * C + c0;
+        if (a.x_bf16) {
+            load_bf16x8(static_cast<const uint16_t*>(a.x) + at, dst);
+        } else {
+            load_f32x8(static_cast<const float*>(a.x) + at, dst);
+        }
+        if (a.round_in) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) dst[k] = bfr(dst[k]);
+        }
+    };
+
+    const int t0 = sg.x + r0, t1 = sg.x + min(sg.y, r0 + 128), end = sg.x + sg.y;
+    float h0[8], h1[8], h2[8];
+    if (r0 == 0) {
+        load_f32x8(state + c0, h0);
+        load_f32x8(state + C + c0, h1);
+        load_f32x8(state + 2 * C + c0, h2);
+    } else {
+        input8(t0 - 3, h0);
+        input8(t0 - 2, h1);
+        input8(t0 - 1, h2);
+    }
+
+    float w0[8], w1[8], w2[8], w3[8];
+    const uint4* wp = reinterpret_cast<const uint4*>(a.w + static_cast<size_t>(c0) * kConvTaps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint4 u = __ldg(wp + k);
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        const float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+        const float2 p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+        w0[2 * k]     = p0.x; w1[2 * k]     = p0.y; w2[2 * k]     = p1.x; w3[2 * k]     = p1.y;
+        w0[2 * k + 1] = p2.x; w1[2 * k + 1] = p2.y; w2[2 * k + 1] = p3.x; w3[2 * k + 1] = p3.y;
+    }
+
+    for (int t = t0; t < t1; ++t) {
+        const size_t at = static_cast<size_t>(t) * C + c0;
+        float x[8], y[8];
+        input8(t, x);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float v = w0[k] * h0[k] + w1[k] * h1[k];
+            v += w2[k] * h2[k];
+            v += w3[k] * x[k];
+            y[k] = (v + x[k]) / 2.2360679774997896f;
+        }
+        if (a.mode == 0) {
+            store_bf16x8(a.out + at, y);
+        } else if (a.mode == 1) {
+            float out_r[8];
+            if (a.base) {
+                float bv[8];
+                load_bf16x8(a.base + at, bv);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out_r[k] = bv[k] + bfr(y[k]);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out_r[k] = 0.0f + bfr(y[k]);
+            }
+            store_f32x8(a.resid + at, out_r);
+        } else {
+            float rv[8], out_v[8];
+            load_f32x8(a.resid + at, rv);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) out_v[k] = rv[k] + bfr(y[k]);
+            store_bf16x8(a.out + at, out_v);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            h0[k] = h1[k];
+            h1[k] = h2[k];
+            h2[k] = x[k];
+        }
+    }
+    if (r0 != 0) return;
+    if (t1 != end) {
+        input8(end - 3, h0);
+        input8(end - 2, h1);
+        input8(end - 1, h2);
+    }
+    store_f32x8(state + c0, h0);
+    store_f32x8(state + C + c0, h1);
+    store_f32x8(state + 2 * C + c0, h2);
+}
+
 // A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
 struct RewindSite {
     float* state;

@@ -117,6 +117,7 @@ pub const Kernels = struct {
     route_batch: ?[2]cuda.Function = null, // TF_INKLING2_ROUTE_BATCH (default on, sm_80+): 0-ULP 2D cp.async multi-row router (rows 5..32)
     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
     conv: cuda.Function,
+    conv_vec8: cuda.Function, // prefill-only (rows >= 128) uint4 vectorized static-tap conv (0-ULP vs tf_ink2_conv)
     softcap: cuda.Function,
     top1: cuda.Function,
     tobf: cuda.Function,
@@ -202,6 +203,7 @@ pub const Kernels = struct {
             .route_batch = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_BATCH", true) and try d.currentCapability() >= 80) .{ try mod.function("tf_ink2_route_batch_r4"), try mod.function("tf_ink2_route_batch_r8") } else null,
             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
             .conv = try mod.function("tf_ink2_conv"),
+            .conv_vec8 = try mod.function("tf_ink2_conv_vec8"),
             .softcap = try mod.function("tf_ink2_softcap"),
             .top1 = try mod.function("tf_ink2_top1"),
             .tobf = try mod.function("tf_ink2_tobf"),
@@ -628,6 +630,13 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
     a.add(c);
     // a stream's rows in blocks of 32 (blocks past a stream's rows return at once)
     const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
+    if (c.rows >= 128 and c.parts == 1 and c.dyn == 0 and c.hist == 0 and @rem(c.c, 8) == 0 and @rem(c.state_stride, 4) == 0 and
+        c.x % 16 == 0 and c.state % 16 == 0 and c.w % 16 == 0 and c.base % 16 == 0 and c.resid % 16 == 0 and c.out % 16 == 0)
+    {
+        const gx: u32 = @intCast(std.math.divCeil(i32, @divExact(c.c, 8), 192) catch unreachable);
+        const gz: u32 = @intCast(std.math.divCeil(i32, c.rows, 128) catch unreachable);
+        return go(k.conv_vec8, s, .{ .x = gx, .y = @intCast(streams), .z = gz }, 192, &a);
+    }
     try goDep(k, k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
 }
 
