@@ -100,7 +100,7 @@ test "forward: ModelOpt prompt buffers prune dead gathered/ao/moe FP32 and lazil
     try std.testing.expect(bp.ao_buf_idx != null and bp.moe_buf_idx != null);
     try std.testing.expectEqual(@as(usize, 8192), bp.expert_rows);
     // Simulate TF_ROCE=0 fallback: ensureFp32Fallback upgrades ao/moe to FP32 and allocates gathered cleanly
-    try bp.ensureFp32Fallback(&d);
+    try bp.ensureFp32Fallback(&d, .{ .handle = null, .d = &d });
     try std.testing.expect(bp.gathered != 0);
     try std.testing.expect(bp.ao_buf_idx == null and bp.moe_buf_idx == null);
     // Decode buffer (n=128 <= 128): gathered is ALWAYS pre-allocated so CUDA graph capture never allocates
@@ -261,6 +261,20 @@ test "forward: buildGlobalStripes plans per-item stripes for 4x500 warm-turns an
         covered += sm.rows;
     }
     try std.testing.expectEqual(@as(u32, 2048), covered);
+
+    // 3. Short prompt items (<= split_rows=64) in multi-item passes preserve exact BF16 split attention (allow_split=true),
+    // while >64-row items keep prompt4_fp8 (allow_split=false).
+    const short_segs = [_]kernels.Seg{
+        .{ .row0 = 0, .n = 26, .p0 = 12, .pad = 0, .off = 0 * per_slot },
+        .{ .row0 = 26, .n = 56, .p0 = 12, .pad = 1, .off = 1 * per_slot },
+        .{ .row0 = 82, .n = 128, .p0 = 12, .pad = 2, .off = 2 * per_slot },
+    };
+    const sp_plan = try fw.buildGlobalStripes(&c, false, 0, 210, heads, group, slots, 139, &short_segs);
+    try std.testing.expectEqual(@as(usize, 3), sp_plan.n_stripes);
+    try std.testing.expect(sp_plan.meta[0].allow_split);
+    try std.testing.expect(sp_plan.meta[1].allow_split);
+    try std.testing.expect(!sp_plan.meta[2].allow_split);
+    try std.testing.expectEqual(kernels.tileCount(56, group), sp_plan.nm);
 }
 
 test "forward: layoutFull aligns async_conv to 16 bytes for int4 LDG.E.128 even when nt is odd" {

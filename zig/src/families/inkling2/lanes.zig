@@ -304,6 +304,27 @@ pub const Lanes = struct {
         return false;
     }
 
+    /// Minimum uncached token delta per stream for `prefill_many` batching.
+    /// Packing prompts shorter than `experts.prompt_from` (128) into a larger batch crosses multiple solo-vs-batched
+    /// numerical boundaries (`n >= 16` q8_tc->cuBLASLt & mix_rows_pre_v, `n > 32` route_batch->router_gemm & cuBLASLt
+    /// heuristic algo switch at m=32/96, `n > 64` split BF16->FP8 attention, `n >= 128` BF16/EXL3->MXFP8).
+    /// Keeping `< 128`-token prompts on solo `prefillChunk` guarantees 0-ULP `conc=1 == conc=N` parity while preserving
+    /// full `prefill_many` packing for multi-hundred-token warm turns (`>= 128` rows each, e.g. 4x500..4x1024).
+    pub const prefill_many_min_rows: usize = @import("experts.zig").prompt_from;
+
+    /// Pure eligibility check for `prefill_many`: >= 2 streams, each uncached delta >= `prefill_many_min_rows`,
+    /// and total uncached rows <= `pass_rows`.
+    pub fn prefillManyEligible(deltas: []const usize, pass_rows: usize) bool {
+        if (deltas.len < 2 or deltas.len > engine.max_shared) return false;
+        var total: usize = 0;
+        for (deltas) |d| {
+            if (d < prefill_many_min_rows) return false;
+            total += d;
+            if (total > pass_rows) return false;
+        }
+        return true;
+    }
+
     /// Several prompts or resumed warm-turns in one Forward.stage pass (up to `pass_rows` total uncached tokens).
     /// Returns `false` with zero side effects if any stream is ineligible or the resolved delta exceeds `pass_rows`.
     fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
@@ -313,16 +334,16 @@ pub const Lanes = struct {
         for (ss, 0..) |s, i| {
             if (s.images.len > 0 or s.prompt_logprobs != null or s.isCancelled() or s.yields()) return false;
             const len = s.prompt().len;
-            if (len == 0 or len + self.x.e.maxWindowRows() >= self.x.e.capacity) return false;
+            if (len < prefill_many_min_rows or len + self.x.e.maxWindowRows() >= self.x.e.capacity) return false;
             if (self.lanes.contains(s)) return false;
             for (ss[0..i]) |prev| if (prev == s) return false;
         }
         var claimed: usize = 0;
         var slots: [engine.max_shared]u32 = undefined;
         var resumed: [engine.max_shared]?follow.Kept = undefined;
+        var deltas: [engine.max_shared]usize = undefined;
         var saved_reuse_failed: [engine.max_shared]bool = undefined;
         var saved_reuse_error: [engine.max_shared]?anyerror = undefined;
-        var total_rows: usize = 0;
         var committed = false;
         defer if (!committed) {
             for (ss[0..claimed], 0..) |s, i| {
@@ -346,9 +367,9 @@ pub const Lanes = struct {
             resumed[i] = self.resumeFrom(s, s.prompt().len, l.slot);
             const start: usize = if (resumed[i]) |r| r.at else 0;
             if (start >= s.prompt().len) return false;
-            total_rows += s.prompt().len - start;
-            if (total_rows > self.x.e.pass_rows) return false;
+            deltas[i] = s.prompt().len - start;
         }
+        if (!prefillManyEligible(deltas[0..ss.len], self.x.e.pass_rows)) return false;
         var parts: [engine.max_shared]engine.PromptPart = undefined;
         var firsts: [engine.max_shared]u32 = undefined;
         for (ss, 0..) |s, i| {
@@ -671,6 +692,24 @@ test "lanes: detached CoW snapshot resumes on any free slot without SnapshotElse
     try std.testing.expect(got_leg == null);
     try std.testing.expect(s2.reuse_failed);
     try std.testing.expectEqual(@as(?anyerror, error.SnapshotElsewhere), s2.reuse_error);
+}
+
+test "lanes: prefillManyEligible rejects <128-row items for 0-ULP conc parity and packs >=128-row warm turns" {
+    // conc_parity short prompts (26..56 uncached tokens + distractors): must run solo to avoid crossing
+    // q8_tc/cuBLASLt(16), route_batch/cuBLASLt-algo(32/96), split-attn(64), and MXFP8(128) boundaries.
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 26, 30 }, 4096));
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 26, 30, 35, 30 }, 4096));
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 56, 30, 35, 30 }, 4096));
+    // Mixed short + long must still reject so the short prompt never downgrades to MXFP8/FP8.
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 56, 500 }, 4096));
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 127, 128 }, 4096));
+    // Single item or over budget rejected.
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{500}, 4096));
+    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 2048, 2049 }, 4096));
+    // Warm turns >= 128 rows each pack cleanly up to pass_rows.
+    try std.testing.expect(Lanes.prefillManyEligible(&.{ 128, 128 }, 4096));
+    try std.testing.expect(Lanes.prefillManyEligible(&.{ 500, 500, 500, 500 }, 4096));
+    try std.testing.expect(Lanes.prefillManyEligible(&.{ 1024, 1024, 1024, 1024 }, 4096));
 }
 
 test "lanes: effectiveChunkLimit keeps solo conc=1 at full pass_rows and bounds conc>1 to interactive_chunk" {

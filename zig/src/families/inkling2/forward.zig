@@ -832,6 +832,9 @@ pub const Buffers = struct {
     gathered_bytes: usize = 0,
     exs: experts.Scratch = undefined,
     exs_body_bytes: usize = 0,
+    exs_buf_idx: ?usize = null, // index in `bufs` when `exs` omits `xu` (lazily upgraded via ensureExsFull on non-MXFP8 fallback)
+    exs_full_bytes: usize = 0,
+    exs_layer: ?cuda.exl3_experts.Layer = null,
     moe_modelopt_scratch: u64 = 0,
     moe_modelopt_scratch_bytes: usize = 0,
     preexp_slab_on: bool = true,
@@ -884,10 +887,10 @@ pub const Buffers = struct {
             break :blk .{ .o = try A(&b, d, slots * hd * 4), .ml = try A(&b, d, slots * 8), .slots = slots };
         };
         b.att = try A(&b, d, n * s.heads * hd * 2);
-        // On multi-rank ModelOpt prompt buffers (n > 128, never CUDA-graphed), in-place BF16 RoCE AR uses
-        // only BF16 ao/moe and never touches the 4-rank FP32 `gathered` buffer (saving 720 MiB @ 8192,
-        // 1,440 MiB @ 16384). Defer FP32 sizing to `ensureFp32Fallback` so TF_ROCE=0 / NCCL stays 100% safe.
-        const defer_fp32_gather = w.share.world > 1 and n > 128 and w.is_modelopt;
+        // On multi-rank prompt buffers (n > 128, never CUDA-graphed), in-place BF16 RoCE AR uses
+        // only BF16 ao/moe and never touches the multi-rank FP32 `gathered` buffer (saving 720 MiB @ 8192 TP4,
+        // 1,440 MiB @ 16384 TP4). Defer FP32 sizing to `ensureFp32Fallback` so TF_ROCE=0 / NCCL stays 100% safe.
+        const defer_fp32_gather = w.share.world > 1 and n > 128;
         b.ao_f32_bytes = n * h * 4;
         if (defer_fp32_gather) {
             b.ao_buf_idx = b.bufs.items.len;
@@ -925,10 +928,30 @@ pub const Buffers = struct {
                 const er = if (experts.groupedRows(ls.items, fast, n) < n) n else @min(n, expert_rows);
                 b.expert_rows = er;
                 const gr = experts.groupedRows(ls.items, fast, er);
-                const exs_total = try experts.scratchBytes(ex.layer, er, c.topk, gr);
-                const exs_base = try A(&b, d, exs_total);
-                b.exs = try experts.scratch(exs_base, ex.layer, er, c.topk, gr);
-                b.exs_body_bytes = exs_total - (b.exs.body - exs_base);
+                const exs_full = try experts.scratchBytes(ex.layer, er, c.topk, gr);
+                const mxfp8_env = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true);
+                const can_compact = blk: {
+                    if (n <= 128 or gr >= er or !mxfp8_env or !(try experts.fuseFromEnv()) or c.topk != 8) break :blk false;
+                    if (try d.currentCapability() < 120) break :blk false;
+                    for (ls.items) |ly| {
+                        if (!ly.shared_gu_in or ly.dims > 4608 or ly.dims % 256 != 0 or ly.width / 128 > 16) break :blk false;
+                        if ((ly.uniform_k2_gu != 4 and ly.uniform_k2_gu != 6) or (ly.uniform_k2_d != 4 and ly.uniform_k2_d != 6 and ly.uniform_k2_d != 8)) break :blk false;
+                    }
+                    break :blk true;
+                };
+                if (can_compact) {
+                    const exs_compact = try experts.scratchBytesCompact(ex.layer, er, c.topk, gr);
+                    b.exs_buf_idx = b.bufs.items.len;
+                    b.exs_full_bytes = exs_full;
+                    b.exs_layer = ex.layer;
+                    const exs_base = try A(&b, d, exs_compact);
+                    b.exs = try experts.scratchCompact(exs_base, ex.layer, er, c.topk, gr);
+                    b.exs_body_bytes = exs_compact - (b.exs.body - exs_base);
+                } else {
+                    const exs_base = try A(&b, d, exs_full);
+                    b.exs = try experts.scratch(exs_base, ex.layer, er, c.topk, gr);
+                    b.exs_body_bytes = exs_full - (b.exs.body - exs_base);
+                }
             },
             .modelopt => {
                 const er = @min(n, modelopt.max_prompt_rows);
@@ -955,7 +978,10 @@ pub const Buffers = struct {
 
     /// Lazily allocate FP32 `gathered` and upgrade BF16-pruned `ao`/`moe` to FP32 when a prompt call falls back off
     /// in-place BF16 RoCE (e.g. TF_ROCE=0, TF_INKLING2_ROCE_AR_BF16=0, or NCCL-only). Never called inside a graph.
-    pub fn ensureFp32Fallback(b: *Buffers, d: *const cuda.Driver) !void {
+    pub fn ensureFp32Fallback(b: *Buffers, d: *const cuda.Driver, s: cuda.Stream) !void {
+        const need = b.ao_buf_idx != null or b.moe_buf_idx != null or (b.gathered == 0 and b.gathered_bytes > 0);
+        if (!need) return;
+        try s.synchronize();
         if (b.ao_buf_idx) |idx| {
             var nb = try Buf.alloc(d, @max(b.ao_f32_bytes, 256));
             errdefer nb.free();
@@ -977,6 +1003,23 @@ pub const Buffers = struct {
         if (b.gathered == 0 and b.gathered_bytes > 0) {
             b.gathered = try alloc(d, &b.bufs, b.gpa, b.gathered_bytes);
         }
+    }
+
+    /// Lazily grow compact MXFP8 expert scratch (`!exs.has_xu`) to full size (with `xu`) when a tiled call falls back
+    /// off `fused_rot_q && use_mx_dn` (e.g. TF_INKLING2_EXL3_PROMPT_MXFP8=0 or runSplit). Never called inside a graph.
+    pub fn ensureExsFull(b: *Buffers, d: *const cuda.Driver, s: cuda.Stream) !void {
+        if (b.exs.has_xu) return;
+        const idx = b.exs_buf_idx orelse return;
+        const ly = b.exs_layer orelse return;
+        try s.synchronize();
+        var nb = try Buf.alloc(d, @max(b.exs_full_bytes, 256));
+        errdefer nb.free();
+        try nb.fill8(0, null);
+        b.bufs.items[idx].free();
+        b.bufs.items[idx] = nb;
+        b.exs = try experts.scratch(nb.ptr, ly, b.exs.rows, b.exs.slots, b.exs.grouped_rows);
+        b.exs_body_bytes = b.exs_full_bytes - (b.exs.body - nb.ptr);
+        b.exs_buf_idx = null;
     }
 
     pub fn deinit(b: *Buffers) void {
@@ -1206,6 +1249,9 @@ pub fn buildGlobalStripes(
         } else {
             const st_j = stripeRows(c, len_j, heads, sp_j, slots) orelse return error.Inkling2Partials;
             const chunk_j = if (st_j > 0) st_j else len_j;
+            // Short prompt items (<= split_rows = 64) that fit split partials stay on exact BF16 split attention
+            // (tf_ink2_attn_db4), matching solo ni == 1 instead of downgrading to FP8 prompt attention.
+            const split_prompt = st_j == 0 and len_j <= kernels.split_rows and len_j * heads * sp_j * kernels.subs <= slots;
             var off: usize = 0;
             while (off < len_j) : (off += chunk_j) {
                 const m = @min(chunk_j, len_j - off);
@@ -1215,11 +1261,12 @@ pub fn buildGlobalStripes(
                     .rows = @intCast(m),
                     .last_pos = @intCast(p0_j + off + m - 1),
                     .stride = sp_j,
-                    .allow_split = false,
+                    .allow_split = split_prompt,
                 };
                 out.segs[ns] = .{ .row0 = 0, .n = @intCast(m), .p0 = g.p0 + @as(i32, @intCast(off)), .pad = g.pad, .off = g.off };
                 ns += 1;
             }
+            if (split_prompt) need_mono = @max(need_mono, kernels.tileCount(len_j, group));
         }
     }
     if (need_mono > max_mono_tiles) return error.Inkling2Partials;
@@ -1574,8 +1621,8 @@ pub const Forward = struct {
             n += it.ids.len;
         }
         if (n == 0 or n > f.shape.rows or items.len > max_items or f.decode_items > items.len) return error.Inkling2Rows;
-        if (f.b.gathered == 0 and f.w.share.world > 1 and (!f.canRoceAr(n) or !f.w.is_modelopt or f.b.expert_rows < n)) {
-            try f.b.ensureFp32Fallback(f.d);
+        if (f.b.gathered == 0 and f.w.share.world > 1 and !f.canRoceAr(n)) {
+            try f.b.ensureFp32Fallback(f.d, f.stream);
         }
         const gpa = f.w.gpa;
         var host: std.ArrayList(u8) = .empty;
@@ -1707,7 +1754,7 @@ pub const Forward = struct {
             for (0..nb) |j| mix.blocks[j] = b.blocks + j * n * h * 2;
             mix.norm = l.norms;
             const pre: ?MixPlan = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
-            try ops.mixWith(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0);
+            try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, f.decode);
             const xq = b.normed;
             const xk = if (global) b.normed + n * h * 2 else xq;
             const xv = if (global) b.normed + 2 * n * h * 2 else xq;
@@ -1944,6 +1991,7 @@ pub const Forward = struct {
                     }
                 }
                 const ar_bf16 = f.canRoceAr(n);
+                if (!ar_bf16 and f.w.share.world > 1) try b.ensureFp32Fallback(f.d, s);
                 if (mxfp8_o and ar_bf16) {
                     const g = &f.m.bf16_gemm.?;
                     const wo = a.o.q8;
@@ -1976,7 +2024,7 @@ pub const Forward = struct {
             var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
             for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
             mm.norm[0] = l.mlp_norm;
-            try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
+            try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, f.decode);
             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
             } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
@@ -1989,9 +2037,27 @@ pub const Forward = struct {
             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
             var pending: ?experts.Combine = null;
             const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
-            const want_moe_bf16 = !piped and f.canRoceAr(n) and b.expert_rows >= n and (l.experts == .exl3 or l.experts == .modelopt);
-            // ModelOpt BF16 RoCE writes directly into b.moe and all-reduces in-place (never touches b.gathered).
-            const out = if (want_moe_bf16 and l.experts == .modelopt) b.moe else f.slot(b.moe, n);
+            // Decode/verify passes (including wide 128/256-row copy-bursts and conc=4/8) stay on grouped EXL3 decode
+            // kernels (`w <= b.exs.grouped_rows`, `< prompt_from`) for 0-ULP bit-exactness vs rows=1 decode.
+            const ex_step: usize = if (f.decode and l.experts == .exl3 and b.exs.grouped_rows > 0) @min(b.expert_rows, b.exs.grouped_rows) else b.expert_rows;
+            const want_moe_bf16 = !piped and f.canRoceAr(n) and (l.experts == .exl3 or l.experts == .modelopt) and
+                (b.expert_rows >= n or (f.decode and l.experts == .exl3 and f.m.experts.hasCombineBf16()));
+            const async_exl3 = async_roce and want_moe_bf16 and l.experts == .exl3 and experts.canMxfp8AsyncCombine(&f.m.experts, l.experts.exl3.layer, n, c.topk, !f.decode);
+            const moe_direct_bf16 = switch (l.experts) {
+                .exl3 => |ex| want_moe_bf16 and (async_exl3 or blk: {
+                    var check_r0: usize = 0;
+                    while (check_r0 < n) : (check_r0 += ex_step) {
+                        const cw = @min(ex_step, n - check_r0);
+                        if (!experts.willWriteBf16(&f.m.experts, ex.layer, cw, c.topk, true, !f.decode)) break :blk false;
+                    }
+                    break :blk true;
+                }),
+                .modelopt => want_moe_bf16,
+            };
+            if (!moe_direct_bf16 and f.w.share.world > 1) try b.ensureFp32Fallback(f.d, s);
+            // Direct BF16 RoCE writes into b.moe and all-reduces in-place (never touches FP32 b.gathered).
+            const out = if (moe_direct_bf16) b.moe else f.slot(b.moe, n);
+            const out_elem_bytes: usize = if (moe_direct_bf16) 2 else 4;
             var moe_is_bf16 = false;
             var moe_async_done = false;
             if (async_roce and want_moe_bf16 and l.experts == .modelopt) {
@@ -2017,7 +2083,7 @@ pub const Forward = struct {
                 }
                 try s.wait(sd.roce_done);
                 moe_async_done = true;
-            } else if (async_roce and want_moe_bf16 and l.experts == .exl3 and experts.canMxfp8AsyncCombine(&f.m.experts, l.experts.exl3.layer, n, c.topk, !f.decode)) {
+            } else if (async_exl3) {
                 const ex = l.experts.exl3;
                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
                 const hi = sd.hi.?;
@@ -2040,25 +2106,30 @@ pub const Forward = struct {
                 moe_async_done = true;
             } else {
                 var r0: usize = 0;
-                while (r0 < n) : (r0 += b.expert_rows) {
-                    const w = @min(b.expert_rows, n - r0);
+                while (r0 < n) : (r0 += ex_step) {
+                    const w = @min(ex_step, n - r0);
                     const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
                     const sel = r0 * c.topk * 4;
                     switch (l.experts) {
-                        .exl3 => |ex| if (piped) {
-                            pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
-                        } else if (want_moe_bf16) {
-                            moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, true, !f.decode);
-                        } else {
-                            _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
+                        .exl3 => |ex| {
+                            if (!b.exs.has_xu and w >= experts.prompt_from and (piped or !experts.usesCompactMxfp8(&f.m.experts, ex.layer, w, c.topk, true, !f.decode))) {
+                                try b.ensureExsFull(f.d, s);
+                            }
+                            if (piped) {
+                                pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
+                            } else if (moe_direct_bf16) {
+                                moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * out_elem_bytes, b.exs, true, !f.decode);
+                            } else {
+                                _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
+                            }
                         },
                         .modelopt => |ml| if (f.decode) {
-                            if (want_moe_bf16) {
+                            if (moe_direct_bf16) {
                                 moe_is_bf16 = try modelopt.runMaybeBf16Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 2, b.moe_modelopt_scratch, true);
                             } else {
                                 try modelopt.runF32Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch);
                             }
-                        } else if (want_moe_bf16) {
+                        } else if (moe_direct_bf16) {
                             try modelopt.run(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 2, b.moe_modelopt_scratch);
                             moe_is_bf16 = true;
                         } else try modelopt.runF32(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch),
@@ -2091,7 +2162,7 @@ pub const Forward = struct {
         for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
         fm.norm[0] = f.w.norm;
         const fpre: u64 = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
-        try ops.mixWith(k, s, fm, fpre);
+        try ops.mixWithExact(k, s, fm, fpre, f.decode);
         if (f.taps) |t| if (!t.prenorm48) try f.tap(t, b.normed, n, tap_layers.len - 1);
         if (f.skip_logits or f.defer_head) return; // taps only, or caller runs `runHead` in stripes
         var head_in: u64 = undefined;

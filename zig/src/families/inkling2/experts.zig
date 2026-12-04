@@ -179,6 +179,11 @@ pub const Kernels = struct {
         k.mod.unload();
         k.main.unload();
     }
+
+    /// True iff grouped decode combine writes direct BF16 (TF_INKLING2_EXL3_COMBINE_BF16=1).
+    pub fn hasCombineBf16(k: *const Kernels) bool {
+        return if (k.fast) |f| f.combine_nd_bf16 != null else false;
+    }
 };
 
 fn align256(n: usize) usize {
@@ -205,10 +210,11 @@ fn planBytes(l: ex.Layer, rows: usize, slots: usize) usize {
 /// partials) is only carved for a grouped call, past xd, and is sized for the most rows a grouped call takes.
 pub const Scratch = struct {
     plan: u64, // the item plan for `rows` rows (planSizes)
-    body: u64, // the call's xg | xu (y over both), xd, then z on the grouped kernels
+    body: u64, // the call's xg | xu (y over both), xd, then z on the grouped kernels (compact omits xu for tiled MXFP8)
     rows: usize, // the most rows a call takes
     slots: usize, // slots a row, at most 32
     grouped_rows: usize, // the most rows a call takes on the grouped kernels (z holds those partials)
+    has_xu: bool = true, // false when compact MXFP8 scratch omits xu (lazy upgrade via Buffers.ensureExsFull on fallback)
 };
 
 /// The grouped kernels' K-split partials of one pair, in fp32 elements (core's z).
@@ -223,6 +229,14 @@ fn bodyBytes(l: ex.Layer, pairs: usize, with_z: bool) !usize {
     var n = 2 * align256(pairs * l.dims * 2) + align256(pairs * l.width * 2);
     if (with_z) n += align256(try zPair(l) * pairs * 4);
     if (!with_z and fuseFromEnv() catch false) n += fuseBytes(l, pairs);
+    return n;
+}
+
+/// Compact MXFP8 tiled body bytes at `pairs` pairs: keeps xg (aliased by xq/xsc during gu, then BF16 y during mx_dn),
+/// omits xu (saving pairs * dims * 2 = 576 MiB @ 8192 rows, 288 MiB @ 4096 rows), keeps xd + fuse counters.
+fn bodyBytesCompact(l: ex.Layer, pairs: usize) usize {
+    var n = align256(pairs * l.dims * 2) + align256(pairs * l.width * 2);
+    if (fuseFromEnv() catch false) n += fuseBytes(l, pairs);
     return n;
 }
 
@@ -267,11 +281,47 @@ pub fn scratchBytes(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize)
     return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
 }
 
+/// Compact scratch bytes omitting `xu` on the tiled MXFP8 path (keeps `xg` for aliased `xq`/`xsc` -> BF16 `sc.y`,
+/// and keeps full `grouped_rows` body with `z` so grouped decode calls <= grouped_rows fit without reallocation).
+pub fn scratchBytesCompact(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !usize {
+    if (grouped_rows > rows) return error.BadExperts;
+    const tiled = if (grouped_rows < rows) bodyBytesCompact(l, rows * slots) else 0;
+    return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
+}
+
 /// The scratch over one allocation of scratchBytes() at `base`.
 pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
     if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
     _ = try zPair(l); // the tiles exist
-    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows };
+    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = true };
+}
+
+/// Compact scratch over one allocation of scratchBytesCompact() at `base` (no `xu` on tiled calls).
+pub fn scratchCompact(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
+    if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
+    _ = try zPair(l); // the tiles exist
+    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false };
+}
+
+/// Whether `runPromptWith` for this layer/call uses the compact MXFP8 path (`fused_rot_q && use_mx_dn`),
+/// aliasing `xq`/`xsc` into `sc.xg` (dead before `mx_dn` writes BF16 `sc.y`) and never touching `sc.xu`.
+pub fn usesCompactMxfp8(e: *const Kernels, l: ex.Layer, rows: usize, slots: usize, combine: bool, allow_mxfp8: bool) bool {
+    const f = e.fast orelse return false;
+    if (!allow_mxfp8 or e.mxfp8 == null or !combine or !promptable(l, rows)) return false;
+    const wide = rows >= prompt128_from and f.wide != null;
+    if (wide) return false;
+    const shared = f.rot_rows != null and l.shared_gu_in;
+    if (!shared or f.dn_fuse == null or slots != 8 or l.dims % 256 != 0 or l.dims > 4608 or l.width / 128 > 16) return false;
+    const kg = promptWidth(l.uniform_k2_gu) orelse return false;
+    const kd = promptWidth(l.uniform_k2_d) orelse return false;
+    return (kg == 0 or kg == 1) and (kd == 0 or kd == 1 or kd == 2);
+}
+
+/// Whether `runMaybeBf16With` with `want_bf16=true` writes BF16 directly to `out` (never needing FP32 `bp.gathered`).
+pub fn willWriteBf16(e: *const Kernels, l: ex.Layer, rows: usize, slots: usize, want_bf16: bool, allow_mxfp8: bool) bool {
+    if (!want_bf16) return false;
+    if (promptable(l, rows)) return usesCompactMxfp8(e, l, rows, slots, true, allow_mxfp8);
+    return e.hasCombineBf16();
 }
 
 /// Where the plan sits in the scratch.
@@ -285,11 +335,15 @@ fn planAt(l: ex.Layer, sc: Scratch) grouped.Plan {
     return .{ .members = ptr[0], .items = ptr[1], .counts = ptr[2], .rank = ptr[3], .hist = ptr[4] };
 }
 
-/// Core's buffers for a call of `rows` rows: xg, xu, xd and y (over xg|xu), z only on the grouped kernels.
-/// ids, count and members stay 0: the item plan (planAt) stands in for them, so core never reads them.
+/// Core's buffers for a call of `rows` rows: xg, xu (omitted when !sc.has_xu and !with_z), xd and y (over xg or xg|xu),
+/// z only on the grouped kernels. ids, count and members stay 0: the item plan (planAt) stands in for them, so core never reads them.
 fn carve(l: ex.Layer, sc: Scratch, rows: usize, with_z: bool) !ex.Scratch {
     const p = rows * sc.slots;
     const xg = sc.body;
+    if (!with_z and !sc.has_xu) {
+        const xd = xg + align256(p * l.dims * 2);
+        return .{ .xg = xg, .xu = 0, .xd = xd, .z = 0, .y = xg, .ids = 0, .count = 0, .members = 0, .rows = sc.rows, .slots = sc.slots };
+    }
     const xu = xg + align256(p * l.dims * 2);
     const xd = xu + align256(p * l.dims * 2);
     const z = if (with_z) xd + align256(p * l.width * 2) else 0;
@@ -367,7 +421,8 @@ pub fn runMxfp8NoCombine(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
     try e.router.route(s, pick, pairs, count, tile, p);
     const kg = promptWidth(l.uniform_k2_gu).?;
     const kd = promptWidth(l.uniform_k2_d).?;
-    const xq = c_sc.xu;
+    // Alias xq/xsc into c_sc.xg (dead before mx_dn writes BF16 c_sc.y into c_sc.xg in stream order; supports compact !has_xu).
+    const xq = c_sc.xg;
     const xsc = xq + align256(rows * l.dims);
     try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
     const xd_q = c_sc.xd;
@@ -483,6 +538,9 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     const use_mx_gu = allow_mxfp8 and e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
     const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
     const fused_rot_q = use_mx_gu and l.dims <= 4608;
+    // Compact scratch (sc.xu == 0) is strictly valid only on the fused_rot_q + use_mx_dn path (xq/xsc alias sc.xg,
+    // dead before mx_dn writes BF16 sc.y into sc.xg; sc.xu is never read or written). Fail closed otherwise.
+    if (sc.xu == 0 and !(fused_rot_q and use_mx_dn)) return error.BadExperts;
     // Persistent M-loop tile (240 = 3 x 80) when both gu and dn run the persistent MXFP8 kernels; 64/128 otherwise.
     const tile: usize = if (use_mx_dn) prompt_persist_tile else if (wide != null) prompt128_tile else prompt_tile;
     const items = grouped.maxItems(pairs, count, tile);
@@ -497,8 +555,9 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
     }
     if (use_mx_gu) {
         const mx = e.mxfp8.?;
-        const xq = sc.xu;
-        const xsc = sc.xu + align256(rows * l.dims);
+        // Alias xq/xsc into sc.xg when fused_rot_q is active (sc.xg is unused until mx_dn writes sc.y in stream order).
+        const xq = if (fused_rot_q) sc.xg else sc.xu;
+        const xsc = xq + align256(rows * l.dims);
         if (fused_rot_q) {
             try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
         } else {
@@ -690,4 +749,44 @@ test "experts: a 4,096-row pass carves inside its scratch, and 128-member items 
     try std.testing.expect(grouped.maxItems(4096 * 8, 385, prompt128_tile) <= grouped.maxItems(4096 * 8, 385, 16));
     try std.testing.expect(try scratchBytes(l, 2048, 8, prompt_from - 1) <= 360_000_000);
     try std.testing.expect(bytes <= 690_000_000);
+}
+
+test "experts: safe compact MXFP8 scratch omits xu (576 MiB saved @ 8K), aliases xq/xsc in sc.xg with zero overlap" {
+    var l = std.mem.zeroes(ex.Layer);
+    l.experts = 384;
+    l.dims = 4608;
+    l.width = 640;
+    l.codebook = .mcg;
+    l.shared_gu_in = true;
+    l.uniform_k2_gu = 4;
+    l.uniform_k2_d = 6;
+    const full_8k = try scratchBytes(l, 8192, 8, prompt_from - 1);
+    const compact_8k = try scratchBytesCompact(l, 8192, 8, prompt_from - 1);
+    // Exact xu savings at 8192 rows: 8192 * 8 * 4608 * 2 = 603,979,776 B (576 MiB).
+    try std.testing.expectEqual(@as(usize, 8192 * 8 * 4608 * 2), full_8k - compact_8k);
+    const full_4k = try scratchBytes(l, 4096, 8, prompt_from - 1);
+    const compact_4k = try scratchBytesCompact(l, 4096, 8, prompt_from - 1);
+    try std.testing.expectEqual(@as(usize, 4096 * 8 * 4608 * 2), full_4k - compact_4k);
+    const sc = try scratchCompact(0, l, 8192, 8, prompt_from - 1);
+    try std.testing.expect(!sc.has_xu);
+    for ([_]usize{ 1, 64, 127, 128, 2048, 4096, 8192 }) |rows| {
+        const z = rows < prompt_from;
+        const c = try carve(l, sc, rows, z);
+        const p = rows * 8;
+        try std.testing.expectEqual(c.xg, c.y);
+        if (z) {
+            // Grouped calls <= grouped_rows keep full xg | xu | xd | z inside compact body with zero reallocation.
+            try std.testing.expect(c.xu >= c.xg + p * l.dims * 2);
+            try std.testing.expect(c.xd >= c.xu + p * l.dims * 2);
+            try std.testing.expect(c.z + (try zPair(l)) * p * 4 <= compact_8k);
+        } else {
+            // Tiled MXFP8 calls omit xu: xq|xsc fit inside sc.xg before mx_dn writes BF16 sc.y == sc.xg.
+            try std.testing.expectEqual(@as(u64, 0), c.xu);
+            const xq_end = c.xg + align256(rows * l.dims) + align256(rows * (l.dims / 32));
+            try std.testing.expect(xq_end <= c.xd);
+            try std.testing.expect(c.y + p * l.dims * 2 <= c.xd);
+            const xd_end = c.xd + align256(p * l.width * 2) + fuseBytes(l, p);
+            try std.testing.expect(xd_end <= compact_8k);
+        }
+    }
 }

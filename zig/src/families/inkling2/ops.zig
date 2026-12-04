@@ -279,12 +279,18 @@ pub fn mixPre(k: *const Kernels, s: cuda.Stream, blk: u64, qs: u64, nqs: usize, 
 /// mix, with `pre` (a device MixPre, 0: none) for a wide call with a query and completed blocks: their rr and scores
 /// come from tf_ink2_mix_pre (the same bits).
 pub fn mixWith(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64) !void {
+    return mixWithExact(k, s, m, pre, false);
+}
+
+/// Like `mixWith`, with `exact = true` (decode/verify passes) skipping `mix_rows_pre_v` (18-warp / reversed-partial
+/// accumulation order) so `rows > mix_cl_rows` stays 0-ULP bit-exact with `tf_ink2_mix` / `tf_ink2_mix_cl_c4608`.
+pub fn mixWithExact(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64, exact: bool) !void {
     if (pre == 0 or !wideMix(@intCast(m.rows)) or m.query == 0 or m.n_blocks == 0) return mix(k, s, m);
     if (m.c > 10 * 512 or @rem(m.c, 128) != 0) return error.Inkling2MixWidth;
     var a: cuda.Args = .{};
     a.add(m);
     a.add(pre);
-    if (k.mix_rows_pre_v) |v| if (m.c == 4608 and (m.nq == 1 or m.nq == 3)) {
+    if (!exact) if (k.mix_rows_pre_v) |v| if (m.c == 4608 and (m.nq == 1 or m.nq == 3)) {
         return go(v[@intFromBool(m.nq == 3)], s, .{ .x = @intCast(m.rows) }, 576, &a);
     };
     try go(if (k.mix_rows_pre_c) |f| (if (m.c == 4608) f else k.mix_rows_pre) else k.mix_rows_pre, s, .{ .x = @intCast(m.rows) }, 512, &a);
