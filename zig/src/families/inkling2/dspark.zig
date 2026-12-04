@@ -211,7 +211,7 @@ const Kernels = struct {
     vocab8: cuda.Function,
     vocab8_pick: cuda.Function, // fused vocab8 + pick_part + lse_part (no x.logits DRAM traffic)
     vocab8_topk: cuda.Function, // fused vocab8 + block exact top-K (<= 64) for filtered coupled Gumbel-max
-    vocab4_pick: cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part (opt-in)
+    vocab4_pick: [max_batch]cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part + coupled sample (B=1..4)
     vocab4_topk: cuda.Function, // fused group-128 INT4 phi + block exact top-K (<= 64)
     ctx_kv_fp8: cuda.Function,
     block_qkv_fp8: cuda.Function,
@@ -254,7 +254,12 @@ const Kernels = struct {
         k.vocab8 = try mod.function("tf_ink2s_vocab8");
         k.vocab8_pick = try mod.function("tf_ink2s_vocab8_pick");
         k.vocab8_topk = try mod.function("tf_ink2s_vocab8_topk");
-        k.vocab4_pick = try mod.function("tf_ink2s_vocab4_pick");
+        k.vocab4_pick = .{
+            try mod.function("tf_ink2s_vocab4_pick_b1"),
+            try mod.function("tf_ink2s_vocab4_pick_b2"),
+            try mod.function("tf_ink2s_vocab4_pick_b3"),
+            try mod.function("tf_ink2s_vocab4_pick_b4"),
+        };
         k.vocab4_topk = try mod.function("tf_ink2s_vocab4_topk");
         k.ctx_kv_fp8 = try mod.function("tf_ink2s_ctx_kv_fp8");
         k.block_qkv_fp8 = try mod.function("tf_ink2s_block_qkv_fp8");
@@ -431,6 +436,7 @@ pub const Drafter = struct {
     calib: bool = false, // TF_INKLING2_DSPARK_CALIB: a draft's chance from its p through calib_table, not p itself
     sums: u64 = 0, // fp32 [max_batch][V / 4096]: tf_ink2s_lse_part's block sums
     chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
+    hold_host: ?cuda.HostBuffer = null, // pinned staging for async holdFn D2H (chance_dev + walk_host)
     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
     batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks
     hold_costs: [max_batch]HoldCost = undefined,
@@ -614,7 +620,9 @@ pub const Drafter = struct {
         x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", true);
         x.calib = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CALIB", false);
         x.fp8 = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true);
-        x.q4 = x.fp8 and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_Q4", true) and try e.d.currentCapability() >= 80;
+        const cap_sm80 = try e.d.currentCapability() >= 80;
+        x.q4 = x.fp8 and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_Q4", true) and cap_sm80;
+        x.phi_q4 = x.fp8 and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_PHI_Q4", false) and cap_sm80 and rank % 128 == 0;
         x.walk_graph_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_WALK_GRAPH", true);
         x.walk_gengine = .{ .d = e.d };
         x.walk_graphs = .init(gpa, x.walk_gengine.engine(), .{});
@@ -669,7 +677,7 @@ pub const Drafter = struct {
                 x.unembed = .{ .ptr = tmp.ptr, .n = x.nv, .k = hidden };
                 try x.foldHead(&ck);
                 x.unembed = .{ .ptr = 0, .n = x.nv, .k = hidden };
-                try x.fp8Phi();
+                if (x.phi_q4) try x.q4Phi() else try x.fp8Phi();
                 if (x.q4 and hidden % 128 == 0) {
                     if (x.head) |h| switch (h) {
                         .q8 => |q| {
@@ -696,7 +704,7 @@ pub const Drafter = struct {
                 x.unembed = .{ .ptr = tmp.ptr, .n = x.vocab, .k = hidden };
                 try x.foldHead(&ck);
                 x.unembed = try x.quantize(tmp.ptr, x.vocab, hidden);
-                try x.fp8Phi();
+                if (x.phi_q4) try x.q4Phi() else try x.fp8Phi();
                 try x.s.synchronize();
             } else {
                 x.unembed = .{ .ptr = try x.upload(u.bytes), .n = x.vocab, .k = hidden };
@@ -817,6 +825,7 @@ pub const Drafter = struct {
         x.topk_parts = try x.alloc(max_batch * max_parts * dspark_topk_max * @sizeOf(DsparkCand));
         if (x.chances_on) {
             x.chance_dev = try x.alloc(max_batch * block * 4);
+            x.hold_host = try cuda.HostBuffer.alloc(x.d, 2 * max_batch * block * 4);
         }
         x.po = try x.alloc(x.chunks * block * x.part.heads.len() * head_dim * 4);
         x.pml = try x.alloc(x.chunks * block * x.part.heads.len() * 2 * 4);
@@ -867,10 +876,25 @@ pub const Drafter = struct {
         try go(x.k.phi8, x.s, .{ .x = @intCast((V + 7) / 8) }, 256, &a);
     }
 
+    /// phi as group-128 symmetric INT4 rows (uint8 [V][rank/2] + fp32 scales [V][rank/128]) for the walk (2x less DRAM).
+    fn q4Phi(x: *Drafter) !void {
+        const V = x.nv;
+        const ng = rank / 128;
+        x.phi8 = try x.alloc(V * (rank / 2));
+        x.phi_scales = try x.alloc(V * ng * 4);
+        x.weight_bytes += V * (rank / 2 + ng * 4);
+        var a: cuda.Args = .{};
+        for ([_]u64{ x.phi, x.phi8, x.phi_scales }) |v| a.add(v);
+        a.add(@as(i32, @intCast(V)));
+        a.add(@as(i32, rank));
+        try go(x.k.q4_quant_bf16, x.s, .{ .x = @intCast((V * ng + 7) / 8) }, 256, &a);
+    }
+
     pub fn deinit(x: *Drafter) void {
         x.enc_graphs.deinit();
         x.walk_graphs.deinit();
         x.lanes.deinit(x.gpa);
+        if (x.hold_host) |*hb| hb.free();
         if (x.page_table_dev) |*b| b.free();
         if (x.page_table_host.len > 0) x.gpa.free(x.page_table_host);
         if (x.page_free.len > 0) x.gpa.free(x.page_free);
@@ -1956,7 +1980,7 @@ pub const Drafter = struct {
                 b.add(x.walk_sample_meta);
                 b.add(@as(i32, @intCast(j)));
                 b.add(@as(i32, @intCast(x.vlo)));
-                try go(if (x.phi_q4) x.k.vocab4_pick else x.k.vocab8_pick, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                try go(if (x.phi_q4) x.k.vocab4_pick[B - 1] else x.k.vocab8_pick, x.s, .{ .x = @intCast(parts) }, 256, &b);
             } else {
                 for (0..B) |s_| {
                     var b: cuda.Args = .{};
@@ -2107,27 +2131,39 @@ pub const Drafter = struct {
             const t0: ?u64 = if (tr) @import("lanes.zig").clockNs() else null;
             try x.encodeBatch(batch[0..nb]);
             try x.walkBatch(batch[0..nb]);
-            if (t0) |t| {
-                try x.s.synchronize();
-                var deepest: usize = 0;
-                for (batch[0..nb]) |b| deepest = @max(deepest, b.n);
-                const ns = @import("lanes.zig").clockNs() - t;
-                std.log.info("hold streams={d} depth={d} ms={d:.3}", .{ nb, deepest, @as(f64, @floatFromInt(ns)) / 1e6 });
-            }
             const need_chances = shouldFetchChances(x.chances_on, tr, x.coupled_sample, items[at..][0..nb]);
             if (need_chances) {
-                var cs: [max_batch][block]f32 = undefined;
+                const hb = x.hold_host.?.bytes;
+                const chance_bytes = nb * block * 4;
+                const walk_base = max_batch * block * 4;
+                try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(hb.ptr, x.chance_dev, chance_bytes, x.s.handle), "cuMemcpyDtoHAsync");
+                for (batch[0..nb], 0..) |b, bi| {
+                    try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(hb.ptr + walk_base + bi * block * 4, b.sl.walk, block * 4, x.s.handle), "cuMemcpyDtoHAsync");
+                }
                 try x.s.synchronize();
+                if (t0) |t| {
+                    var deepest: usize = 0;
+                    for (batch[0..nb]) |b| deepest = @max(deepest, b.n);
+                    const ns = @import("lanes.zig").clockNs() - t;
+                    std.log.info("hold streams={d} depth={d} ms={d:.3}", .{ nb, deepest, @as(f64, @floatFromInt(ns)) / 1e6 });
+                }
                 if (x.split) |sp| try sp.group.check();
-                try cuda.memory.download(x.d, x.chance_dev, std.mem.sliceAsBytes(cs[0..nb]));
-                for (batch[0..nb], cs[0..nb]) |b, c| {
+                const cs = x.hold_host.?.slice([block]f32)[0..nb];
+                for (batch[0..nb], cs, 0..) |b, c, bi| {
                     b.l.chance = c;
                     b.l.chance_n = @intCast(b.n);
-                    try cuda.memory.download(x.d, b.sl.walk, std.mem.sliceAsBytes(&b.l.walk_host));
+                    @memcpy(std.mem.sliceAsBytes(&b.l.walk_host), hb[walk_base + bi * block * 4 ..][0 .. block * 4]);
                     b.l.walk_ready = true;
                     if (tr) std.log.info("dspark hold slot={d} n={d} p={d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4}", .{ b.l.slot, b.n, c[0], c[1], c[2], c[3], c[4], c[5], c[6] });
                 }
             } else {
+                if (t0) |t| {
+                    try x.s.synchronize();
+                    var deepest: usize = 0;
+                    for (batch[0..nb]) |b| deepest = @max(deepest, b.n);
+                    const ns = @import("lanes.zig").clockNs() - t;
+                    std.log.info("hold streams={d} depth={d} ms={d:.3}", .{ nb, deepest, @as(f64, @floatFromInt(ns)) / 1e6 });
+                }
                 for (batch[0..nb]) |b| {
                     b.l.chance_n = 0;
                     b.l.walk_ready = false;

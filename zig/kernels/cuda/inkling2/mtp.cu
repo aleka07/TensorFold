@@ -1893,15 +1893,342 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_f32_m2(
     ink2s_q4::q4_tc_body<2, true>(x, ldx, W, scale, out, ldo, rows, N, K);
 }
 
-// Fused DSpark vocab4 (group-128 symmetric INT4 phi) + pick_part + lse_part (and optional exact block top-K).
-template <bool FILTERED>
-__device__ __forceinline__ void vocab4_pick_impl(const uint16_t* __restrict__ base, long long base_stride,
-                                                 const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
-                                                 const float* __restrict__ scales, const uint16_t* __restrict__ beta,
-                                                 float cap, int valid, int nv, int n,
-                                                 float2* __restrict__ picks, float* __restrict__ sums,
-                                                 const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo,
-                                                 DsparkCand* __restrict__ topk_parts) {
+// Fused DSpark vocab4 (group-128 symmetric INT4 phi) + pick_part + lse_part + coupled Gumbel sampling.
+// Halves phi DRAM traffic vs vocab8_pick (128 B/row vs 256 B/row) with register-resident latents, preloaded float2
+// scales, contiguous 32-row chunks, 32-lane parallel tanhf/__expf, and 0 B stack / 0 B spills across B = 1..4.
+namespace ink2s_v4 {
+
+__device__ __forceinline__ void vocab4_u4_n1(
+    const uint16_t* __restrict__ base, const uint16_t* __restrict__ latent,
+    const uint8_t* __restrict__ phi4, const float* __restrict__ scales,
+    const uint16_t* __restrict__ beta, float cap, int valid, int nv,
+    float2* __restrict__ picks, float* __restrict__ sums,
+    const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo) {
+    using namespace ink2s;
+    constexpr int kTile = 1024;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub = lane >> 3, sl = lane & 7;
+    const int grp = sl >> 2;
+    const int v0 = static_cast<int>(blockIdx.x) * kTile;
+    const int v1 = min(nv, v0 + kTile);
+
+    float lat[32];
+    const uint4* lptr = reinterpret_cast<const uint4*>(latent + sl * 32);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint4 lv = lptr[q];
+        lat[8 * q + 0] = bf(static_cast<uint16_t>(lv.x & 0xffffu));
+        lat[8 * q + 1] = bf(static_cast<uint16_t>(lv.x >> 16));
+        lat[8 * q + 2] = bf(static_cast<uint16_t>(lv.y & 0xffffu));
+        lat[8 * q + 3] = bf(static_cast<uint16_t>(lv.y >> 16));
+        lat[8 * q + 4] = bf(static_cast<uint16_t>(lv.z & 0xffffu));
+        lat[8 * q + 5] = bf(static_cast<uint16_t>(lv.z >> 16));
+        lat[8 * q + 6] = bf(static_cast<uint16_t>(lv.w & 0xffffu));
+        lat[8 * q + 7] = bf(static_cast<uint16_t>(lv.w >> 16));
+    }
+
+    const float inv_t = smeta ? smeta[0].inv_t : 0.0f;
+    unsigned long long sp_hash = 0ull;
+    if (inv_t > 0.0f) {
+        unsigned long long h = dspark_mix(smeta[0].seed + 0x9E3779B97F4A7C15ull);
+        sp_hash = dspark_mix(h ^ (static_cast<unsigned long long>(smeta[0].base_pos + static_cast<unsigned>(step_j)) * 0xD1B54A32D192ED03ull));
+    }
+
+    float bv = -INFINITY, lse = 0.0f;
+    int bi = 0x7fffffff;
+    const float2* scales2 = reinterpret_cast<const float2*>(scales);
+    const int vw0 = v0 + warp * 128;
+    const int vw1 = min(v1, vw0 + 128);
+
+    for (int vb = vw0; vb < vw1; vb += 32) {
+        const int my_v = vb + lane;
+        const float2 sc_my = (my_v < vw1) ? __ldg(scales2 + my_v) : make_float2(0.0f, 0.0f);
+        float my_s = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int v = vb + g * 4 + sub;
+            const float sc0 = __shfl_sync(0xffffffffu, sc_my.x, g * 4 + sub);
+            const float sc1 = __shfl_sync(0xffffffffu, sc_my.y, g * 4 + sub);
+            const float sc = grp == 0 ? sc0 : sc1;
+            float s = 0.0f;
+            if (v < vw1) {
+                const uint4 pv = __ldg(reinterpret_cast<const uint4*>(phi4 + static_cast<size_t>(v) * 128) + sl);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t pw = word(pv, q);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        s += static_cast<float>(static_cast<int>((pw >> (4 * i)) & 0xfu) - 8) * lat[8 * q + i];
+                    }
+                }
+                s *= sc;
+            }
+            s += __shfl_xor_sync(0xffffffffu, s, 4);
+            s += __shfl_xor_sync(0xffffffffu, s, 2);
+            s += __shfl_xor_sync(0xffffffffu, s, 1);
+            const float got = __shfl_sync(0xffffffffu, s, (lane & 3) * 8);
+            if ((lane >> 2) == g) my_s = got;
+        }
+        if (my_v < vw1 && my_v < valid) {
+            const float bt = bf(__ldg(beta + my_v));
+            const float b = bfr(my_s + bt);
+            const float xv = bfr(bf(__ldg(base + my_v)) + b);
+            const float val = bfr(tanhf(xv / cap) * cap);
+            float score = val;
+            if (inv_t > 0.0f) {
+                const float u = dspark_race_uniform_h(sp_hash, static_cast<unsigned>(col_lo + my_v));
+                score = val * inv_t - logf(-logf(u));
+            }
+            if (score > bv) {
+                if (sums) lse = (bv == -INFINITY ? 0.0f : (isfinite(score) ? lse * __expf(bv - score) : 0.0f)) + 1.0f;
+                bv = score;
+                bi = my_v;
+            } else {
+                if (score == bv && my_v < bi) bi = my_v;
+                if (sums && bv != -INFINITY) lse += (score == bv ? 1.0f : __expf(score - bv));
+            }
+        }
+    }
+
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ float sls[8];
+    float m = bv;
+    int mi = bi;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        better(m, mi, __shfl_xor_sync(0xffffffffu, m, off), __shfl_xor_sync(0xffffffffu, mi, off));
+    }
+    float ls = 0.0f;
+    if (sums) {
+        ls = (bv != -INFINITY && m != -INFINITY) ? (bv == m ? lse : (isfinite(m) ? lse * __expf(bv - m) : 0.0f)) : 0.0f;
+        ls = tf_common::warp_sum(ls);
+    }
+    if (lane == 0) {
+        sv[warp] = m;
+        si[warp] = mi;
+        sls[warp] = ls;
+    }
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        float fm = -INFINITY;
+        int fmi = 0x7fffffff;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) better(fm, fmi, sv[w], si[w]);
+        picks[blockIdx.x] = make_float2(fm, __int_as_float(fmi));
+        if (sums) {
+            float t = 0.0f;
+            if (fm != -INFINITY) {
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    if (sv[w] != -INFINITY) t += (sv[w] == fm) ? sls[w] : (isfinite(fm) ? sls[w] * __expf(sv[w] - fm) : 0.0f);
+            }
+            sums[blockIdx.x] = t;
+        }
+    }
+}
+
+template <int N>
+__device__ __forceinline__ void vocab4_w16(
+    const uint16_t* __restrict__ base, long long base_stride,
+    const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
+    const float* __restrict__ scales, const uint16_t* __restrict__ beta,
+    float cap, int valid, int nv,
+    float2* __restrict__ picks, float* __restrict__ sums,
+    const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo) {
+    using namespace ink2s;
+    constexpr int kTile = 1024;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub = lane >> 4, sl = lane & 15;
+    const int grp = sl >> 3;
+    const int parts = gridDim.x;
+    const int v0 = static_cast<int>(blockIdx.x) * kTile;
+    const int v1 = min(nv, v0 + kTile);
+
+    float lat[N][16];
+#pragma unroll
+    for (int st = 0; st < N; ++st) {
+        const uint4* lp = reinterpret_cast<const uint4*>(latent + static_cast<size_t>(st) * 256 + sl * 16);
+        const uint4 l0 = lp[0], l1 = lp[1];
+        lat[st][0]  = bf(static_cast<uint16_t>(l0.x & 0xffffu)); lat[st][1]  = bf(static_cast<uint16_t>(l0.x >> 16));
+        lat[st][2]  = bf(static_cast<uint16_t>(l0.y & 0xffffu)); lat[st][3]  = bf(static_cast<uint16_t>(l0.y >> 16));
+        lat[st][4]  = bf(static_cast<uint16_t>(l0.z & 0xffffu)); lat[st][5]  = bf(static_cast<uint16_t>(l0.z >> 16));
+        lat[st][6]  = bf(static_cast<uint16_t>(l0.w & 0xffffu)); lat[st][7]  = bf(static_cast<uint16_t>(l0.w >> 16));
+        lat[st][8]  = bf(static_cast<uint16_t>(l1.x & 0xffffu)); lat[st][9]  = bf(static_cast<uint16_t>(l1.x >> 16));
+        lat[st][10] = bf(static_cast<uint16_t>(l1.y & 0xffffu)); lat[st][11] = bf(static_cast<uint16_t>(l1.y >> 16));
+        lat[st][12] = bf(static_cast<uint16_t>(l1.z & 0xffffu)); lat[st][13] = bf(static_cast<uint16_t>(l1.z >> 16));
+        lat[st][14] = bf(static_cast<uint16_t>(l1.w & 0xffffu)); lat[st][15] = bf(static_cast<uint16_t>(l1.w >> 16));
+    }
+
+    __shared__ unsigned long long sp_hash[4];
+    __shared__ float sp_invt[4];
+    if (threadIdx.x < static_cast<unsigned>(N)) {
+        const int st = static_cast<int>(threadIdx.x);
+        const float it = smeta ? smeta[st].inv_t : 0.0f;
+        sp_invt[st] = it;
+        if (it > 0.0f) {
+            unsigned long long h = dspark_mix(smeta[st].seed + 0x9E3779B97F4A7C15ull);
+            h = dspark_mix(h ^ (static_cast<unsigned long long>(smeta[st].base_pos + static_cast<unsigned>(step_j)) * 0xD1B54A32D192ED03ull));
+            sp_hash[st] = h;
+        } else {
+            sp_hash[st] = 0ull;
+        }
+    }
+    __syncthreads();
+
+    float bv[N], lse[N];
+    int bi[N];
+#pragma unroll
+    for (int st = 0; st < N; ++st) {
+        bv[st] = -INFINITY;
+        bi[st] = 0x7fffffff;
+        lse[st] = 0.0f;
+    }
+
+    const float2* scales2 = reinterpret_cast<const float2*>(scales);
+    const int vw0 = v0 + warp * 128;
+    const int vw1 = min(v1, vw0 + 128);
+
+    for (int vb = vw0; vb < vw1; vb += 32) {
+        const int my_v = vb + lane;
+        const float2 sc_my = (my_v < vw1) ? __ldg(scales2 + my_v) : make_float2(0.0f, 0.0f);
+        float my_s[N];
+#pragma unroll
+        for (int st = 0; st < N; ++st) my_s[st] = 0.0f;
+
+        for (int g = 0; g < 16; ++g) {
+            const int v = vb + g * 2 + sub;
+            const bool ok = v < vw1;
+            const uint2 pv = ok ? __ldg(reinterpret_cast<const uint2*>(phi4 + static_cast<size_t>(v) * 128) + sl)
+                                : make_uint2(0u, 0u);
+            const float sc0 = __shfl_sync(0xffffffffu, sc_my.x, g * 2 + sub);
+            const float sc1 = __shfl_sync(0xffffffffu, sc_my.y, g * 2 + sub);
+            const float sc = grp == 0 ? sc0 : sc1;
+            float p[16];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                p[i]     = static_cast<float>(static_cast<int>((pv.x >> (4 * i)) & 0xfu) - 8);
+                p[8 + i] = static_cast<float>(static_cast<int>((pv.y >> (4 * i)) & 0xfu) - 8);
+            }
+#pragma unroll
+            for (int st = 0; st < N; ++st) {
+                float s = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) s += p[i] * lat[st][i];
+                s *= sc;
+                s += __shfl_xor_sync(0xffffffffu, s, 8);
+                s += __shfl_xor_sync(0xffffffffu, s, 4);
+                s += __shfl_xor_sync(0xffffffffu, s, 2);
+                s += __shfl_xor_sync(0xffffffffu, s, 1);
+                const float got = __shfl_sync(0xffffffffu, s, (lane & 1) * 16);
+                if ((lane >> 1) == g) my_s[st] = got;
+            }
+        }
+        if (my_v < vw1 && my_v < valid) {
+            const float bt = bf(__ldg(beta + my_v));
+#pragma unroll
+            for (int st = 0; st < N; ++st) {
+                const float b = bfr(my_s[st] + bt);
+                const float xv = bfr(bf(__ldg(base + static_cast<size_t>(st) * base_stride + my_v)) + b);
+                const float val = bfr(tanhf(xv / cap) * cap);
+                float score = val;
+                const float inv_t = sp_invt[st];
+                if (inv_t > 0.0f) {
+                    const float u = dspark_race_uniform_h(sp_hash[st], static_cast<unsigned>(col_lo + my_v));
+                    score = val * inv_t - logf(-logf(u));
+                }
+                if (score > bv[st]) {
+                    if (sums) lse[st] = (bv[st] == -INFINITY ? 0.0f : (isfinite(score) ? lse[st] * __expf(bv[st] - score) : 0.0f)) + 1.0f;
+                    bv[st] = score;
+                    bi[st] = my_v;
+                } else {
+                    if (score == bv[st] && my_v < bi[st]) bi[st] = my_v;
+                    if (sums && bv[st] != -INFINITY) lse[st] += (score == bv[st] ? 1.0f : __expf(score - bv[st]));
+                }
+            }
+        }
+    }
+
+    __shared__ float sv[4][8];
+    __shared__ int si[4][8];
+    __shared__ float sls[4][8];
+#pragma unroll
+    for (int st = 0; st < N; ++st) {
+        float m = bv[st];
+        int mi = bi[st];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            better(m, mi, __shfl_xor_sync(0xffffffffu, m, off), __shfl_xor_sync(0xffffffffu, mi, off));
+        }
+        float ls = 0.0f;
+        if (sums) {
+            ls = (bv[st] != -INFINITY && m != -INFINITY) ? (bv[st] == m ? lse[st] : (isfinite(m) ? lse[st] * __expf(bv[st] - m) : 0.0f)) : 0.0f;
+            ls = tf_common::warp_sum(ls);
+        }
+        if (lane == 0) {
+            sv[st][warp] = m;
+            si[st][warp] = mi;
+            sls[st][warp] = ls;
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < N) {
+        const int st = lane;
+        float m = -INFINITY;
+        int mi = 0x7fffffff;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) better(m, mi, sv[st][w], si[st][w]);
+        picks[static_cast<size_t>(st) * parts + blockIdx.x] = make_float2(m, __int_as_float(mi));
+        if (sums) {
+            float t = 0.0f;
+            if (m != -INFINITY) {
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    if (sv[st][w] != -INFINITY) t += (sv[st][w] == m) ? sls[st][w] : (isfinite(m) ? sls[st][w] * __expf(sv[st][w] - m) : 0.0f);
+            }
+            sums[static_cast<size_t>(st) * parts + blockIdx.x] = t;
+        }
+    }
+}
+
+}  // namespace ink2s_v4
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+tf_ink2s_vocab4_pick_b1(const uint16_t* __restrict__ base, long long base_stride,
+                        const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
+                        const float* __restrict__ scales, const uint16_t* __restrict__ beta,
+                        float cap, int valid, int nv, int n,
+                        float2* __restrict__ picks, float* __restrict__ sums,
+                        const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo) {
+    (void)base_stride;
+    (void)n;
+    ink2s_v4::vocab4_u4_n1(base, latent, phi4, scales, beta, cap, valid, nv, picks, sums, smeta, step_j, col_lo);
+}
+
+#define TF_INK2S_VOCAB4_PICK_N(NB)                                                                              \
+    extern "C" __global__ void __launch_bounds__(256) tf_ink2s_vocab4_pick_b##NB(                               \
+        const uint16_t* __restrict__ base, long long base_stride, const uint16_t* __restrict__ latent,          \
+        const uint8_t* __restrict__ phi4, const float* __restrict__ scales, const uint16_t* __restrict__ beta,  \
+        float cap, int valid, int nv, int n, float2* __restrict__ picks, float* __restrict__ sums,              \
+        const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo) {                                     \
+        (void)n;                                                                                                \
+        ink2s_v4::vocab4_w16<NB>(base, base_stride, latent, phi4, scales, beta, cap, valid, nv, picks, sums,    \
+                                 smeta, step_j, col_lo);                                                        \
+    }
+TF_INK2S_VOCAB4_PICK_N(2)
+TF_INK2S_VOCAB4_PICK_N(3)
+TF_INK2S_VOCAB4_PICK_N(4)
+#undef TF_INK2S_VOCAB4_PICK_N
+
+// Fused DSpark vocab4 (group-128 symmetric INT4 phi) + exact block top-K (<= 64) for filtered coupled Gumbel-max.
+extern "C" __global__ void __launch_bounds__(256, 2)
+tf_ink2s_vocab4_topk(const uint16_t* __restrict__ base, long long base_stride,
+                     const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
+                     const float* __restrict__ scales, const uint16_t* __restrict__ beta,
+                     float cap, int valid, int nv, int n,
+                     float2* __restrict__ picks, float* __restrict__ sums,
+                     const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo,
+                     DsparkCand* __restrict__ topk_parts) {
     using namespace ink2s;
     constexpr int kTile = 1024;
     constexpr int kMaxSt = 4;
@@ -1911,14 +2238,12 @@ __device__ __forceinline__ void vocab4_pick_impl(const uint16_t* __restrict__ ba
     const int v1 = min(nv, v0 + kTile);
     const int grp = lane >> 4;  // 0 for elements 0..127, 1 for elements 128..255
 
-    __shared__ uint16_t sh_val[FILTERED ? kMaxSt : 1][FILTERED ? kTile : 1];
-    if constexpr (FILTERED) {
+    __shared__ uint16_t sh_val[kMaxSt][kTile];
 #pragma unroll
-        for (int st = 0; st < kMaxSt; ++st) {
-            if (st < n) {
+    for (int st = 0; st < kMaxSt; ++st) {
+        if (st < n) {
 #pragma unroll
-                for (int m = 0; m < 4; ++m) sh_val[st][threadIdx.x + m * 256] = static_cast<uint16_t>(0xff80u);
-            }
+            for (int m = 0; m < 4; ++m) sh_val[st][threadIdx.x + m * 256] = static_cast<uint16_t>(0xff80u);
         }
     }
 
@@ -1944,7 +2269,7 @@ __device__ __forceinline__ void vocab4_pick_impl(const uint16_t* __restrict__ ba
         const int st = static_cast<int>(threadIdx.x);
         const float it = smeta ? smeta[st].inv_t : 0.0f;
         sp_invt[st] = it;
-        const bool filt = FILTERED && smeta && dspark_is_filtered(smeta[st]);
+        const bool filt = smeta && dspark_is_filtered(smeta[st]);
         sp_filt[st] = filt ? 1u : 0u;
         sp_reqk[st] = filt ? dspark_eff_k(smeta[st]) : 0u;
         if (it > 0.0f && !filt) {
@@ -1967,9 +2292,9 @@ __device__ __forceinline__ void vocab4_pick_impl(const uint16_t* __restrict__ ba
     }
 
     for (int v = v0 + warp; v < v1; v += 8) {
-        const uint32_t pw = __ldg(reinterpret_cast<const uint32_t*>(phi4 + static_cast<size_t>(v) * 128) + lane);
-        const float sc = __ldg(scales + static_cast<size_t>(v) * 2 + grp);
-        const float bt = bf(__ldg(beta + v));
+        const float sc = scales[static_cast<size_t>(v) * 2 + grp];
+        const uint32_t pw = reinterpret_cast<const uint32_t*>(phi4 + static_cast<size_t>(v) * 128)[lane];
+        const float bt = bf(beta[v]);
         float p[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -1988,21 +2313,13 @@ __device__ __forceinline__ void vocab4_pick_impl(const uint16_t* __restrict__ ba
                     const float val = bfr(tanhf(xv / cap) * cap);
                     const float inv_t = sp_invt[st];
                     float score = val;
-                    if constexpr (FILTERED) {
-                        if (sp_filt[st]) {
-                            sh_val[st][v - v0] = tobf(val);
-                            score = val * inv_t;
-                        } else if (inv_t > 0.0f) {
-                            const unsigned gid = static_cast<unsigned>(col_lo + v);
-                            const float u = dspark_race_uniform_h(sp_hash[st], gid);
-                            score = val * inv_t - logf(-logf(u));
-                        }
-                    } else {
-                        if (inv_t > 0.0f) {
-                            const unsigned gid = static_cast<unsigned>(col_lo + v);
-                            const float u = dspark_race_uniform_h(sp_hash[st], gid);
-                            score = val * inv_t - logf(-logf(u));
-                        }
+                    if (sp_filt[st]) {
+                        sh_val[st][v - v0] = tobf(val);
+                        score = val * inv_t;
+                    } else if (inv_t > 0.0f) {
+                        const unsigned gid = static_cast<unsigned>(col_lo + v);
+                        const float u = dspark_race_uniform_h(sp_hash[st], gid);
+                        score = val * inv_t - logf(-logf(u));
                     }
                     if (score > bv[st]) {
                         if (sums) lse[st] = (bv[st] == -INFINITY ? 0.0f : (isfinite(score) ? lse[st] * __expf(bv[st] - score) : 0.0f)) + 1.0f;
@@ -2051,36 +2368,13 @@ __device__ __forceinline__ void vocab4_pick_impl(const uint16_t* __restrict__ ba
             sums[static_cast<size_t>(st) * parts + blockIdx.x] = t;
         }
     }
-    if constexpr (FILTERED) {
-        __syncthreads();
-        for (int st = 0; st < n; ++st) {
-            if (sp_filt[st]) {
-                DsparkCand* dst = topk_parts + (static_cast<size_t>(st) * parts + blockIdx.x) * kDsparkTopK;
-                dspark_block_extract_topk(sh_val[st], v0, v1, valid, sp_invt[st], sp_reqk[st], dst);
-            }
+    __syncthreads();
+    for (int st = 0; st < n; ++st) {
+        if (sp_filt[st]) {
+            DsparkCand* dst = topk_parts + (static_cast<size_t>(st) * parts + blockIdx.x) * kDsparkTopK;
+            dspark_block_extract_topk(sh_val[st], v0, v1, valid, sp_invt[st], sp_reqk[st], dst);
         }
     }
-}
-
-extern "C" __global__ void __launch_bounds__(256)
-tf_ink2s_vocab4_pick(const uint16_t* __restrict__ base, long long base_stride,
-                     const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
-                     const float* __restrict__ scales, const uint16_t* __restrict__ beta,
-                     float cap, int valid, int nv, int n,
-                     float2* __restrict__ picks, float* __restrict__ sums,
-                     const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo) {
-    vocab4_pick_impl<false>(base, base_stride, latent, phi4, scales, beta, cap, valid, nv, n, picks, sums, smeta, step_j, col_lo, nullptr);
-}
-
-extern "C" __global__ void __launch_bounds__(256, 2)
-tf_ink2s_vocab4_topk(const uint16_t* __restrict__ base, long long base_stride,
-                     const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
-                     const float* __restrict__ scales, const uint16_t* __restrict__ beta,
-                     float cap, int valid, int nv, int n,
-                     float2* __restrict__ picks, float* __restrict__ sums,
-                     const WalkSampleMeta* __restrict__ smeta, int step_j, int col_lo,
-                     DsparkCand* __restrict__ topk_parts) {
-    vocab4_pick_impl<true>(base, base_stride, latent, phi4, scales, beta, cap, valid, nv, n, picks, sums, smeta, step_j, col_lo, topk_parts);
 }
 
 // Single-rank (split == null) pick + chance for greedy or unfiltered coupled Gumbel-max (grid B, block 256).
