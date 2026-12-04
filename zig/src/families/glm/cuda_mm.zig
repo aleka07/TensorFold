@@ -37,6 +37,18 @@ pub const Packed = struct {
     }
 };
 
+/// Scratch for W8A8 INT8-IMMA prompt GEMMs (`TF_GLM_W8A8=1`): quantized activations, transposed scales, sticky flag.
+pub const W8a8Scratch = struct {
+    xq: u64, // int8 [max_rows, max_k]
+    xa: u64, // fp32 [max_k / 64, align4(max_rows)]
+    exceptional: u64, // u32[1], zeroed once per prompt pass via cuMemsetD32Async
+    max_rows: usize,
+    max_k: usize,
+};
+
+/// Dynamic shared bytes for `glm_mm8i_128` (Tile8i<128, 64, 2, 4, 3>::SMEM = 38,784 B -> 2 CTAs/SM).
+pub const w8a8_smem: u32 = 3 * (128 * 64 + 128 * 4 + 8 * 32 * 4 * 4 + 8 * 8 * 2);
+
 /// glm_mm's bf16 kernels by row bucket, the K-slice reduce and the tiling.
 pub const Kernels = struct {
     by_rows: [4]cuda.Function, // bf16: 16, 32, 64, 128 rows a block
@@ -45,11 +57,13 @@ pub const Kernels = struct {
     reduce: cuda.Function,
     tile: cuda.Function,
     tile_packed: [3]cuda.Function, // glm_mm_tile4/6/8: packed rows and their scales into the tiles
+    quant_i8: cuda.Function = undefined, // L7a: bf16 rows -> int8 xq + transposed fp32 scales xa
+    mm8i_128: cuda.Function = undefined, // L7a: W8A8 INT8-IMMA prompt GEMM reading glm_mm_tile8 weights
     prompt_fixed_k: bool = false, // opt-in prompt experiment; never selected from the number of batched rows
     pdl: bool, // dependent launches: a matmul's weights stream in while the kernel before it finishes
 
     pub fn load(m: cuda.Module) !Kernels {
-        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .tile_packed = undefined, .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .pdl = true };
+        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .tile_packed = undefined, .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .quant_i8 = try m.function("glm_quant_rows_i8"), .mm8i_128 = try m.function("glm_mm8i_128"), .pdl = true };
         inline for (.{ "glm_mm16_16", "glm_mm16_32", "glm_mm16_64", "glm_mm16_128" }, 0..) |name, i| {
             k.by_rows[i] = try m.function(name);
             try k.by_rows[i].allowDynamicShared(smem(bucket(i)));
@@ -62,6 +76,7 @@ pub const Kernels = struct {
             k.tile_packed[wi] = try m.function(std.fmt.comptimePrint("glm_mm_tile{d}", .{b}));
         }
         try k.prompt.allowDynamicShared(smem(128));
+        try k.mm8i_128.allowDynamicShared(w8a8_smem);
         k.pdl = cuda_pdl.on();
         return k;
     }
@@ -100,7 +115,15 @@ pub fn partBytes(m: usize, w: Tiled) usize {
 
 /// x [m][k] (`ldx` apart) by `w` -> out [m][n] (`wide`: fp32); `one`: prompt blocks at any rows, sums per row alike.
 pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, part: u64, m: usize, wide: bool, one: bool) !void {
+    return matmulWith(k, s, x, ldx, w, out, part, m, wide, one, null);
+}
+
+/// `matmul` with opt-in W8A8 INT8-IMMA dispatch strictly gated on `one && w.bits == 8 && !prompt_fixed_k && w8a8 != null` (G4).
+pub fn matmulWith(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, part: u64, m: usize, wide: bool, one: bool, w8a8: ?W8a8Scratch) !void {
     if (w.k % 64 != 0 or w.n % 8 != 0 or x % 16 != 0 or ldx % 8 != 0) return error.BadShape;
+    if (one and w.bits == 8 and !k.prompt_fixed_k) if (w8a8) |sc| {
+        return matmulW8a8(k, s, x, ldx, w, out, m, wide, sc);
+    };
     var done: usize = 0;
     const wi = try widthIndex(w.bits);
     while (done < m) { // windows to 64 rows a launch with K slices; prompts in one launch of 128-row blocks, one slice
@@ -140,6 +163,45 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
             r.add(@as(c_int, @intFromBool(wide)));
             try cuda.launch.launch(k.reduce, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
         }
+        done += rows;
+    }
+}
+
+/// Quantize prompt activations [m, k] -> INT8 and run `glm_mm8i_128` against stock `glm_mm_tile8` weights.
+fn matmulW8a8(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, m: usize, wide: bool, sc: W8a8Scratch) !void {
+    if (sc.max_rows == 0 or w.k > sc.max_k or sc.xq % 16 != 0 or sc.xa % 16 != 0) return error.BadShape;
+    const kg_blocks: u32 = @intCast(((w.k / 64) + 3) / 4);
+    const cols: u32 = @intCast((w.n + 63) / 64);
+    var done: usize = 0;
+    while (done < m) {
+        const rows = @min(m - done, sc.max_rows);
+        const xa_stride = std.mem.alignForward(usize, rows, 4);
+        var qa: cuda.Args = .{};
+        qa.add(x + done * ldx * 2);
+        qa.add(@as(c_longlong, @intCast(ldx)));
+        qa.add(sc.xq);
+        qa.add(sc.xa);
+        qa.add(@as(c_longlong, @intCast(xa_stride)));
+        qa.add(@as(c_int, @intCast(rows)));
+        qa.add(@as(c_int, @intCast(w.k)));
+        qa.add(sc.exceptional);
+        try cuda.launch.launch(k.quant_i8, .{ .grid = .{ .x = @intCast(rows), .y = kg_blocks }, .block = .{ .x = 128 }, .pdl = k.pdl }, s, &qa);
+
+        const o = out + done * w.n * @as(usize, if (wide) 4 else 2);
+        const row_blocks: u32 = @intCast((rows + 127) / 128);
+        var ma: cuda.Args = .{};
+        ma.add(sc.xq);
+        ma.add(sc.xa);
+        ma.add(@as(c_longlong, @intCast(xa_stride)));
+        ma.add(w.w);
+        ma.add(w.s);
+        ma.add(o);
+        ma.add(@as(c_int, @intFromBool(wide)));
+        ma.add(@as(c_int, @intCast(rows)));
+        ma.add(@as(c_int, @intCast(w.n)));
+        ma.add(@as(c_int, @intCast(w.k)));
+        ma.add(@as(c_int, 8)); // 2D CTA swizzle group height
+        try cuda.launch.launch(k.mm8i_128, .{ .grid = .{ .x = row_blocks * cols }, .block = .{ .x = 256 }, .shared = w8a8_smem, .pdl = k.pdl }, s, &ma);
         done += rows;
     }
 }

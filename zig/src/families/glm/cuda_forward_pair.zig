@@ -13,6 +13,7 @@ const share = fw.Forward.share;
 pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !void {
     const two = [_]*const Forward{ a, b };
     const rows = [_]usize{ ra, rb };
+    try a.zeroW8a8();
     var cuts: [2][fw.max_pieces][2]usize = undefined;
     var n: [2]usize = undefined;
     for (two, rows, 0..) |f, R, i| {

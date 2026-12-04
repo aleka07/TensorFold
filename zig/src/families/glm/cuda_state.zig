@@ -14,6 +14,7 @@ const moe = @import("cuda_moe.zig");
 const glue = @import("cuda_glue.zig");
 const mlp = @import("cuda_mlp.zig");
 const kda_block = @import("cuda_kda_block.zig");
+const mm_mod = @import("cuda_mm.zig");
 
 /// A prompt chunk's rows (decode.PREFILL_ROWS).
 pub const prefill_rows = 2048;
@@ -227,9 +228,11 @@ pub const Buffers = struct {
     mcat: u64, // bf16 [rows][2 dims]: [enorm(me) | hnorm(hin)]
     mx: u64, // bf16 [rows][dims]: its stream
     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
+    w8a8: ?mm_mod.W8a8Scratch = null, // TF_GLM_W8A8=1 prompt scratch (xq, xa, exceptional)
 
     pub const Options = struct {
         exl3_bf16_slots: bool = false,
+        w8a8: bool = false,
     };
 
     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize) !Buffers {
@@ -268,7 +271,7 @@ pub const Buffers = struct {
     /// The fields a twin holds apart, by their index in make's sizes (make reads the fields from these indexes too).
     const twin_at = .{ .ids = 0, .x = 1, .normed = 2, .xs = 3, .post = 4, .comb = 5, .hcpart = 6, .gathered = 7, .hidden = 62, .fnormed = 63, .fxs = 64, .logits = 65, .part = 70 };
     /// make's size count when twin_at's indexes were last checked: adding or removing a size fails the build.
-    const twin_checked = 76;
+    const twin_checked = 79;
 
     /// Whether make's size `i` is one a twin holds apart.
     fn twinHolds(i: usize) bool {
@@ -299,8 +302,14 @@ pub const Buffers = struct {
         const np_max = capacity / sparse.pool;
         const sel = selectLs(rows, prefill, seg, np_max);
         var mm: usize = 4;
+        var max_k: usize = D;
         // windows under rows_from rows keep their K slices apart (a prompt's tail chunk on the prefill buffers too)
-        for (b16Shapes(w)) |sh_| mm = @max(mm, b16.partBytes(@min(rows, b16.rows_from - 1), sh_[0], sh_[1]));
+        for (b16Shapes(w)) |sh_| {
+            mm = @max(mm, b16.partBytes(@min(rows, b16.rows_from - 1), sh_[0], sh_[1]));
+            max_k = @max(max_k, sh_[1]);
+        }
+        const want_w8a8 = prefill and opts.w8a8;
+        const w8a8_xa_stride = std.mem.alignForward(usize, rows, 4);
         var x3: [4]usize = @splat(4); // EXL3 experts: each layer's path (the prompt kernels', or the grouped one) sizes it
         for (w.layers) |l| if (l.ffn == .moe) if (l.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
         if (w.mtp) |m| if (m.layer.ffn == .moe) if (m.layer.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
@@ -346,6 +355,9 @@ pub const Buffers = struct {
             rows * D * 4, // part: this rank's fp32 partial rows a split exchange sends from
             x3[0], x3[1], x3[2], x3[3], // EXL3 experts: prompt rotations and activations, or compact decode picks and partials
             if (split) rows * @max(3 * n, kw - 3 * n) * 2 else 4, // a split KDA stack's part rows
+            if (want_w8a8) rows * max_k else 4, // 76: W8A8 xq [rows, max_k] i8
+            if (want_w8a8) (max_k / 64) * w8a8_xa_stride * 4 else 4, // 77: W8A8 xa [max_k/64, align4(rows)] f32
+            4, // 78: W8A8 exceptional u32 flag
         };
         var held = sizes;
         if (twin != null) for (&held, 0..) |*bytes, i| { // a twin allocates its own rows only
@@ -405,6 +417,7 @@ pub const Buffers = struct {
         };
         out.moe.x3 = .{ .picks = p[71], .xg = p[72], .xu = p[73], .z = p[74] };
         out.kda.tmp = p[75];
+        out.w8a8 = if (want_w8a8) .{ .xq = p[76], .xa = p[77], .exceptional = p[78], .max_rows = rows, .max_k = max_k } else null;
         if (twin) |of| {
             var t = of.*;
             t.arena = out.arena;

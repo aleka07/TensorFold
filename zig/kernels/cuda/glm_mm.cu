@@ -2,10 +2,12 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <math.h>
 #include <stdint.h>
 
 #include "common/qmm_frag.cuh"
 #include "glm_pdl.cuh"
+#include "w4a8_normalize.h"
 
 namespace {
 
@@ -312,4 +314,242 @@ extern "C" __global__ void glm_mm_tile16(const __nv_bfloat16* __restrict__ src, 
     const int n = tt * 8 + (lane >> 2);
 #pragma unroll
     for (int v = 0; v < 16; ++v) dst[c * 16 + v] = src[(long long)n * K + g * 64 + frag_k(lane, v)];
+}
+
+// -- L7a: W8A8 INT8-IMMA prompt GEMM reading stock glm_mm_tile8 weights (^ 0x80808080u) ----------------------------
+namespace glm_mm8i {
+
+using namespace qmm_frag;
+
+// Within each 32-input step, IMMA slot s holds input slot_input(s), matching glm_mm_tile8's frag_k(lane, v).
+__host__ __device__ __forceinline__ int slot_input(int s) {
+    const int q = (s & 15) >> 2, i = s & 3;
+    return (s & 16) + 2 * q + (i & 1) + 8 * (i >> 1);
+}
+
+__device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void quant_rows_body(const __nv_bfloat16* x, long long ldx,
+                                                int8_t* xq, float* xa, long long xa_stride,
+                                                int M, int K, unsigned* exceptional) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int lane = threadIdx.x & 31;
+    const int g = blockIdx.y * 4 + (threadIdx.x >> 5);
+    if (g * 64 >= K) return;
+
+    const __nv_bfloat16* src = x + (long long)row * ldx + g * 64;
+    const int s0 = (2 * lane) & 31;
+    const int step = lane >> 4;
+    const float v0 = __bfloat162float(src[step * 32 + slot_input(s0)]);
+    const float v1 = __bfloat162float(src[step * 32 + slot_input(s0 + 1)]);
+
+    if (__any_sync(0xffffffffu, !isfinite(v0) || !isfinite(v1))) {
+        if (lane == 0) {
+            atomicOr(exceptional, 1u);
+            xa[(long long)g * xa_stride + row] = 0.0f;
+        }
+        reinterpret_cast<uint16_t*>(xq + (long long)row * K + g * 64)[lane] = 0u;
+        return;
+    }
+
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+
+    const float a = amax > 0.0f ? amax / 127.0f : 1.0f;
+    const float inv = amax > 0.0f ? 127.0f / amax : 1.0f;
+    if (__any_sync(0xffffffffu, !isfinite(a))) {
+        if (lane == 0) {
+            atomicOr(exceptional, 1u);
+            xa[(long long)g * xa_stride + row] = 0.0f;
+        }
+        reinterpret_cast<uint16_t*>(xq + (long long)row * K + g * 64)[lane] = 0u;
+        return;
+    }
+
+    const int q0 = __float2int_rn(tf_w4a8_normalized(v0, amax, inv));
+    const int q1 = __float2int_rn(tf_w4a8_normalized(v1, amax, inv));
+    const uint16_t packed = (uint16_t)((q0 & 0xFF) | ((q1 & 0xFF) << 8));
+    reinterpret_cast<uint16_t*>(xq + (long long)row * K + g * 64)[lane] = packed;
+    if (lane == 0) xa[(long long)g * xa_stride + row] = a;
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES>
+struct Tile8i {
+    static constexpr int GS = 64;
+    static constexpr int THREADS = WM * WN * 32;
+    static constexpr int MT = BM / WM / 16;
+    static constexpr int NT = BN / WN / 8;
+    static constexpr int TILES_N = BN / 8;
+    static constexpr int X = BM * GS;
+    static constexpr int XA = BM * 4;
+    static constexpr int W = TILES_N * 32 * 4 * 4;
+    static constexpr int S = TILES_N * 8 * 2;
+    static constexpr int STAGE = X + XA + W + S;
+    static constexpr int SMEM = STAGES * STAGE;
+};
+
+// Preserves glm_pdl_scan weight-first prologue: grid_launch(); loadW(...); grid_wait(); loadX(...); for (int it ...)
+// No const __restrict__ on xq, xa, out (PDL activation buffers).
+template <int BM, int BN, int WM, int WN, int STAGES>
+__device__ __forceinline__ void mm_kernel(const int8_t* xq, const float* xa, long long xa_stride,
+        const uint32_t* __restrict__ w, const __half* __restrict__ s, void* out,
+        int f32, int M, int N, int K, int group) {
+    using T = Tile8i<BM, BN, WM, WN, STAGES>;
+    extern __shared__ __align__(128) unsigned char buf[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp / WN, wn = warp % WN;
+    const int KG = K >> 6, N8 = N >> 3;
+    const int2 at = tile_of(blockIdx.x, M, N, BM, BN, group);
+    const int m0 = at.x, n0 = at.y;
+    const int t0 = n0 >> 3;
+
+    auto stage = [&](int st) { return buf + st * T::STAGE; };
+
+    auto loadW = [&](int st, int g) {
+        unsigned char* pw = stage(st) + T::X + T::XA;
+        constexpr int PER_TILE = 32;
+        for (int c = tid; c < T::TILES_N * PER_TILE; c += T::THREADS) {
+            const int tt = c / PER_TILE, off = c % PER_TILE;
+            if (t0 + tt >= N8) continue;
+            const long long src = ((long long)(t0 + tt) * KG + g) * 512 + off * 16;
+            cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
+        }
+        unsigned char* ps = pw + T::W;
+        for (int tt = tid; tt < T::TILES_N; tt += T::THREADS) {
+            if (t0 + tt >= N8) continue;
+            cp16(ps + tt * 16, s + ((long long)(t0 + tt) * KG + g) * 8);
+        }
+    };
+
+    auto loadX = [&](int st, int g) {
+        unsigned char* p = stage(st);
+        for (int c = tid; c < BM * 4; c += T::THREADS) {
+            const int r = c >> 2, ch = c & 3;
+            const int row = min(m0 + r, M - 1);
+            cp16z(p + r * 64 + swz<4>(r, ch) * 16, xq + (long long)row * K + g * 64 + ch * 16, m0 + r < M);
+        }
+        float* pfa = reinterpret_cast<float*>(p + T::X);
+        for (int c = tid; c < BM / 4; c += T::THREADS) {
+            const int r = c * 4;
+            if (m0 + r + 3 < M) {
+                cp16(pfa + r, xa + (long long)g * xa_stride + m0 + r);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const bool ok = (m0 + r + e) < M;
+                    if (ok) cp4(pfa + r + e, xa + (long long)g * xa_stride + m0 + r + e);
+                    else pfa[r + e] = 0.0f;
+                }
+            }
+        }
+    };
+
+    float acc[T::MT][T::NT][4];
+#pragma unroll
+    for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+        for (int j = 0; j < T::NT; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+    grid_launch();
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st)
+        if (st < KG) loadW(st, st);
+    grid_wait();
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st) {
+        if (st < KG) loadX(st, st);
+        commit();
+    }
+
+    for (int it = 0; it < KG; ++it) {
+        wait<STAGES - 2>();
+        __syncthreads();
+        const int next = it + STAGES - 1;
+        if (next < KG) {
+            loadX(next % STAGES, next);
+            loadW(next % STAGES, next);
+        }
+        commit();
+
+        const unsigned char* p = stage(it % STAGES);
+        const float* pfa = reinterpret_cast<const float*>(p + T::X);
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(p + T::X + T::XA);
+        const __half* ps = reinterpret_cast<const __half*>(p + T::X + T::XA + T::W);
+
+#pragma unroll
+        for (int i = 0; i < T::MT; ++i) {
+            const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+            uint32_t a0[4], a1[4];
+            ldmatrix4(a0, p + r * 64 + swz<4>(r, (lane >> 4)) * 16);
+            ldmatrix4(a1, p + r * 64 + swz<4>(r, 2 + (lane >> 4)) * 16);
+            const int r0 = wm * (BM / WM) + i * 16 + (lane >> 2);
+            const float ra0 = pfa[r0];
+            const float ra1 = pfa[r0 + 8];
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) {
+                const uint32_t* tp = pw + ((wn * T::NT + j) * 32 + lane) * 4;
+                int iacc[4] = { 0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000 };
+                mma_s8(iacc, a0, tp[0] ^ 0x80808080u, tp[1] ^ 0x80808080u);
+                mma_s8(iacc, a1, tp[2] ^ 0x80808080u, tp[3] ^ 0x80808080u);
+                const __half2 h = *reinterpret_cast<const __half2*>(ps + (wn * T::NT + j) * 8 + (lane & 3) * 2);
+                const float s0 = __low2float(h);
+                const float s1 = __high2float(h);
+                acc[i][j][0] = __fmaf_rn((__int_as_float(iacc[0]) - 12582912.0f) * s0, ra0, acc[i][j][0]);
+                acc[i][j][1] = __fmaf_rn((__int_as_float(iacc[1]) - 12582912.0f) * s1, ra0, acc[i][j][1]);
+                acc[i][j][2] = __fmaf_rn((__int_as_float(iacc[2]) - 12582912.0f) * s0, ra1, acc[i][j][2]);
+                acc[i][j][3] = __fmaf_rn((__int_as_float(iacc[3]) - 12582912.0f) * s1, ra1, acc[i][j][3]);
+            }
+        }
+    }
+    wait<0>();
+
+#pragma unroll
+    for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+        for (int j = 0; j < T::NT; ++j) {
+            const int col = n0 + (wn * T::NT + j) * 8 + (lane & 3) * 2;
+            if (col >= N) continue;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
+                if (row >= M) continue;
+                const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+                if (f32) {
+                    float* dst = reinterpret_cast<float*>(out) + (long long)row * N + col;
+                    dst[0] = v0;
+                    if (col + 1 < N) dst[1] = v1;
+                } else {
+                    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out) + (long long)row * N + col;
+                    if (col + 1 < N) *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+                    else dst[0] = __float2bfloat16_rn(v0);
+                }
+            }
+        }
+}
+
+}  // namespace glm_mm8i
+
+using glm_mm8i::mm_kernel;
+
+extern "C" __global__ void __launch_bounds__(128) glm_quant_rows_i8(
+        const __nv_bfloat16* x, long long ldx, int8_t* xq, float* xa, long long xa_stride,
+        int M, int K, unsigned* exceptional) {
+    glm_pdl::enter();
+    glm_mm8i::quant_rows_body(x, ldx, xq, xa, xa_stride, M, K, exceptional);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) glm_mm8i_128(
+        const int8_t* xq, const float* xa, long long xa_stride,
+        const uint32_t* __restrict__ w, const __half* __restrict__ s, void* out,
+        int f32, int M, int N, int K, int group) {
+    mm_kernel<128, 64, 2, 4, 3>(xq, xa, xa_stride, w, s, out, f32, M, N, K, group);
 }

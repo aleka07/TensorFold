@@ -208,7 +208,7 @@ pub const Engine = struct {
             e.free(0);
             e.seqs.deinit(gpa);
         }
-        e.bp = try fw.Buffers.initWith(d, &e.w, prompt_solo.bufferRows(o.settings.solo), true, o.capacity, .{ .exl3_bf16_slots = o.settings.exl3_bf16_slots });
+        e.bp = try fw.Buffers.initWith(d, &e.w, prompt_solo.bufferRows(o.settings.solo), true, o.capacity, .{ .exl3_bf16_slots = o.settings.exl3_bf16_slots, .w8a8 = o.settings.w8a8 });
         errdefer e.bp.deinit();
         if (o.settings.solo and rank == 0) std.log.info("glm: prompt passes of {d} rows, {d} while another stream decodes", .{ fw.solo_rows, fw.prefill_rows });
         if (world > 1 and rank == 0) std.log.info("glm: a prompt chunk's exchanges in {d} row pieces", .{o.settings.pieces});
@@ -297,7 +297,7 @@ pub const Engine = struct {
     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma, .exl3_bf16_slots = e.settings.exl3_bf16_slots };
+        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma, .exl3_bf16_slots = e.settings.exl3_bf16_slots, .w8a8 = e.settings.w8a8 };
     }
 
     /// TF_GLM_KV_SHARD: the exchange room for owner-computed attention (a prompt chunk's rows of this rank's heads,
@@ -456,6 +456,7 @@ pub const Engine = struct {
             if (err == error.Cancelled) try snapshots.interrupted(e, marks, @intCast(start));
             return err;
         };
+        try e.checkW8a8(); // gate synced the stream: inspect prior chunk's sticky flag before f.run zeroes it
         stamp.end();
         if (f.prof) |p| p.mark(e.stream, .gate);
         try f.run(as_i32[0..rows]);
@@ -472,6 +473,7 @@ pub const Engine = struct {
         if (last) {
             var t: [1]u32 = undefined;
             try e.draw(e.bp.logits, 1, len, 0, &t);
+            try e.checkW8a8(); // draw synced the stream: verify final chunk's W8A8 quantizer saw only finite inputs
             first = t[0];
         }
         stamp.end();
@@ -535,7 +537,7 @@ pub const Engine = struct {
             rows += p.ids.len;
         }
         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma, .exl3_bf16_slots = e.settings.exl3_bf16_slots };
+        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma, .exl3_bf16_slots = e.settings.exl3_bf16_slots, .w8a8 = e.settings.w8a8 };
         try f.run(@ptrCast(ids[0..rows]));
         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
         for (parts, segs[0..parts.len]) |p, g| {
@@ -617,6 +619,19 @@ pub const Engine = struct {
     pub fn checkGathers(e: *const Engine) !void {
         if (e.group) |g| try g.check();
         try @import("cuda_kv_host.zig").checkActive(); // a TF_GLM_KV_HOST gather past its slots
+    }
+
+    /// Inspects the W8A8 non-finite quantizer latch after an already-synchronized boundary (zero extra sync stalls).
+    pub fn checkW8a8(e: *const Engine) !void {
+        if (!e.settings.w8a8) return;
+        const sc = e.bp.w8a8 orelse return;
+        var flag: u32 = 0;
+        try cuda.memory.download(e.d, sc.exceptional, std.mem.asBytes(&flag));
+        if (flag != 0) {
+            std.log.err("glm: TF_GLM_W8A8=1 activation quantizer observed non-finite input on rank {d}; set TF_GLM_W8A8=0 to disable INT8 prompt GEMMs", .{e.share.rank});
+            e.d.check(e.d.api.cuMemsetD32Async(sc.exceptional, 0, 1, e.stream.handle), "cuMemsetD32Async") catch {};
+            return error.W8a8NonFinite;
+        }
     }
 
     pub fn copy(e: *const Engine, dst: u64, src: u64, bytes: usize) !void {

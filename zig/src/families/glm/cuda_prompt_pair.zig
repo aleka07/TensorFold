@@ -82,6 +82,7 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
         if (err == error.Cancelled) try snapshots.interrupted(e, marks, @intCast(start));
         return err;
     };
+    try e.checkW8a8();
     var one: [1]fw.Rank = undefined;
     var two: [1]fw.Rank = undefined;
     var fa = e.view(&e.bp, &one);
@@ -112,6 +113,7 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     if (start + ra + rb == len) {
         var t: [1]u32 = undefined;
         try e.draw(pair.bp.logits, 1, len, 0, &t);
+        try e.checkW8a8();
         first = t[0];
         try e.holdPrompt(pair.bp.fnormed + (rb - 1) * e.c.hidden * 2);
     }

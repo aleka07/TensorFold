@@ -53,6 +53,9 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
     if (comptime @hasField(Forward, "exl3_bf16_slots") and @hasField(@TypeOf(e.settings), "exl3_bf16_slots")) {
         f.exl3_bf16_slots = e.settings.exl3_bf16_slots;
     }
+    if (comptime @hasField(Forward, "w8a8") and @hasField(@TypeOf(e.settings), "w8a8")) {
+        f.w8a8 = e.settings.w8a8;
+    }
     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
         f.kv = e.kvCtx();
@@ -70,6 +73,7 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
         try e.draw(e.bp.logits + k * e.share.vocab.len() * 2, 1, p.ids.len, 0, firsts[k..][0..1]);
         try e.holdPrompt(e.bp.fnormed + (g.row0 + g.rows - 1) * D * 2);
     }
+    if (comptime @hasDecl(@TypeOf(e.*), "checkW8a8")) try e.checkW8a8();
     f.pieces = null;
     f.taps = null;
     for (parts, segs[0..parts.len]) |p, g| {

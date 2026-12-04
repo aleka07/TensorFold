@@ -166,6 +166,7 @@ pub const Forward = struct {
     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
     latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: EXL3 BF16 prompt slots + FP32 shared combine
+    w8a8: bool = false, // TF_GLM_W8A8: opt-in W8A8 INT8-IMMA prompt GEMMs for q8 linears
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -173,7 +174,19 @@ pub const Forward = struct {
     }
 
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .mla_fused = f.mla_fused, .latent_mma = f.latent_mma, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
+        return f.setFor(f.ranks[0]);
+    }
+
+    pub fn setFor(f: *const Forward, r: Rank) glue.Set {
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = r.b.prefill, .mla_fused = f.mla_fused, .latent_mma = f.latent_mma, .w8a8 = if (f.w8a8 and r.b.prefill) r.b.w8a8 else null, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
+    }
+
+    /// Zeroes each rank's W8A8 non-finite latch once per prompt pass on stream (zero host sync stalls).
+    pub fn zeroW8a8(f: *const Forward) !void {
+        if (!f.w8a8) return;
+        for (f.ranks) |r| if (r.b.prefill) if (r.b.w8a8) |sc| {
+            try f.d.check(f.d.api.cuMemsetD32Async(sc.exceptional, 0, 1, f.stream.handle), "cuMemsetD32Async");
+        };
     }
 
     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.
@@ -220,15 +233,15 @@ pub const Forward = struct {
                     s.saves.b = st.save_b + li * window_rows * st.heads * 4;
                 }
                 const conv = st.conv + li * 3 * st.conv_c * 2;
-                try kda_block.bodyProfile(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), !b.prefill and f.kda_wide, b.prefill, f.prof, if (f.prefetch()) |p| .{ .l2 = p, .layer = l.index } else null);
-                if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
+                try kda_block.bodyProfile(f.setFor(r), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), !b.prefill and f.kda_wide, b.prefill, f.prof, if (f.prefetch()) |p| .{ .l2 = p, .layer = l.index } else null);
+                if (out) |o| try kda_block.fill(f.setFor(r), f.stream, k, s, 0, rows, o);
                 if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
             },
             .mla => |a| {
-                const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r) };
+                const k: dsa_block.Kernels = .{ .set = f.setFor(r), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r) };
                 // TF_GLM_KV_SHARD: one rank holds this sequence's latent rows, so it attends for both ranks' heads
                 if (kv_attn.wanted(f, r)) try kv_attn.single(f, r, a, di, rows, nch, k) else try dsa_block.body(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows);
-                if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
+                if (out) |o| try dsa_block.fill(f.setFor(r), f.stream, a, b.dsa, 0, rows, o);
             },
         }
     }
@@ -250,22 +263,22 @@ pub const Forward = struct {
         const b = r.b;
         switch (l.ffn) {
             .dense => |m| {
-                try mlp.body(f.mlpKernels(), f.stream, m, b.dense, b.normed, c.hidden, rows, b.prefill);
-                if (out) |o| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o);
+                try mlp.body(f.mlpKernels(r), f.stream, m, b.dense, b.normed, c.hidden, rows, b.prefill);
+                if (out) |o| try mlp.fill(f.mlpKernels(r), f.stream, m, b.dense, 0, rows, b.prefill, o);
             },
             .moe => |m| {
-                try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
-                if (out) |o| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
+                try moe.body(f.moeKernels(r), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
+                if (out) |o| try moe.fill(f.moeKernels(r), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
             },
         }
     }
 
-    fn mlpKernels(f: *const Forward) mlp.Kernels {
-        return .{ .set = f.set(), .linear = .{ .lane = &f.m.lane, .nvfp4_prompt = &f.m.prompt }, .copy_rows = f.m.copy_rows };
+    fn mlpKernels(f: *const Forward, r: Rank) mlp.Kernels {
+        return .{ .set = f.setFor(r), .linear = .{ .lane = &f.m.lane, .nvfp4_prompt = &f.m.prompt }, .copy_rows = f.m.copy_rows };
     }
 
-    fn moeKernels(f: *const Forward) moe.Kernels {
-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm, .exl3_bf16_slots = f.exl3_bf16_slots };
+    fn moeKernels(f: *const Forward, r: Rank) moe.Kernels {
+        return .{ .set = f.setFor(r), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm, .exl3_bf16_slots = f.exl3_bf16_slots };
     }
 
     pub const Site = enum { mixer, ffn };
@@ -278,12 +291,12 @@ pub const Forward = struct {
         const b = r.b;
         switch (site) {
             .mixer => switch (l.mixer) {
-                .kda => |k| try kda_block.fill(f.set(), f.stream, k, b.kda, lo, hi, out),
-                .mla => |a| try dsa_block.fill(f.set(), f.stream, a, b.dsa, lo, hi, out),
+                .kda => |k| try kda_block.fill(f.setFor(r), f.stream, k, b.kda, lo, hi, out),
+                .mla => |a| try dsa_block.fill(f.setFor(r), f.stream, a, b.dsa, lo, hi, out),
             },
             .ffn => switch (l.ffn) {
-                .dense => |m| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out),
-                .moe => |m| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
+                .dense => |m| try mlp.fill(f.mlpKernels(r), f.stream, m, b.dense, lo, hi, b.prefill, out),
+                .moe => |m| try moe.fill(f.moeKernels(r), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
             },
         }
     }
@@ -382,6 +395,7 @@ pub const Forward = struct {
             } else try shared.begin(r, R, f.stream);
             try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
         }
+        try f.zeroW8a8();
         const c = &f.ranks[0].w.config;
         const embed_stamp = prof_mod.span(f.prof, f.stream, .embed);
         for (f.ranks) |r| try glue.embedB16(f.set(), f.stream, r.b.ids, r.w.embed, r.b.x, R, c.hidden, c.hc);
@@ -450,7 +464,7 @@ pub const Forward = struct {
             }
             const head_rows: usize = if (b.prefill) 1 else R;
             const first = if (b.prefill) R - 1 else 0;
-            try projection.matmul(f.set(), f.stream, r.w.head, b.fnormed + first * c.hidden * 2, c.hidden, b.logits, b.kda.mm_part, head_rows, r.w.share.vocab.len(), c.hidden, false);
+            try projection.matmul(f.setFor(r), f.stream, r.w.head, b.fnormed + first * c.hidden * 2, c.hidden, b.logits, b.kda.mm_part, head_rows, r.w.share.vocab.len(), c.hidden, false);
         }
     }
 
@@ -481,10 +495,10 @@ pub const Forward = struct {
             if (r.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me, 0, D * 2, f.stream.handle), "cuMemsetD8Async"); // position 0's embedding is zeroed
             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
-            try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
-            try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
+            try b16.matmul(f.setFor(r), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
+            try glue.rmsnormBy(f.setFor(r), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
             const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
-            const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops() };
+            const k: dsa_block.Kernels = .{ .set = f.setFor(r), .ops = f.m.ops() };
             if (!propose) {
                 try dsa_block.commit(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len);
             } else if (last_row) { // all n rows' caches, one row's attention, its partial in the slot's row 0

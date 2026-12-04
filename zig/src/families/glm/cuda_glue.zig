@@ -15,6 +15,7 @@ pub const Set = struct {
     prompt: bool = false,
     mla_fused: bool = true,
     latent_mma: bool = true,
+    w8a8: ?mm_mod.W8a8Scratch = null,
     linear: cuda.qlinear.Linear = .{},
     copy_rows: ?cuda.Function = null,
     /// A decode window's DSA select on many CTAs (cuda_sparse.decodeSelect; TF_GLM_DSEL, default on).

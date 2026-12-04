@@ -758,3 +758,38 @@ test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is pr
     try t.expectEqual(@as(usize, 1), saw_put_fb);
     try t.expectEqual(@as(usize, 1), saw_cb_fb);
 }
+
+test "GLM FP8 KV: W8A8 scratch allocates xq, xa, exceptional only on prefill when enabled and shares across twin" {
+    var d = Fake.driver();
+    var layers: [2]weights.Layer = undefined;
+    var w: weights.Weights = undefined;
+    w.config = .{};
+    w.share = try shard.Share.of(&w.config, 0, 2);
+    w.mtp = null;
+    for (&layers) |*l| {
+        l.mixer = .{ .kda = .{ .proj = .{ .bf16 = 0 }, .fb = 0, .gb = 0, .o = .{ .bf16 = 0 }, .conv_w = 0, .a_log = 0, .dt_bias = 0, .norm_w = 0, .eps = 1e-6, .lower = -5, .heads = w.share.kda.len(), .dims = w.config.hidden } };
+        l.ffn = .{ .dense = .{ .w = .{ .bf16 = .{ .gu = 0, .down = 0 } }, .width = w.share.dense.len(), .dims = w.config.hidden, .limit = 7 } };
+    }
+    w.layers = &layers;
+
+    var off = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .w8a8 = false });
+    defer off.deinit();
+    try t.expect(off.w8a8 == null);
+
+    var dec = try state.Buffers.initWith(&d, &w, 32, false, 8256, .{ .w8a8 = true });
+    defer dec.deinit();
+    try t.expect(dec.w8a8 == null);
+
+    var on = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .w8a8 = true });
+    defer on.deinit();
+    const sc = on.w8a8 orelse return error.ExpectedW8a8Scratch;
+    try t.expectEqual(@as(usize, 64), sc.max_rows);
+    try t.expectEqual(@as(usize, 8192), sc.max_k); // TP=2 max K (MLA o_proj / MTP eh_proj)
+    try t.expect(sc.xa - sc.xq >= 64 * 8192);
+    try t.expect(sc.exceptional - sc.xa >= (8192 / 64) * 64 * 4);
+
+    // Twin inherits parent's shared W8A8 scratch without duplicating it
+    var twin = try state.Buffers.initTwin(&d, &w, &on, 8256);
+    defer twin.deinit();
+    try t.expectEqual(sc, twin.w8a8.?);
+}

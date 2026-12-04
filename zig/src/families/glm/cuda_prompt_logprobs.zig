@@ -88,6 +88,7 @@ pub fn run(e: *Engine, want: Want, next: []const u32) !void {
         @memcpy(picks[0..n], next[r..][0..n]);
         try e.smp.logprobRows(e.stream, full, n, out + batch_rows * row_words * 4, want.k, out);
         try e.stream.synchronize();
+        try e.checkW8a8();
         try reader.call(reader.ctx, words[0 .. n * row_words], picks[0..n]);
     }
 }
@@ -125,5 +126,9 @@ test "the head's columns at TP=2 and TP=3 take no K slices: a pass of any rows n
 
 /// The head passes' projection policy (no indexer launches, so no .index); an MXFP8 head runs on the lane.
 pub fn projectionSet(e: anytype) @import("cuda_glue.zig").Set {
-    return .{ .glue = &e.m.glue, .mm = if (e.m.tiled) &e.m.mm else null, .packs = e.m.packs, .prompt = true, .linear = .{ .lane = &e.m.lane } };
+    const w8a8 = if (comptime @hasField(@TypeOf(e.*), "settings") and @hasField(@TypeOf(e.*), "bp"))
+        (if (e.settings.w8a8) e.bp.w8a8 else null)
+    else
+        null;
+    return .{ .glue = &e.m.glue, .mm = if (e.m.tiled) &e.m.mm else null, .packs = e.m.packs, .prompt = true, .w8a8 = w8a8, .linear = .{ .lane = &e.m.lane } };
 }
