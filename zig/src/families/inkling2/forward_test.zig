@@ -431,4 +431,15 @@ test "forward: canSpPrefill enforces strict fail-closed TP4 EXL3 ring gate and f
     ex_layer.experts.exl3.layer.shared_gu_in = true;
     ex_layer.experts = .{ .modelopt = undefined };
     try std.testing.expect(!f.canSpPrefill(p8192));
+
+    // Wave 3B Leap #2 sub-band sizing across 2176, 4096, 8192 (sub_cbs=6), 16384 (sub_cbs=3), 32768 (sub_cbs=1), and undersized cap.
+    const cap_24_5m: usize = 24 * 1024 * 1024 + 512 * 1024;
+    try std.testing.expectEqual(@as(usize, 6), fw.Forward.spBandSubCbs(2176, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 6), fw.Forward.spBandSubCbs(4096, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 6), fw.Forward.spBandSubCbs(8192, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 3), fw.Forward.spBandSubCbs(16384, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 1), fw.Forward.spBandSubCbs(32768, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spBandSubCbs(65536, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spBandSubCbs(2049, cap_24_5m));
+    try std.testing.expectEqual(@as(usize, 0), fw.Forward.spBandSubCbs(1024, cap_24_5m));
 }

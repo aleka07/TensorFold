@@ -1698,3 +1698,94 @@ extern "C" __global__ void __launch_bounds__(512) roce_ag_xq_wait_unpack(
         }
     }
 }
+
+// Direct-to-send RS-only Phase 1 doorbell (1 CTA, 1 thread): after `tf_exl3_combine_band_bf16_sp_direct` writes all
+// 4 rank quarters directly into send[slot], flushes GPU stores to system scope and rings BOTH P1(0) and P1(1).
+extern "C" __global__ void __launch_bounds__(32) roce_rs_direct_doorbell(
+    int total_bytes, uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int world) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    if (world != 4 || total_bytes < 256 || (total_bytes & 127) != 0 || (long long)total_bytes > slot_bytes) {
+        const uint32_t err_tag = error_tag_u32(seq);
+        st_relaxed_sys(ctrl + C_ERROR, err_tag);
+        st_release_gpu(counters + K_POISON, err_tag);
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const uint32_t rtag = (rgen << 2) | slot;
+    fence_sys();
+    st_relaxed_sys(ctrl + C_NBYTES + slot, ((uint32_t)total_bytes) | RSAG_MODE_RS_ONLY);
+    st_relaxed_sys(ctrl + C_RSAG_SEQ + slot, seq);
+    st_relaxed_sys(ctrl + C_RSAG_GEN + slot, rgen);
+    fence_sys();
+    st_relaxed_sys(ctrl + C_SEQ, seq);
+    fence_sys();
+    st_relaxed_sys(ctrl + C_RSAG_P1_1 + slot, rtag);
+}
+
+// Direct-to-send band-pipelined RS-only Phase 2 (wait + canonical (0+1+2+3) FP32->BF16 reduce from send[slot][rank]
+// + 3 peers in recv[slot] + multi-slice 0-RTT causal halo scatter into out[:, col0_packs .. col0_packs + sub_row_packs)).
+extern "C" __global__ void __launch_bounds__(512, 2) roce_rs_band_wait_reduce(
+    uint4* out, int out_row_stride_packs, int col0_packs, int sub_row_packs, int q_tot_ext, int q_last,
+    int num_slices, int rank, char* recv, char* flags, char* send, uint32_t* ctrl, long long slot_bytes,
+    uint32_t* counters, int klass, uint32_t spin_limit, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int q_packs = q_tot_ext * sub_row_packs;
+    const long long total_bytes = (long long)4 * q_packs * 16;
+    if (world != 4 || sub_row_packs <= 0 || q_tot_ext <= 0 || num_slices <= 0 ||
+        q_packs < 4 || (q_packs & 1) != 0 || total_bytes > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t rgen = next_rgen_u30(ld_relaxed_gpu(counters + K_RSAG_GEN));
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int q0_p = (((q_packs >> 1) + 1) >> 1) << 1;
+    uint32_t* bar_tail = counters + K_RSAG_BAR_BASE + 4 * K_CLASSES + klass;
+    const uint4* own_send = reinterpret_cast<const uint4*>(send + (long long)slot * slot_bytes) + (long long)rank * q_packs;
+
+    const auto reduce_range = [&](int lo, int hi) {
+        for (int i = lo + at; i < hi; i += stride) {
+            const int q_row = i / sub_row_packs;
+            const int col_p = i - q_row * sub_row_packs;
+            const int sl = q_row / 515;
+            const int row_in_q = q_row - sl * 515;
+            const int q_sl = (sl + 1 < num_slices) ? 512 : q_last;
+            const int drow = sl * 515 + ((rank == 0 && row_in_q < 3) ? (q_sl + 3 + row_in_q) : row_in_q);
+            const uint4 res = rsag_reduce_quarter_bf16x8(ld_relaxed_sys4(own_send + i), rank, i, 0, recv, slot, slot_bytes);
+            out[(long long)drow * out_row_stride_packs + col0_packs + col_p] = res;
+        }
+    };
+
+    rsag_wait_flags(flags, slot, 0, 0, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) reduce_range(0, q0_p);
+
+    rsag_wait_flags(flags, slot, 1, 0, seq, ctrl, counters, spin_limit);
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) reduce_range(q0_p, q_packs);
+
+    if (gridDim.x == 1) {
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+            st_release_gpu(counters + K_RSAG_GEN, rgen);
+            st_release_gpu(counters + K_EPOCH, seq);
+        }
+    } else {
+        fence_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive(bar_tail) + 1u) % gridDim.x == 0u) {
+            fence_gpu();
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) {
+                st_release_gpu(counters + K_RSAG_GEN, rgen);
+                st_release_gpu(counters + K_EPOCH, seq);
+            }
+        }
+    }
+}
