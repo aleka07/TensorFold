@@ -2017,6 +2017,27 @@ pub const Forward = struct {
                 }
                 try s.wait(sd.roce_done);
                 moe_async_done = true;
+            } else if (async_roce and want_moe_bf16 and l.experts == .exl3 and experts.canMxfp8AsyncCombine(&f.m.experts, l.experts.exl3.layer, n, c.topk, !f.decode)) {
+                const ex = l.experts.exl3;
+                const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+                const hi = sd.hi.?;
+                const group = f.exchange.nccl.group.?;
+                try experts.runMxfp8NoCombine(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed, h, b.pick, n, b.exs);
+                var sl: usize = 0;
+                while (sl < p.async_slices) : (sl += 1) {
+                    const r0 = sl * async_slice_rows;
+                    const m = @min(async_slice_rows, n - r0);
+                    const moe_s = b.moe + r0 * h * 2;
+                    try experts.combineSliceBf16(&f.m.experts, s, b.exs, b.wts, moe_s, h, r0, m);
+                    if (sl > 0) try s.wait(sd.roce_done);
+                    try group.allReduceBf16Stage(s, moe_s, moe_s, m * h * 2);
+                    try sd.roce_stage.record(s);
+                    try hi.wait(sd.roce_stage);
+                    try group.allReduceBf16WaitReduce(hi, moe_s, moe_s, m * h * 2);
+                    try sd.roce_done.record(hi);
+                }
+                try s.wait(sd.roce_done);
+                moe_async_done = true;
             } else {
                 var r0: usize = 0;
                 while (r0 < n) : (r0 += b.expert_rows) {

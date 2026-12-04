@@ -885,4 +885,59 @@ extern "C" __global__ void tf_exl3_down_combine_nd(const DownArgs a) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
 }
+
+// Lossless direct-BF16 down combine for one-round BF16 RoCE all-reduce (0-ULP vs down_combine_nd + roce_allreduce_f32_to_bf16).
+// Only invoked when a.wts != nullptr and the caller consumes BF16 directly into roce_allreduce_bf16.
+extern "C" __global__ void tf_exl3_down_combine_nd_bf16(const DownArgs a) {
+    __shared__ float4 part[32][32];
+    const int r = blockIdx.x, blk = blockIdx.y;
+    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = blk * 128 + 4 * lane;
+    const int p = r * a.slots + k;
+    const int e = a.pick[p];
+    float o[4];
+    if (e >= 0 && e < a.experts) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float s = 0.f;
+            for (int q = 0; q < a.sk; ++q) s += a.z[((size_t)q * a.p + p) * a.d + n + j];
+            v[j] = s;
+        }
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
+    }
+    part[k][lane] = make_float4(o[0], o[1], o[2], o[3]);
+    __syncthreads();
+    if (k != 0) return;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int q = 0; q < a.slots; ++q) {
+        const float w = a.wts[r * a.slots + q];
+        const float4 u = part[q][lane];
+        acc[0] = fmaf(w, u.x, acc[0]);
+        acc[1] = fmaf(w, u.y, acc[1]);
+        acc[2] = fmaf(w, u.z, acc[2]);
+        acc[3] = fmaf(w, u.w, acc[3]);
+    }
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[0], acc[1]);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[2], acc[3]);
+    uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+    *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(a.out) + (size_t)r * a.d + n) = packed;
+}
+
+// Unified 8-warp ring-only mcg decode gate/up (k2 in {4, 6, 8}, SHARED_IN, sk=1, 0-ULP vs stock W=4 g_sk=2).
+extern "C" __global__ void tf_exl3_grouped_dec_w8_1_si(tf_exl3::GroupedArgs a) {
+    tf_pdl::enter();
+    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+// Swapped 4-warp ring-only mcg decode down (k2 in {4, 6, 8}, grid x=col_block y=item, 0-ULP vs grouped_1 & dec_1).
+extern "C" __global__ void tf_exl3_grouped_dec_dn_1t(tf_exl3::GroupedArgs a) {
+    tf_pdl::enter();
+    tf_exl3::dec_body_ring<1, 4, 4, 3, 1, false, false>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+}
 }  // namespace tf_exl3
