@@ -307,6 +307,8 @@ pub const Side = struct {
     hi: ?cuda.Stream = null,
     roce_stage: cuda.Event,
     roce_done: cuda.Event,
+    band0_done: cuda.Event,
+    roce0_done: cuda.Event,
 
     fn init(d: *const cuda.Driver) !Side {
         var st = try cuda.Stream.init(d, true);
@@ -323,10 +325,16 @@ pub const Side = struct {
         errdefer roce_stage.deinit();
         var roce_done = try cuda.Event.init(d, false);
         errdefer roce_done.deinit();
-        return .{ .stream = st, .fork = fork, .join = join, .dense = try cuda.exl3.Dense.load(d), .hi = hi, .roce_stage = roce_stage, .roce_done = roce_done };
+        var band0_done = try cuda.Event.init(d, false);
+        errdefer band0_done.deinit();
+        var roce0_done = try cuda.Event.init(d, false);
+        errdefer roce0_done.deinit();
+        return .{ .stream = st, .fork = fork, .join = join, .dense = try cuda.exl3.Dense.load(d), .hi = hi, .roce_stage = roce_stage, .roce_done = roce_done, .band0_done = band0_done, .roce0_done = roce0_done };
     }
 
     fn deinit(x: *Side) void {
+        x.roce0_done.deinit();
+        x.band0_done.deinit();
         x.roce_done.deinit();
         x.roce_stage.deinit();
         if (x.hi) |*h| h.deinit();
@@ -842,6 +850,8 @@ pub const Buffers = struct {
     async_roce_on: bool = true,
     deslice_global_on: bool = true,
     sp_prefill_on: bool = true,
+    moe_band2_on: bool = true,
+    moe_fp8_y_on: bool = false,
     expert_rows: usize = expert_rows, // the rows one experts call takes
     logits: Buf, // fp32 [logit rows][padded vocab of the rank]: a call's head rows from row 0
     pre: ?MixPlan = null, // TF_INKLING2_MIX_PRE (wide calls' buffers only)
@@ -965,6 +975,8 @@ pub const Buffers = struct {
         b.async_roce_on = try @import("sys").environment.read(bool, "TF_INKLING2_ASYNC_ROCE", true);
         b.deslice_global_on = try @import("sys").environment.read(bool, "TF_INKLING2_DESLICE_GLOBAL", true);
         b.sp_prefill_on = try @import("sys").environment.read(bool, "TF_INKLING2_SP_PREFILL", true);
+        b.moe_band2_on = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_BAND2", true);
+        b.moe_fp8_y_on = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_FP8_Y", false);
         if (f_pre: {
             const k = @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true) catch false;
             break :f_pre k;
@@ -2369,24 +2381,61 @@ pub const Forward = struct {
                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
                 const group = f.exchange.nccl.group.?;
                 const hi = sd.hi orelse sd.stream;
-                // Unified persistent M-loop MXFP8 MoE into BF16 sc.y (b.exs.body), then overlap 2048-row BF16 slot
-                // combine on main stream with Side.hi RoCE allReduceBf16WaitReduce of the previous slice (0-ULP).
-                try prof.mark(.moe_exl3_gu_dn);
-                try experts.runMxfp8NoCombine(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed, h, b.pick, n, b.exs);
-                try prof.mark(.moe_combine_roce);
-                for (0..p.async_slices) |sl| {
-                    const sl_r0 = sl * async_slice_rows;
-                    const sl_m = @min(async_slice_rows, n - sl_r0);
-                    const moe_s = b.moe + sl_r0 * h * 2;
-                    try experts.combineSliceBf16(&f.m.experts, s, b.exs, b.wts, moe_s, h, sl_r0, sl_m);
-                    if (sl > 0) try s.wait(sd.roce_done);
-                    try group.allReduceBf16Stage(s, moe_s, moe_s, sl_m * h * 2);
-                    try sd.roce_stage.record(s);
-                    try hi.wait(sd.roce_stage);
-                    try group.allReduceBf16WaitReduce(hi, moe_s, moe_s, sl_m * h * 2);
-                    try sd.roce_done.record(hi);
+                // Unified persistent M-loop MXFP8 MoE: when TF_INKLING2_MOE_BAND2=1 (default) and h == 4608,
+                // split dn into two 9cb (2304-col) bands in disjoint halves of sc.body (0 B extra VRAM),
+                // overlapping Band 0 compact combine + RoCE AR on Side.hi behind Band 1 dn (0-ULP on BF16).
+                if (b.moe_band2_on and h == 4608 and c.topk == 8) {
+                    const band_cbs: usize = 9;
+                    const band_cols: usize = band_cbs * 256;
+                    const band_packs: usize = band_cols / 8;
+                    const out_packs: usize = h / 8;
+                    const max_roce = group.maxRoceSliceBytes();
+                    const chunk_rows = @max(@as(usize, 1), @min(n, max_roce / (band_cols * 2)));
+                    // b.ao (n * 4608 * 2 B) is dead during MoE: hold contiguous Band 0 & Band 1 combined rows.
+                    const tmp_b0 = b.ao;
+                    const tmp_b1 = b.ao + n * band_cols * 2;
+                    try prof.mark(.moe_exl3_gu_dn);
+                    const bp = try experts.runMxfp8Gu(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed, h, b.pick, n, b.exs, false, band_cbs, b.moe_fp8_y_on);
+                    try experts.runMxfp8DownBand(&f.m.experts, s, ex.layer, bp, 0);
+                    try sd.band0_done.record(s);
+                    try hi.wait(sd.band0_done);
+                    try experts.combineBand(&f.m.experts, hi, bp, 0, b.wts, tmp_b0, band_cols, 0, 0, n);
+                    var r_b0: usize = 0;
+                    while (r_b0 < n) : (r_b0 += chunk_rows) {
+                        const m_c = @min(chunk_rows, n - r_b0);
+                        try group.allReduceBf16BandStage(hi, tmp_b0 + r_b0 * band_cols * 2, m_c * band_cols * 2);
+                        try group.allReduceBf16BandWaitReduce(hi, tmp_b0 + r_b0 * band_cols * 2, b.moe + r_b0 * h * 2, out_packs, 0, band_packs, m_c, true);
+                    }
+                    try sd.roce0_done.record(hi);
+
+                    try experts.runMxfp8DownBand(&f.m.experts, s, ex.layer, bp, 1);
+                    try prof.mark(.moe_combine_roce);
+                    try experts.combineBand(&f.m.experts, s, bp, 1, b.wts, tmp_b1, band_cols, 0, 0, n);
+                    try s.wait(sd.roce0_done);
+                    var r_b1: usize = 0;
+                    while (r_b1 < n) : (r_b1 += chunk_rows) {
+                        const m_c = @min(chunk_rows, n - r_b1);
+                        try group.allReduceBf16BandStage(s, tmp_b1 + r_b1 * band_cols * 2, m_c * band_cols * 2);
+                        try group.allReduceBf16BandWaitReduce(s, tmp_b1 + r_b1 * band_cols * 2, b.moe + r_b1 * h * 2, out_packs, band_packs, band_packs, m_c, false);
+                    }
+                } else {
+                    try prof.mark(.moe_exl3_gu_dn);
+                    try experts.runMxfp8NoCombine(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed, h, b.pick, n, b.exs);
+                    try prof.mark(.moe_combine_roce);
+                    for (0..p.async_slices) |sl| {
+                        const sl_r0 = sl * async_slice_rows;
+                        const sl_m = @min(async_slice_rows, n - sl_r0);
+                        const moe_s = b.moe + sl_r0 * h * 2;
+                        try experts.combineSliceBf16(&f.m.experts, s, b.exs, b.wts, moe_s, h, sl_r0, sl_m);
+                        if (sl > 0) try s.wait(sd.roce_done);
+                        try group.allReduceBf16Stage(s, moe_s, moe_s, sl_m * h * 2);
+                        try sd.roce_stage.record(s);
+                        try hi.wait(sd.roce_stage);
+                        try group.allReduceBf16WaitReduce(hi, moe_s, moe_s, sl_m * h * 2);
+                        try sd.roce_done.record(hi);
+                    }
+                    try s.wait(sd.roce_done);
                 }
-                try s.wait(sd.roce_done);
                 mo = .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
             } else {
                 try prof.mark(.moe_exl3_gu_dn);
@@ -3115,64 +3164,159 @@ pub const Forward = struct {
                 try sd.roce_done.record(hi);
             }
 
-            // 2.5 EXL3 MoE gu+dn (skipping rot_quant!) + slice combine + TP=2 RS-only (+3 halo).
+            // 2.5 EXL3 MoE gu+dn (skipping rot_quant!) + 2-band 9cb+9cb (default) or legacy slice combine + TP=2 RS-only (+3 halo).
             const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
-            try prof.mark(.moe_exl3_gu_dn);
-            try experts.runMxfp8NoCombinePreQuant(&f.m.experts, s, ex.layer, caps, ex.bits, b.pick, n, b.exs);
+            if (b.moe_band2_on) {
+                const band_cbs: usize = 9;
+                const band_cols: usize = band_cbs * 256; // 2304
+                const band_packs: usize = band_cols / 8; // 288
+                const moe_b0 = b.moe;
+                const moe_b1 = b.moe + n * band_cols * 2;
 
-            try prof.mark(.moe_combine_roce);
-            var sl_m: usize = 0;
-            while (sl_m < S) : (sl_m += 1) {
-                const r0_m = sl_m * async_slice_rows;
-                const m_m = sliceLen(sl_m, n);
-                const q_m = m_m / 2;
-                const sp_m = r0_m / 2;
-                const halo_m = sp_m + 3 * sl_m;
-                const moe_cur = b.moe + r0_m * h * 2;
-                try experts.combineSliceBf16(&f.m.experts, s, b.exs, b.wts, moe_cur, h, r0_m, m_m);
-                if (sl_m > 0 or tap_j != null) try s.wait(sd.roce_done);
-                try group.rsBf16HaloStageTp2(s, moe_cur, row_packs_bf16, q_m, 3);
-                try sd.roce_stage.record(s);
-                try hi.wait(sd.roce_stage);
-                try group.rsBf16HaloWaitReduceTp2(hi, moe_cur, sp_recv + halo_m * h * 2, row_packs_bf16, 0, row_packs_bf16, q_m, 3, true);
-                try sd.roce_done.record(hi);
-            }
+                try prof.mark(.moe_exl3_gu_dn);
+                const bp = try experts.runMxfp8Gu(&f.m.experts, s, ex.layer, caps, ex.bits, 0, 0, b.pick, n, b.exs, true, band_cbs, b.moe_fp8_y_on);
+                try experts.runMxfp8DownBand(&f.m.experts, s, ex.layer, bp, 0);
+                try sd.band0_done.record(s);
+                // Side.hi runs strictly in FIFO order: any tap_j AG+tap finishes first, then waits band0_done,
+                // runs Band 0 compact combine + multi-slice RS into sp_recv[:, 0..2304), then records roce0_done.
+                try hi.wait(sd.band0_done);
+                try experts.combineBand(&f.m.experts, hi, bp, 0, b.wts, moe_b0, band_cols, 0, 0, n);
+                var sl_b0: usize = 0;
+                while (sl_b0 < S) {
+                    var cnt: usize = 1;
+                    while (sl_b0 + cnt < S and cuda.roce.Gather.rsBandTp2Bytes(band_packs, n, sl_b0, cnt + 1) <= max_roce) : (cnt += 1) {}
+                    try group.rsBandStageTp2(hi, moe_b0, band_packs, n, sl_b0, cnt, true);
+                    try group.rsBandWaitReduceTp2(hi, moe_b0, sp_recv, row_packs_bf16, 0, band_packs, n, sl_b0, cnt, true);
+                    sl_b0 += cnt;
+                }
+                try sd.roce0_done.record(hi);
 
-            // 2.6 Overlap MoE RS(S-1) behind SP(mlp_conv, sl=0..S-2), then finish sl=S-1!
-            try prof.mark(.mix_conv);
-            for (0..S - 1) |sl_c| {
-                const sp_r0 = sl_c * q_0;
-                const halo_r0 = sp_r0 + 3 * sl_c;
+                // Band 1 dn (disjoint y_band1) + Band 1 compact combine (disjoint moe_b1) overlapped with Band 0 combine+RS!
+                try experts.runMxfp8DownBand(&f.m.experts, s, ex.layer, bp, 1);
+                try prof.mark(.moe_combine_roce);
+                try experts.combineBand(&f.m.experts, s, bp, 1, b.wts, moe_b1, band_cols, 0, 0, n);
+                try s.wait(sd.roce0_done); // strictly serialize RoCE ops; sp_recv[:, 0..2304) is now complete!
+
+                // Band 1 multi-slice RS: last chunk's wait_reduce overlaps on Side.hi behind Band 0 convVec8Sp [0..2304)!
+                var sl_b1: usize = 0;
+                while (sl_b1 < S) {
+                    var cnt: usize = 1;
+                    while (sl_b1 + cnt < S and cuda.roce.Gather.rsBandTp2Bytes(band_packs, n, sl_b1, cnt + 1) <= max_roce) : (cnt += 1) {}
+                    try group.rsBandStageTp2(s, moe_b1, band_packs, n, sl_b1, cnt, false);
+                    if (sl_b1 + cnt < S) {
+                        try group.rsBandWaitReduceTp2(s, moe_b1, sp_recv, row_packs_bf16, band_packs, band_packs, n, sl_b1, cnt, false);
+                    } else {
+                        try sd.roce_stage.record(s);
+                        try hi.wait(sd.roce_stage);
+                        try group.rsBandWaitReduceTp2(hi, moe_b1, sp_recv, row_packs_bf16, band_packs, band_packs, n, sl_b1, cnt, true);
+                        try sd.roce_done.record(hi);
+                    }
+                    sl_b1 += cnt;
+                }
+
+                // 2.6 Overlap Band 1 RS wait_reduce behind Band 0 convVec8Sp [0..2304), then finish Band 1 [2304..4608)!
+                try prof.mark(.mix_conv);
+                for (0..S) |sl_c| {
+                    const r0_c = sl_c * async_slice_rows;
+                    const q_c = sliceLen(sl_c, n) / 2;
+                    const sp_r0 = r0_c / 2;
+                    const halo_r0 = sp_r0 + 3 * sl_c;
+                    try ops.convVec8Sp(k, s, .{
+                        .x = sp_recv + halo_r0 * h * 2,
+                        .state = cv3_slot,
+                        .w = l.mlp_conv,
+                        .resid = b.resid + sp_r0 * h * 4,
+                        .out = b.x + sp_r0 * h * 2,
+                        .c = @intCast(h),
+                        .rows = @intCast(q_c),
+                        .col0 = 0,
+                        .cols = @intCast(band_cols),
+                        .mode = 2,
+                        .read_state = @intFromBool(rank == 0 and sl_c == 0),
+                        .write_state = @intFromBool(rank == 1 and sl_c == S - 1),
+                    });
+                }
+                try prof.mark(.moe_combine_roce);
+                try s.wait(sd.roce_done);
+                try prof.mark(.mix_conv);
+                for (0..S) |sl_c| {
+                    const r0_c = sl_c * async_slice_rows;
+                    const q_c = sliceLen(sl_c, n) / 2;
+                    const sp_r0 = r0_c / 2;
+                    const halo_r0 = sp_r0 + 3 * sl_c;
+                    try ops.convVec8Sp(k, s, .{
+                        .x = sp_recv + halo_r0 * h * 2,
+                        .state = cv3_slot,
+                        .w = l.mlp_conv,
+                        .resid = b.resid + sp_r0 * h * 4,
+                        .out = b.x + sp_r0 * h * 2,
+                        .c = @intCast(h),
+                        .rows = @intCast(q_c),
+                        .col0 = @intCast(band_cols),
+                        .cols = @intCast(band_cols),
+                        .mode = 2,
+                        .read_state = @intFromBool(rank == 0 and sl_c == 0),
+                        .write_state = @intFromBool(rank == 1 and sl_c == S - 1),
+                    });
+                }
+            } else {
+                try prof.mark(.moe_exl3_gu_dn);
+                try experts.runMxfp8NoCombinePreQuant(&f.m.experts, s, ex.layer, caps, ex.bits, b.pick, n, b.exs);
+
+                try prof.mark(.moe_combine_roce);
+                var sl_m: usize = 0;
+                while (sl_m < S) : (sl_m += 1) {
+                    const r0_m = sl_m * async_slice_rows;
+                    const m_m = sliceLen(sl_m, n);
+                    const q_m = m_m / 2;
+                    const sp_m = r0_m / 2;
+                    const halo_m = sp_m + 3 * sl_m;
+                    const moe_cur = b.moe + r0_m * h * 2;
+                    try experts.combineSliceBf16(&f.m.experts, s, b.exs, b.wts, moe_cur, h, r0_m, m_m);
+                    if (sl_m > 0 or tap_j != null) try s.wait(sd.roce_done);
+                    try group.rsBf16HaloStageTp2(s, moe_cur, row_packs_bf16, q_m, 3);
+                    try sd.roce_stage.record(s);
+                    try hi.wait(sd.roce_stage);
+                    try group.rsBf16HaloWaitReduceTp2(hi, moe_cur, sp_recv + halo_m * h * 2, row_packs_bf16, 0, row_packs_bf16, q_m, 3, true);
+                    try sd.roce_done.record(hi);
+                }
+
+                // 2.6 Overlap MoE RS(S-1) behind SP(mlp_conv, sl=0..S-2), then finish sl=S-1!
+                try prof.mark(.mix_conv);
+                for (0..S - 1) |sl_c| {
+                    const sp_r0 = sl_c * q_0;
+                    const halo_r0 = sp_r0 + 3 * sl_c;
+                    try ops.convVec8Sp(k, s, .{
+                        .x = sp_recv + halo_r0 * h * 2,
+                        .state = cv3_slot,
+                        .w = l.mlp_conv,
+                        .resid = b.resid + sp_r0 * h * 4,
+                        .out = b.x + sp_r0 * h * 2,
+                        .c = @intCast(h),
+                        .rows = @intCast(q_0),
+                        .cols = @intCast(h),
+                        .mode = 2,
+                        .read_state = @intFromBool(rank == 0 and sl_c == 0),
+                        .write_state = 0,
+                    });
+                }
+                try prof.mark(.moe_combine_roce);
+                try s.wait(sd.roce_done);
+                try prof.mark(.mix_conv);
                 try ops.convVec8Sp(k, s, .{
-                    .x = sp_recv + halo_r0 * h * 2,
+                    .x = sp_recv + halo_last * h * 2,
                     .state = cv3_slot,
                     .w = l.mlp_conv,
-                    .resid = b.resid + sp_r0 * h * 4,
-                    .out = b.x + sp_r0 * h * 2,
+                    .resid = b.resid + m_head_sp * h * 4,
+                    .out = b.x + m_head_sp * h * 2,
                     .c = @intCast(h),
-                    .rows = @intCast(q_0),
+                    .rows = @intCast(q_last),
                     .cols = @intCast(h),
                     .mode = 2,
-                    .read_state = @intFromBool(rank == 0 and sl_c == 0),
-                    .write_state = 0,
+                    .read_state = 0,
+                    .write_state = @intFromBool(rank == 1),
                 });
             }
-            try prof.mark(.moe_combine_roce);
-            try s.wait(sd.roce_done);
-            try prof.mark(.mix_conv);
-            try ops.convVec8Sp(k, s, .{
-                .x = sp_recv + halo_last * h * 2,
-                .state = cv3_slot,
-                .w = l.mlp_conv,
-                .resid = b.resid + m_head_sp * h * 4,
-                .out = b.x + m_head_sp * h * 2,
-                .c = @intCast(h),
-                .rows = @intCast(q_last),
-                .cols = @intCast(h),
-                .mode = 2,
-                .read_state = 0,
-                .write_state = @intFromBool(rank == 1),
-            });
         }
         try prof.mark(.other);
         try prof.end48L();

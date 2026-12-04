@@ -207,6 +207,9 @@ pub const Gather = struct {
     f_rs_halo_wait_reduce_tp2: Function = undefined,
     f_ag_xq_stage_tp2: Function = undefined,
     f_ag_xq_wait_unpack_tp2: Function = undefined,
+    f_rs_band_stage_tp2: Function = undefined,
+    f_rs_band_wait_reduce_tp2: Function = undefined,
+    f_ar_bf16_band_wait_reduce: Function = undefined,
     rsag_enabled: bool = false,
     max_bytes: usize,
     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
@@ -426,6 +429,9 @@ pub const Gather = struct {
         g.f_rs_halo_wait_reduce_tp2 = try g.module.function("roce_rs_bf16_halo_wait_reduce_tp2");
         g.f_ag_xq_stage_tp2 = try g.module.function("roce_ag_xq_stage_tp2");
         g.f_ag_xq_wait_unpack_tp2 = try g.module.function("roce_ag_xq_wait_unpack_tp2");
+        g.f_rs_band_stage_tp2 = try g.module.function("roce_rs_band_stage_tp2");
+        g.f_rs_band_wait_reduce_tp2 = try g.module.function("roce_rs_band_wait_reduce_tp2");
+        g.f_ar_bf16_band_wait_reduce = try g.module.function("roce_ar_bf16_band_wait_reduce");
         errdefer g.closeHcas();
         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
     }
@@ -1815,6 +1821,137 @@ pub const Gather = struct {
         a.add(@as(i32, @intCast(g.plan.stripes)));
         a.add(@as(i32, g.world));
         try launch.launch(g.f_ag_xq_wait_unpack_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Byte count of one TP=2 multi-slice band RS transfer covering slices `[sl_start .. sl_start + sl_count)`.
+    pub fn rsBandTp2Bytes(row_packs: usize, n_rows: usize, sl_start: usize, sl_count: usize) usize {
+        if (sl_count == 0) return 0;
+        const last_sl = sl_start + sl_count - 1;
+        const r0_last = last_sl * 2048;
+        if (r0_last >= n_rows) return 0;
+        const m_last = @min(2048, n_rows - r0_last);
+        const q_last = m_last / 2;
+        return ((sl_count - 1) * 1027 + (q_last + 3)) * row_packs * 16;
+    }
+
+    /// TP=2 Multi-slice Band RS-only Phase 1 (stage peer half + 3-row halos, ring stock doorbell).
+    pub fn rsBandStageTp2(
+        g: *Gather,
+        stream: abi.Stream,
+        in: abi.DevicePtr,
+        row_packs: usize,
+        n_rows: usize,
+        sl_start: usize,
+        sl_count: usize,
+        low_cta: bool,
+    ) !void {
+        if (g.world != 2 or in % 16 != 0 or row_packs == 0 or sl_count == 0) return error.Misaligned;
+        const bytes = rsBandTp2Bytes(row_packs, n_rows, sl_start, sl_count);
+        if (bytes == 0 or bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(bytes) else gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(n_rows)));
+        a.add(@as(i32, @intCast(sl_start)));
+        a.add(@as(i32, @intCast(sl_count)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.send);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_band_stage_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// TP=2 Multi-slice Band RS-only Phase 2 (wait + reduce into `out[:, col0_packs..)` + advance K_EPOCH).
+    pub fn rsBandWaitReduceTp2(
+        g: *Gather,
+        stream: abi.Stream,
+        in: abi.DevicePtr,
+        out: abi.DevicePtr,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        row_packs: usize,
+        n_rows: usize,
+        sl_start: usize,
+        sl_count: usize,
+        low_cta: bool,
+    ) !void {
+        if (g.world != 2 or in % 16 != 0 or out % 16 != 0 or row_packs == 0 or sl_count == 0 or col0_packs + row_packs > out_row_stride_packs) return error.Misaligned;
+        const bytes = rsBandTp2Bytes(row_packs, n_rows, sl_start, sl_count);
+        if (bytes == 0 or bytes > g.maxSliceBytes()) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(bytes) else gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(i32, @intCast(out_row_stride_packs)));
+        a.add(@as(i32, @intCast(col0_packs)));
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(n_rows)));
+        a.add(@as(i32, @intCast(sl_start)));
+        a.add(@as(i32, @intCast(sl_count)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.flags);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, @intCast(g.plan.stripes)));
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_rs_band_wait_reduce_tp2, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+    }
+
+    /// Split-phase Band BF16 all-reduce Phase 1 (always stock one-round stage; pairs with `allReduceBf16BandWaitReduce`).
+    pub fn allReduceBf16BandStage(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, bytes: usize) !void {
+        if (!g.canSplitAllReduce(bytes)) return error.Misaligned;
+        const gc = gridFor(bytes);
+        try g.launchOp(g.f_ar_bf16_stage, stream, in, in, bytes, g.layout.flags, gc);
+    }
+
+    /// Split-phase Band BF16 all-reduce Phase 2 (wait + canonical reduce into strided `out[:, col0_packs..)` + advance K_EPOCH).
+    pub fn allReduceBf16BandWaitReduce(
+        g: *Gather,
+        stream: abi.Stream,
+        in: abi.DevicePtr,
+        out: abi.DevicePtr,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        row_packs: usize,
+        n_rows: usize,
+        low_cta: bool,
+    ) !void {
+        if (in % 16 != 0 or out % 16 != 0 or row_packs == 0 or n_rows == 0 or col0_packs + row_packs > out_row_stride_packs) return error.Misaligned;
+        const bytes = n_rows * row_packs * 16;
+        if (!g.canSplitAllReduce(bytes)) return error.Misaligned;
+        const gc = if (low_cta) gridForAsync(bytes) else gridFor(bytes);
+        const base = g.region_dev;
+        var a: launch.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(i32, @intCast(out_row_stride_packs)));
+        a.add(@as(i32, @intCast(col0_packs)));
+        a.add(@as(i32, @intCast(row_packs)));
+        a.add(@as(i32, @intCast(n_rows)));
+        a.add(@as(i32, g.rank));
+        a.add(base + g.layout.recv);
+        a.add(base + g.layout.flags);
+        a.add(base + g.layout.ctrl);
+        a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+        a.add(g.counters.ptr);
+        a.add(gc.klass);
+        a.add(spin_limit);
+        a.add(@as(i32, @intCast(g.plan.stripes)));
+        a.add(@as(i32, g.world));
+        try launch.launch(g.f_ar_bf16_band_wait_reduce, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
         g.gathers += 1;
     }
 

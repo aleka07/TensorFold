@@ -151,7 +151,15 @@ const Mxfp8 = struct {
     dn_nofuse_k4: cuda.Function,
     dn_nofuse_k6: cuda.Function,
     dn_nofuse_k8: cuda.Function,
+    dn_band_k4: cuda.Function,
+    dn_band_k6: cuda.Function,
+    dn_band_k8: cuda.Function,
+    dn_band_fp8_k4: cuda.Function,
+    dn_band_fp8_k6: cuda.Function,
+    dn_band_fp8_k8: cuda.Function,
     combine_slice_bf16: cuda.Function,
+    combine_band_bf16: cuda.Function,
+    combine_band_fp8: cuda.Function,
 };
 
 /// Core's experts module and the plan kernels of the shared experts image.
@@ -189,7 +197,15 @@ pub const Kernels = struct {
                 .dn_nofuse_k4 = try mm.function("tf_exl3_prompt_down_mxfp8_k4_nofuse"),
                 .dn_nofuse_k6 = try mm.function("tf_exl3_prompt_down_mxfp8_k6_nofuse"),
                 .dn_nofuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_nofuse"),
+                .dn_band_k4 = try mm.function("tf_exl3_prompt_down_band_k4_compact"),
+                .dn_band_k6 = try mm.function("tf_exl3_prompt_down_band_k6_compact"),
+                .dn_band_k8 = try mm.function("tf_exl3_prompt_down_band_k8_compact"),
+                .dn_band_fp8_k4 = try mm.function("tf_exl3_prompt_down_band_fp8_k4"),
+                .dn_band_fp8_k6 = try mm.function("tf_exl3_prompt_down_band_fp8_k6"),
+                .dn_band_fp8_k8 = try mm.function("tf_exl3_prompt_down_band_fp8_k8"),
                 .combine_slice_bf16 = try mm.function("tf_exl3_slots_combine_bf16"),
+                .combine_band_bf16 = try mm.function("tf_exl3_slots_combine_band_bf16"),
+                .combine_band_fp8 = try mm.function("tf_exl3_slots_combine_band_fp8"),
             };
         } else null;
         return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8, .split_pt = split_pt };
@@ -415,6 +431,172 @@ fn runMxfp8NoCombineImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: C
 pub fn combineSliceBf16(e: *const Kernels, s: cuda.Stream, sc: Scratch, wts: u64, out: u64, dims: usize, r0: usize, n_rows: usize) !void {
     const mx = e.mxfp8 orelse return error.BadExperts;
     try go(mx.combine_slice_bf16, s, .{ n_rows, 1, 1 }, 256, .{ sc.body, wts, out, int(dims), int(r0), int(n_rows) });
+}
+
+/// Disjoint 2-band `9cb + 9cb` layout inside `sc.body .. c_sc.xd` (0 B extra VRAM).
+pub const BandLayout = struct {
+    y_band0: u64,
+    y_band1: u64,
+    y_sc0: u64,
+    y_sc1: u64,
+    xd: u64,
+    band_cols: usize,
+};
+
+/// Compute disjoint 2-band buffers inside `sc.body .. c_sc.xd` for `2 * band_cbs * 256 == l.dims`.
+pub fn bandLayout(l: ex.Layer, sc: Scratch, rows: usize, band_cbs: usize, fp8_y: bool) !BandLayout {
+    if (rows < 1 or rows > sc.rows or sc.slots != 8 or band_cbs == 0 or band_cbs * 2 * 256 != l.dims) return error.BadExperts;
+    const c_sc = try carve(l, sc, rows, false);
+    const pairs = rows * sc.slots;
+    const band_cols = band_cbs * 256;
+    const half_bytes = align256(pairs * band_cols * 2);
+    const y_band0 = c_sc.xg;
+    const y_band1 = y_band0 + half_bytes;
+    if (y_band1 + half_bytes > c_sc.xd) return error.BadExperts;
+    var y_sc0: u64 = 0;
+    var y_sc1: u64 = 0;
+    if (fp8_y) {
+        const q_bytes = align256(pairs * band_cols);
+        const sc_bytes = align256(pairs * (band_cols / 128) * 2);
+        if (q_bytes + sc_bytes > half_bytes) return error.BadExperts;
+        y_sc0 = y_band0 + q_bytes;
+        y_sc1 = y_band1 + q_bytes;
+    }
+    return .{
+        .y_band0 = y_band0,
+        .y_band1 = y_band1,
+        .y_sc0 = y_sc0,
+        .y_sc1 = y_sc1,
+        .xd = c_sc.xd,
+        .band_cols = band_cols,
+    };
+}
+
+/// Active 2-band MXFP8 down plan returned by `runMxfp8Gu` and consumed by `runMxfp8DownBand` / `combineBand`.
+pub const BandPlan = struct {
+    xd_q: u64,
+    xd_sc: u64,
+    dn_plan: grouped.Plan,
+    items_dn: usize,
+    y_band0: u64,
+    y_band1: u64,
+    y_sc0: u64,
+    y_sc1: u64,
+    band_cbs: usize,
+    band_cols: usize,
+    fp8_y: bool,
+};
+
+/// Run routing + optional `rot_quant` + MXFP8 `gu_q` and return a `BandPlan` for 2-band `9cb + 9cb` pipelined `dn`.
+/// Preserves Wave 2's split `gu=128 / dn=160` routing plans and allocates 0 B extra VRAM.
+pub fn runMxfp8Gu(
+    e: *const Kernels,
+    s: cuda.Stream,
+    l: ex.Layer,
+    caps: Caps,
+    bits: Bits,
+    x: u64,
+    x_stride: usize,
+    pick: u64,
+    rows: usize,
+    sc: Scratch,
+    pre_quant: bool,
+    band_cbs: usize,
+    fp8_y: bool,
+) !BandPlan {
+    if (rows < 1 or rows > sc.rows or sc.slots != 8) return error.BadExperts;
+    if (!canMxfp8AsyncCombine(e, l, rows, sc.slots, true)) return error.BadExperts;
+    if (l.experts < 1 or l.experts > 512 or bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExperts;
+    const mx = e.mxfp8.?;
+    const bl = try bandLayout(l, sc, rows, band_cbs, fp8_y);
+    const p_gu = planAt(l, sc);
+    const p_dn = planDnAt(l, sc);
+    const pairs = rows * sc.slots;
+    const count = l.experts + 1;
+    const tiles = persistTiles(l.width, e.split_pt);
+    const tile_gu = tiles[0];
+    const tile_dn = tiles[1];
+    const items_gu = grouped.maxItems(pairs, count, tile_gu);
+    const items_dn = grouped.maxItems(pairs, count, tile_dn);
+    const cap_items = grouped.maxItems(pairs, count, 16);
+    if (items_gu > cap_items or items_dn > cap_items) return error.BadExperts;
+    try e.router.route(s, pick, pairs, count, tile_gu, p_gu);
+    if (tile_dn != tile_gu) try e.router.route(s, pick, pairs, count, tile_dn, p_dn);
+    const dn_plan = if (tile_dn != tile_gu) p_dn else p_gu;
+    const kg = promptWidth(l.uniform_k2_gu).?;
+    const xq = bl.y_band0;
+    const xsc = xq + align256(rows * l.dims);
+    if (!pre_quant) {
+        try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
+    }
+    const xd_q = bl.xd;
+    const xd_sc = bl.xd + align256(pairs * l.width);
+    const mx_gu = if (kg == 0) mx.gu_q_k4 else mx.gu_q_k6;
+    try go(mx_gu, s, .{ l.width / 128, items_gu, 1 }, 256, .{ xq, xsc, l.gate, l.up, p_gu.items, p_gu.counts, p_gu.members, l.svh_g, l.svh_u, l.suh_d, xd_q, xd_sc, int(l.dims), int(l.width), int(sc.slots), int(l.experts), caps.gate, caps.up });
+    return .{
+        .xd_q = xd_q,
+        .xd_sc = xd_sc,
+        .dn_plan = dn_plan,
+        .items_dn = items_dn,
+        .y_band0 = bl.y_band0,
+        .y_band1 = bl.y_band1,
+        .y_sc0 = bl.y_sc0,
+        .y_sc1 = bl.y_sc1,
+        .band_cbs = band_cbs,
+        .band_cols = bl.band_cols,
+        .fp8_y = fp8_y,
+    };
+}
+
+/// Launch band `band_idx` (0 or 1) of 2-band compact EXL3 `dn` into disjoint `bp.y_band{0,1}`.
+pub fn runMxfp8DownBand(e: *const Kernels, s: cuda.Stream, l: ex.Layer, bp: BandPlan, band_idx: usize) !void {
+    if (band_idx > 1) return error.BadExperts;
+    const mx = e.mxfp8 orelse return error.BadExperts;
+    const kd = promptWidth(l.uniform_k2_d) orelse return error.BadExperts;
+    const cb_start = band_idx * bp.band_cbs;
+    const y_ptr = if (band_idx == 0) bp.y_band0 else bp.y_band1;
+    const grid = [3]usize{ bp.band_cbs * bp.items_dn, 1, 1 };
+    if (bp.fp8_y) {
+        const y_sc = if (band_idx == 0) bp.y_sc0 else bp.y_sc1;
+        const f = switch (kd) {
+            0 => mx.dn_band_fp8_k4,
+            1 => mx.dn_band_fp8_k6,
+            else => mx.dn_band_fp8_k8,
+        };
+        try go(f, s, grid, 256, .{ bp.xd_q, bp.xd_sc, l.down, bp.dn_plan.items, bp.dn_plan.counts, bp.dn_plan.members, l.svh_d, y_ptr, y_sc, int(l.width), int(l.dims), int(l.experts), int(cb_start), int(bp.band_cbs) });
+    } else {
+        const f = switch (kd) {
+            0 => mx.dn_band_k4,
+            1 => mx.dn_band_k6,
+            else => mx.dn_band_k8,
+        };
+        try go(f, s, grid, 256, .{ bp.xd_q, bp.xd_sc, l.down, bp.dn_plan.items, bp.dn_plan.counts, bp.dn_plan.members, l.svh_d, y_ptr, int(l.width), int(l.dims), int(l.experts), int(cb_start), int(bp.band_cbs) });
+    }
+}
+
+/// Compact band-wise slot combine (`band_idx` 0 or 1) for rows `[r0 .. r0 + n_rows)` into `out[row * out_stride + col_off .. +bp.band_cols)`.
+pub fn combineBand(
+    e: *const Kernels,
+    s: cuda.Stream,
+    bp: BandPlan,
+    band_idx: usize,
+    wts: u64,
+    out: u64,
+    out_stride: usize,
+    col_off: usize,
+    r0: usize,
+    n_rows: usize,
+) !void {
+    if (band_idx > 1 or n_rows == 0) return error.BadExperts;
+    const mx = e.mxfp8 orelse return error.BadExperts;
+    const y_ptr = if (band_idx == 0) bp.y_band0 else bp.y_band1;
+    const threads: u32 = if (bp.band_cols == 2304) 288 else 256;
+    if (bp.fp8_y) {
+        const y_sc = if (band_idx == 0) bp.y_sc0 else bp.y_sc1;
+        try go(mx.combine_band_fp8, s, .{ n_rows, 1, 1 }, threads, .{ y_ptr, y_sc, wts, out, int(bp.band_cols), int(out_stride), int(col_off), int(bp.band_cols), int(r0), int(n_rows) });
+    } else {
+        try go(mx.combine_band_bf16, s, .{ n_rows, 1, 1 }, threads, .{ y_ptr, wts, out, int(bp.band_cols), int(out_stride), int(col_off), int(bp.band_cols), int(r0), int(n_rows) });
+    }
 }
 
 /// Whether `runMaybeBf16With` with `want_bf16=true` writes BF16 directly to `out` (never needing FP32 `bp.gathered`).
@@ -886,4 +1068,35 @@ test "experts: split persistTiles (gu=128, dn=160) uses two non-overlapping plan
     const cap = grouped.maxItems(pairs, 385, 16);
     try std.testing.expect(grouped.maxItems(pairs, 385, 128) <= cap);
     try std.testing.expect(grouped.maxItems(pairs, 385, 160) <= cap);
+}
+
+test "experts: 2-band 9cb+9cb disjoint layout fits strictly inside sc.body..c_sc.xd with 0 B extra VRAM (BF16 and FP8_Y)" {
+    var l = std.mem.zeroes(ex.Layer);
+    l.experts = 384;
+    l.dims = 4608;
+    l.width = 1152;
+    l.codebook = .mcg;
+    l.shared_gu_in = true;
+    l.uniform_k2_gu = 4;
+    l.uniform_k2_d = 6;
+    const sc = try scratchCompact(0, l, 8192, 8, prompt_from - 1);
+    for ([_]usize{ 128, 1024, 2048, 4096, 8192 }) |rows| {
+        const pairs = rows * 8;
+        const b_bf16 = try bandLayout(l, sc, rows, 9, false);
+        try std.testing.expectEqual(@as(usize, 2304), b_bf16.band_cols);
+        try std.testing.expectEqual(sc.body, b_bf16.y_band0);
+        try std.testing.expectEqual(@as(u64, 0), b_bf16.y_band0 % 256);
+        try std.testing.expectEqual(@as(u64, 0), b_bf16.y_band1 % 256);
+        try std.testing.expect(b_bf16.y_band0 + pairs * 2304 * 2 <= b_bf16.y_band1);
+        try std.testing.expect(b_bf16.y_band1 + pairs * 2304 * 2 <= b_bf16.xd);
+
+        const b_fp8 = try bandLayout(l, sc, rows, 9, true);
+        try std.testing.expectEqual(b_bf16.y_band0, b_fp8.y_band0);
+        try std.testing.expectEqual(b_bf16.y_band1, b_fp8.y_band1);
+        try std.testing.expect(b_fp8.y_band0 + pairs * 2304 <= b_fp8.y_sc0);
+        try std.testing.expect(b_fp8.y_sc0 + pairs * (2304 / 128) * 2 <= b_fp8.y_band1);
+        try std.testing.expect(b_fp8.y_band1 + pairs * 2304 <= b_fp8.y_sc1);
+        try std.testing.expect(b_fp8.y_sc1 + pairs * (2304 / 128) * 2 <= b_fp8.xd);
+    }
+    try std.testing.expectError(error.BadExperts, bandLayout(l, sc, 4096, 6, false));
 }

@@ -1491,3 +1491,204 @@ extern "C" __global__ void __launch_bounds__(512) roce_ag_xq_wait_unpack_tp2(
         }
     }
 }
+
+// TP=2 Multi-slice Band RS-only Phase 1 (stage): packs peer (1 - rank)'s SP half + 3-row causal overlap halo
+// across slices [sl_start .. sl_start + sl_count) of a contiguous band buffer `in[n_rows, row_packs]` into send[slot]
+// and rings stock C_NBYTES / C_SEQ doorbell. Does NOT advance K_EPOCH.
+extern "C" __global__ void __launch_bounds__(512) roce_rs_band_stage_tp2(
+    const uint4* in, int row_packs, int n_rows, int sl_start, int sl_count, int rank, char* send,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int last_sl = sl_start + sl_count - 1;
+    const int rem_last = n_rows - (last_sl << 11);
+    const int m_last = rem_last < 2048 ? rem_last : 2048;
+    const int q_last = m_last >> 1;
+    const int q_rows_ext = (sl_count - 1) * 1027 + (q_last + 3);
+    const int packs = q_rows_ext * row_packs;
+    const long long bytes = (long long)packs * 16;
+    if (world != 2 || sl_count <= 0 || sl_start < 0 || row_packs <= 0 || q_last < 3 || packs <= 0 || bytes > slot_bytes) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    const int peer = 1 - rank;
+    uint32_t* stage = counters + 2 + klass;
+    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+
+    for (int i = at; i < packs; i += stride) {
+        const int erow = i / row_packs;
+        const int col_p = i - erow * row_packs;
+        const int ds = erow / 1027;
+        const int row_in_q = erow - ds * 1027;
+        const int sl = sl_start + ds;
+        const int r0_sl = sl << 11;
+        const int rem_sl = n_rows - r0_sl;
+        const int m_sl = rem_sl < 2048 ? rem_sl : 2048;
+        const int q_sl = m_sl >> 1;
+        const int srow = r0_sl + rs_halo_src_row_tp2(peer, row_in_q, q_sl, 3);
+        mine[i] = in[(long long)srow * row_packs + col_p];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        if (gridDim.x == 1) {
+            st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)bytes);
+            fence_sys();
+            st_relaxed_sys(ctrl + C_SEQ, seq);
+        } else {
+            fence_sys();
+            if ((arrive(stage) + 1u) % gridDim.x == 0u) {
+                st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)bytes);
+                fence_sys();
+                st_relaxed_sys(ctrl + C_SEQ, seq);
+            }
+        }
+    }
+}
+
+// TP=2 Multi-slice Band RS-only Phase 2 (wait + canonical FP32->BF16 reduce into out[:, col0_packs ..) + advance K_EPOCH).
+// `out` points to the base of `sp_recv` ([m_sp + 3*S + 3, out_row_stride_packs]).
+extern "C" __global__ void __launch_bounds__(512) roce_rs_band_wait_reduce_tp2(
+    const uint4* in, uint4* out, int out_row_stride_packs, int col0_packs, int row_packs, int n_rows,
+    int sl_start, int sl_count, int rank, char* recv, char* flags, uint32_t* ctrl, long long slot_bytes,
+    uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+    const int tid = threadIdx.x;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int last_sl = sl_start + sl_count - 1;
+    const int rem_last = n_rows - (last_sl << 11);
+    const int m_last = rem_last < 2048 ? rem_last : 2048;
+    const int q_last = m_last >> 1;
+    const int q_rows_ext = (sl_count - 1) * 1027 + (q_last + 3);
+    const int packs = q_rows_ext * row_packs;
+    const long long bytes = (long long)packs * 16;
+    if (world != 2 || sl_count <= 0 || sl_start < 0 || row_packs <= 0 || q_last < 3 || packs <= 0 ||
+        bytes > slot_bytes || col0_packs + row_packs > out_row_stride_packs) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+    uint32_t* tail = counters + 2 + K_CLASSES + klass;
+
+    const int eff_stripes = (n_hca > 1 && packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
+    if (tid < eff_stripes) {
+        const uint32_t* flag = reinterpret_cast<const uint32_t*>(
+            flags + ((long long)slot * n_hca + tid) * FLAG_STRIDE);
+        uint32_t polls = 0;
+        while (ld_acquire_sys(flag) != seq) {
+            if (++polls >= spin_limit) {
+                const uint32_t err_tag = error_tag_u32(seq);
+                st_relaxed_sys(ctrl + C_HCA, (uint32_t)tid);
+                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(1 - rank));
+                st_relaxed_sys(ctrl + C_ERROR, err_tag);
+                st_release_gpu(counters + K_POISON, err_tag);
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        for (int i = at; i < packs; i += stride) {
+            const int erow = i / row_packs;
+            const int col_p = i - erow * row_packs;
+            const int ds = erow / 1027;
+            const int row_in_q = erow - ds * 1027;
+            const int sl = sl_start + ds;
+            const int r0_sl = sl << 11;
+            const int rem_sl = n_rows - r0_sl;
+            const int m_sl = rem_sl < 2048 ? rem_sl : 2048;
+            const int q_sl = m_sl >> 1;
+            const int srow = r0_sl + rs_halo_src_row_tp2(rank, row_in_q, q_sl, 3);
+            const uint4 res = reduce_bf16x8(
+                in[(long long)srow * row_packs + col_p], rank, 2, i, recv, slot, slot_bytes);
+            const int drow = sl * 1027 + rs_halo_dst_row_tp2(rank, row_in_q, q_sl, 3);
+            out[(long long)drow * out_row_stride_packs + col0_packs + col_p] = res;
+        }
+    }
+    if (gridDim.x == 1) {
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+    } else {
+        fence_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
+            fence_gpu();
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+        }
+    }
+}
+
+// Split-phase Band BF16 RoCE all-reduce Phase 2 (wait + canonical FP32 rank-ordered reduce into strided
+// `out[row * out_row_stride_packs + col0_packs + col]` + advance K_EPOCH). Pairs with `roce_ar_bf16_stage` on
+// contiguous `in[n_rows, row_packs]`. Used for non-SP async_roce 2-band fallback.
+extern "C" __global__ void __launch_bounds__(512) roce_ar_bf16_band_wait_reduce(
+    const uint4* in, uint4* out, int out_row_stride_packs, int col0_packs, int row_packs, int n_rows,
+    int rank, char* recv, char* flags, uint32_t* ctrl, long long slot_bytes, uint32_t* counters,
+    int klass, uint32_t spin_limit, int n_hca, int world) {
+    const int tid = threadIdx.x;
+    const int peers = world - 1;
+    uint32_t* tail = counters + 2 + K_CLASSES + klass;
+    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+    const int packs = n_rows * row_packs;
+    const long long bytes = (long long)packs * 16;
+    if (row_packs <= 0 || n_rows <= 0 || packs <= 0 || bytes > slot_bytes ||
+        col0_packs + row_packs > out_row_stride_packs) {
+        if (tid == 0 && blockIdx.x == 0) {
+            const uint32_t err_tag = error_tag_u32(seq);
+            st_relaxed_sys(ctrl + C_ERROR, err_tag);
+            st_release_gpu(counters + K_POISON, err_tag);
+        }
+        return;
+    }
+    const uint32_t slot = seq & 3u;
+    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+
+    const int eff_stripes = (n_hca > 1 && packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
+    if (tid < peers * eff_stripes) {
+        const int p = tid / eff_stripes, h = tid - p * eff_stripes;
+        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+        uint32_t polls = 0;
+        while (ld_acquire_sys(flag) != seq) {
+            if (++polls >= spin_limit) {
+                const uint32_t err_tag = error_tag_u32(seq);
+                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+                st_relaxed_sys(ctrl + C_ERROR, err_tag);
+                st_release_gpu(counters + K_POISON, err_tag);
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+        for (int i = at; i < packs; i += stride) {
+            const int row = i / row_packs;
+            const int col_p = i - row * row_packs;
+            out[(long long)row * out_row_stride_packs + col0_packs + col_p] =
+                reduce_bf16x8(in[i], rank, world, i, recv, slot, slot_bytes);
+        }
+    }
+    if (gridDim.x == 1) {
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+    } else {
+        fence_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
+            fence_gpu();
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+        }
+    }
+}

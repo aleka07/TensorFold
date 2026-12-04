@@ -222,6 +222,48 @@ pub const Group = struct {
         return g.fast.?.agXqWaitUnpackTp2(s.handle, args, low_cta);
     }
 
+    /// TP=2 Multi-slice Band RS-only with +3-row causal halos — Phase 1 (stage + stock doorbell).
+    pub fn rsBandStageTp2(g: *const Group, s: Stream, in: u64, row_packs: usize, n_rows: usize, sl_start: usize, sl_count: usize, low_cta: bool) !void {
+        return g.fast.?.rsBandStageTp2(s.handle, in, row_packs, n_rows, sl_start, sl_count, low_cta);
+    }
+
+    /// TP=2 Multi-slice Band RS-only with +3-row causal halos — Phase 2 (wait + reduce + advance K_EPOCH).
+    pub fn rsBandWaitReduceTp2(
+        g: *const Group,
+        s: Stream,
+        in: u64,
+        out: u64,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        row_packs: usize,
+        n_rows: usize,
+        sl_start: usize,
+        sl_count: usize,
+        low_cta: bool,
+    ) !void {
+        return g.fast.?.rsBandWaitReduceTp2(s.handle, in, out, out_row_stride_packs, col0_packs, row_packs, n_rows, sl_start, sl_count, low_cta);
+    }
+
+    /// Split-phase Band BF16 all-reduce Phase 1 (stage).
+    pub fn allReduceBf16BandStage(g: *const Group, s: Stream, in: u64, bytes: usize) !void {
+        return g.fast.?.allReduceBf16BandStage(s.handle, in, bytes);
+    }
+
+    /// Split-phase Band BF16 all-reduce Phase 2 (wait + canonical reduce into strided `out[:, col0_packs..)`).
+    pub fn allReduceBf16BandWaitReduce(
+        g: *const Group,
+        s: Stream,
+        in: u64,
+        out: u64,
+        out_row_stride_packs: usize,
+        col0_packs: usize,
+        row_packs: usize,
+        n_rows: usize,
+        low_cta: bool,
+    ) !void {
+        return g.fast.?.allReduceBf16BandWaitReduce(s.handle, in, out, out_row_stride_packs, col0_packs, row_packs, n_rows, low_cta);
+    }
+
     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
     fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
         if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;
