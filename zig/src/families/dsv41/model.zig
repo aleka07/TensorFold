@@ -1282,8 +1282,8 @@ test "R2 Blocker #2: Model.open errdefer frees DecodeEngram when tail host scrat
         pub fn deinitEvent(ev: *Event) void {
             ev.state.live_events -= 1;
         }
-        pub fn syncEvent(_: Event) void {}
-        pub fn syncContext(_: Event) void {}
+        pub fn syncEvent(_: Event) !void {}
+        pub fn syncContext(_: Event) !void {}
     };
     const FakeDecodeEngram = prompt.DecodeEngramImpl(FakeBackend);
 

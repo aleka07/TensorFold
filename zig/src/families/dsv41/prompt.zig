@@ -1565,12 +1565,12 @@ pub const CudaDecodeEngramBackend = struct {
         ev.deinit();
     }
 
-    pub fn syncEvent(ev: Event) void {
-        ev.synchronize() catch {};
+    pub fn syncEvent(ev: Event) !void {
+        try ev.synchronize();
     }
 
-    pub fn syncContext(ev: Event) void {
-        _ = ev.d.api.cuCtxSynchronize();
+    pub fn syncContext(ev: Event) !void {
+        try ev.d.check(ev.d.api.cuCtxSynchronize(), "cuCtxSynchronize");
     }
 };
 
@@ -1693,14 +1693,30 @@ pub fn DecodeEngramImpl(comptime B: type) type {
             const gpa = dec.gpa;
             for (0..dec.n_layers) |j| {
                 for (0..2) |b| {
-                    if (dec.slots[j][b].quarantined) {
-                        B.syncContext(dec.slots[j][b].dma_done);
-                    } else if (dec.slots[j][b].in_use) {
-                        B.syncEvent(dec.slots[j][b].dma_done);
-                    }
+                    // Preserve ownership of pinned host buffers whenever DMA completion cannot be established
+                    // (leaving them pinned until CUDA context/process destruction rather than risking a UAF DMA).
+                    const drained: bool = if (dec.slots[j][b].quarantined) blk: {
+                        if (B.syncContext(dec.slots[j][b].dma_done)) {
+                            break :blk true;
+                        } else |_| {
+                            break :blk false;
+                        }
+                    } else if (dec.slots[j][b].in_use) blk: {
+                        if (B.syncEvent(dec.slots[j][b].dma_done)) {
+                            break :blk true;
+                        } else |_| {
+                            if (B.syncContext(dec.slots[j][b].dma_done)) {
+                                break :blk true;
+                            } else |_| {
+                                break :blk false;
+                            }
+                        }
+                    } else true;
                     B.deinitEvent(&dec.slots[j][b].dma_done);
-                    B.freeHost(&dec.slots[j][b].host_s);
-                    B.freeHost(&dec.slots[j][b].host_w);
+                    if (drained) {
+                        B.freeHost(&dec.slots[j][b].host_s);
+                        B.freeHost(&dec.slots[j][b].host_w);
+                    }
                 }
                 if (dec.caches[j]) |*ca| ca.deinit(gpa);
                 gpa.free(dec.miss_ids[j]);
@@ -2344,10 +2360,10 @@ test "R2 Blocker #2: DecodeEngram.init cleans up all pinned buffers, events, ker
             std.debug.assert(ev.state.live_events > 0);
             ev.state.live_events -= 1;
         }
-        pub fn syncEvent(ev: Event) void {
+        pub fn syncEvent(ev: Event) !void {
             ev.state.event_syncs += 1;
         }
-        pub fn syncContext(ev: Event) void {
+        pub fn syncContext(ev: Event) !void {
             ev.state.ctx_syncs += 1;
         }
     };
@@ -2436,6 +2452,172 @@ test "R2 Blocker #2: DecodeEngram.init cleans up all pinned buffers, events, ker
     }
     // 1 kernel load + 2 layers * (2 arena takes + 2 slots * (host_w + host_s + event)) = 17 CUDA ops.
     try std.testing.expectEqual(@as(usize, 17), cuda_failures);
+}
+
+test "R2 Blocker #1 teardown: DecodeEngram.deinit preserves pinned buffers on sync failure while freeing clean slots and CPU memory" {
+    const State = struct {
+        live_kernels: usize = 0,
+        live_events: usize = 0,
+        next_host_id: usize = 0,
+        next_event_id: usize = 0,
+        // Per-slot pinned buffer free tracking (4 slots: [0][0]=0, [0][1]=1, [1][0]=2, [1][1]=3).
+        // Each slot allocates host_w then host_s (2 pinned allocations per slot).
+        pinned_w_freed: [4]bool = @splat(false),
+        pinned_s_freed: [4]bool = @splat(false),
+        fail_event_sync: [4]bool = @splat(false),
+        fail_ctx_sync: [4]bool = @splat(false),
+        event_sync_attempts: [4]usize = @splat(0),
+        ctx_sync_attempts: [4]usize = @splat(0),
+        arena_cursor: u64 = 0x1000,
+    };
+    const Backend = struct {
+        pub const Kernels = struct { state: *State };
+        pub const HostBuffer = struct { state: *State, slot_idx: usize, is_scale: bool };
+        pub const Event = struct { state: *State, slot_idx: usize };
+        pub const Driver = *State;
+        pub const ArenaPtr = *State;
+
+        pub fn available() bool {
+            return true;
+        }
+        pub fn loadKernels(d: Driver) !Kernels {
+            d.live_kernels += 1;
+            return .{ .state = d };
+        }
+        pub fn unloadKernels(k: *Kernels) void {
+            std.debug.assert(k.state.live_kernels > 0);
+            k.state.live_kernels -= 1;
+        }
+        pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
+            const p = arena.arena_cursor;
+            arena.arena_cursor += bytes;
+            return p;
+        }
+        pub fn allocHost(d: Driver, _: usize) !HostBuffer {
+            const id = d.next_host_id;
+            d.next_host_id += 1;
+            return .{ .state = d, .slot_idx = id / 2, .is_scale = (id % 2) == 1 };
+        }
+        pub fn freeHost(b: *HostBuffer) void {
+            if (b.is_scale) {
+                std.debug.assert(!b.state.pinned_s_freed[b.slot_idx]);
+                b.state.pinned_s_freed[b.slot_idx] = true;
+            } else {
+                std.debug.assert(!b.state.pinned_w_freed[b.slot_idx]);
+                b.state.pinned_w_freed[b.slot_idx] = true;
+            }
+        }
+        pub fn initEvent(d: Driver) !Event {
+            const slot_idx = d.next_event_id;
+            d.next_event_id += 1;
+            d.live_events += 1;
+            return .{ .state = d, .slot_idx = slot_idx };
+        }
+        pub fn deinitEvent(ev: *Event) void {
+            std.debug.assert(ev.state.live_events > 0);
+            ev.state.live_events -= 1;
+        }
+        pub fn syncEvent(ev: Event) !void {
+            ev.state.event_sync_attempts[ev.slot_idx] += 1;
+            if (ev.state.fail_event_sync[ev.slot_idx]) return error.EventSyncFailed;
+        }
+        pub fn syncContext(ev: Event) !void {
+            ev.state.ctx_sync_attempts[ev.slot_idx] += 1;
+            if (ev.state.fail_ctx_sync[ev.slot_idx]) return error.CtxSyncFailed;
+        }
+    };
+    const TestDecodeEngram = DecodeEngramImpl(Backend);
+
+    var cfg: Config = undefined;
+    cfg.engram_layers = .{};
+    cfg.engram_layers.items[0] = 1;
+    cfg.engram_layers.items[1] = 15;
+    cfg.engram_layers.len = 2;
+
+    var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
+    defer tables.layers.deinit(std.testing.allocator);
+    const tbl: engram_io.Table = .{
+        .fd_w = -1,
+        .fd_s = -1,
+        .fd_wd = -1,
+        .fd_sd = -1,
+        .base_w = 0,
+        .base_s = 0,
+        .rows = 64,
+        .row_w = 64,
+        .row_s = 2,
+    };
+    try tables.layers.put(std.testing.allocator, 1, tbl);
+    try tables.layers.put(std.testing.allocator, 15, tbl);
+
+    // Case 1: Mixed teardown — slot 0 quarantined & ctxSync fails; slot 1 idle;
+    // slot 2 in_use & both eventSync + ctxSync fail; slot 3 in_use & eventSync succeeds.
+    {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var st: State = .{};
+        st.fail_ctx_sync[0] = true;
+        st.fail_event_sync[2] = true;
+        st.fail_ctx_sync[2] = true;
+
+        const dec = (try TestDecodeEngram.init(fa.allocator(), &st, &st, &cfg, &tables, 4, 8, 16384)).?;
+        dec.slots[0][0].in_use = true;
+        dec.slots[0][0].quarantined = true; // slot 0: quarantined + ctxSync fails -> preserve pinned
+        // dec.slots[0][1] idle -> free pinned
+        dec.slots[1][0].in_use = true; // slot 2: in_use + eventSync & ctxSync fail -> preserve pinned
+        dec.slots[1][1].in_use = true; // slot 3: in_use + eventSync succeeds -> free pinned
+
+        dec.deinit();
+
+        // Slot 0 (quarantined, failing ctxSync): pinned buffers preserved, never trusted eventSync.
+        try std.testing.expectEqual(@as(usize, 0), st.event_sync_attempts[0]);
+        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[0]);
+        try std.testing.expect(!st.pinned_w_freed[0] and !st.pinned_s_freed[0]);
+
+        // Slot 1 (unaffected idle slot): cleanly freed without unnecessary sync.
+        try std.testing.expectEqual(@as(usize, 0), st.event_sync_attempts[1]);
+        try std.testing.expectEqual(@as(usize, 0), st.ctx_sync_attempts[1]);
+        try std.testing.expect(st.pinned_w_freed[1] and st.pinned_s_freed[1]);
+
+        // Slot 2 (in_use, eventSync fails AND fallback ctxSync fails): pinned buffers preserved.
+        try std.testing.expectEqual(@as(usize, 1), st.event_sync_attempts[2]);
+        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[2]);
+        try std.testing.expect(!st.pinned_w_freed[2] and !st.pinned_s_freed[2]);
+
+        // Slot 3 (in_use, eventSync succeeds): cleanly drained and freed.
+        try std.testing.expectEqual(@as(usize, 1), st.event_sync_attempts[3]);
+        try std.testing.expectEqual(@as(usize, 0), st.ctx_sync_attempts[3]);
+        try std.testing.expect(st.pinned_w_freed[3] and st.pinned_s_freed[3]);
+
+        // All events, kernels, caches, miss slices, and DecodeEngram struct freed with zero leaks.
+        try std.testing.expectEqual(@as(usize, 0), st.live_events);
+        try std.testing.expectEqual(@as(usize, 0), st.live_kernels);
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+    }
+
+    // Case 2: Fallback & recovery at teardown — slot 0 quarantined but ctxSync succeeds;
+    // slot 2 in_use, eventSync fails, fallback ctxSync succeeds -> all 4 slots cleanly freed.
+    {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var st: State = .{};
+        st.fail_event_sync[2] = true; // fallback ctxSync succeeds
+
+        const dec = (try TestDecodeEngram.init(fa.allocator(), &st, &st, &cfg, &tables, 4, 8, 16384)).?;
+        dec.slots[0][0].in_use = true;
+        dec.slots[0][0].quarantined = true;
+        dec.slots[1][0].in_use = true;
+
+        dec.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[0]);
+        try std.testing.expectEqual(@as(usize, 1), st.event_sync_attempts[2]);
+        try std.testing.expectEqual(@as(usize, 1), st.ctx_sync_attempts[2]);
+        for (0..4) |idx| {
+            try std.testing.expect(st.pinned_w_freed[idx] and st.pinned_s_freed[idx]);
+        }
+        try std.testing.expectEqual(@as(usize, 0), st.live_events);
+        try std.testing.expectEqual(@as(usize, 0), st.live_kernels);
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+    }
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
