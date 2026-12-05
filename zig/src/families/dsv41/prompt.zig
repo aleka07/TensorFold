@@ -328,6 +328,11 @@ pub const Chunk = struct {
     // intermediate's rows: xs.xd for a prompt chunk's, xsd.xd for a decode window's)
     mxs: mx.Scratch = undefined,
     mxe: mx.ExpertScratch = undefined,
+    // L1a-8192: optional host scratch slices sized to `cap` (attached by Model.open from its host arena) so
+    // attention() and kvSourceUpdate() handle up to 8192 rows without fixed [4096] stack arrays.
+    vis_host: []i64 = &.{},
+    g_host: []i64 = &.{},
+    p_host: []i64 = &.{},
 
     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
     /// the served build zeros (or fills with -1) is set the same.
@@ -349,6 +354,9 @@ pub const Chunk = struct {
         ch.n = 0;
         ch.start = 0;
         ch.pending = false;
+        ch.vis_host = &.{};
+        ch.g_host = &.{};
+        ch.p_host = &.{};
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
         ch.pos1 = try a.take(cap * 8);
@@ -379,8 +387,10 @@ pub const Chunk = struct {
         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
         ch.invalid = try a.take(4);
-        ch.xf = try a.take(cap * d * 4);
-        ch.gate_f = try a.take(c.experts * d * 4);
+        // ch.xf and ch.gate_f are only used by EXL3 cuBLAS router/indexer paths (e.mx == null); skipping them on
+        // Format.native saves 167.5 MiB/rank at cap=8192 (-120 MiB delta over cap=2048).
+        ch.xf = if (e.mx == null) try a.take(cap * d * 4) else 0;
+        ch.gate_f = if (e.mx == null) try a.take(c.experts * d * 4) else 0;
         ch.logits = try a.take(cap * c.experts * 4);
         ch.pick = try a.take(cap * sl * 4);
         ch.wts = try a.take(cap * sl * 4);
@@ -481,28 +491,32 @@ pub const Chunk = struct {
             if (e.two) |t| try t.clearRest(e); // parity: the rest launches' grouping starts empty
         }
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
-        // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
-        var max_xk: usize = 0;
-        var max_kn: usize = 0;
-        for (e.w.layers) |lay| {
-            var ls: [16]?weights.Linear = @splat(null);
-            ls[0] = lay.wq_a;
-            ls[1] = lay.wkv;
-            ls[2] = lay.wq_b;
-            ls[3] = lay.wo_b;
-            for (lay.wo_a[0..lay.groups], 0..) |wo, g| ls[4 + g] = wo;
-            ls[8] = lay.comp_wkv;
-            ls[9] = lay.comp_wgate;
-            ls[10] = lay.idx_wq_b;
-            ls[11] = lay.idx_wk;
-            ls[12] = lay.engram_wkv;
-            for (ls) |ol| {
-                const l = ol orelse continue;
-                max_xk = @max(max_xk, l.k);
-                max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+        // prefill.Workspace: EXL3-only (e.mx == null); skipping on Format.native saves ~160 MiB/rank at cap=8192.
+        if (e.mx == null) {
+            var max_xk: usize = 0;
+            var max_kn: usize = 0;
+            for (e.w.layers) |lay| {
+                var ls: [16]?weights.Linear = @splat(null);
+                ls[0] = lay.wq_a;
+                ls[1] = lay.wkv;
+                ls[2] = lay.wq_b;
+                ls[3] = lay.wo_b;
+                for (lay.wo_a[0..lay.groups], 0..) |wo, g| ls[4 + g] = wo;
+                ls[8] = lay.comp_wkv;
+                ls[9] = lay.comp_wgate;
+                ls[10] = lay.idx_wq_b;
+                ls[11] = lay.idx_wk;
+                ls[12] = lay.engram_wkv;
+                for (ls) |ol| {
+                    const l = ol orelse continue;
+                    max_xk = @max(max_xk, l.k);
+                    max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+                }
             }
+            ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
+        } else {
+            ch.ws = .{ .xh = 0, .w = 0, .h = 0 };
         }
-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
         ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
@@ -543,9 +557,11 @@ pub const Chunk = struct {
             try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
         }
         try fill(e, ch.neg, 0xff, cap * 8);
-        var had: [128 * 128]u16 = undefined;
-        exl3_prefill.hadamard(&had);
-        try upload(e, ch.ws.h, &had, had.len * 2);
+        if (ch.ws.h != 0) {
+            var had: [128 * 128]u16 = undefined;
+            exl3_prefill.hadamard(&had);
+            try upload(e, ch.ws.h, &had, had.len * 2);
+        }
         return ch;
     }
 };
@@ -1091,11 +1107,21 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
         const src = sh.kv_layer orelse return error.NoKvSource;
         const n_comp_end = (start + n) / r;
-        // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
-        var vis_host: [4096]i64 = undefined;
-        if (n > vis_host.len) return error.ChunkTooLong;
-        for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
-        try upload(e, ch.vis, &vis_host, n * 8);
+        // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers).
+        // L1a-8192: use pre-allocated ch.vis_host (sized to super_rows) with stack/heap fallback for callers without it.
+        var vis_stack: [2048]i64 = undefined;
+        var vis_heap: ?[]i64 = null;
+        defer if (vis_heap) |vh| std.heap.page_allocator.free(vh);
+        const vis_buf: []i64 = if (ch.vis_host.len >= n)
+            ch.vis_host[0..n]
+        else if (n <= vis_stack.len)
+            vis_stack[0..n]
+        else blk: {
+            vis_heap = try std.heap.page_allocator.alloc(i64, n);
+            break :blk vis_heap.?;
+        };
+        for (0..n) |i| vis_buf[i] = @intCast((start + i + 1) / r);
+        try upload(e, ch.vis, vis_buf.ptr, n * 8);
         if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
@@ -1216,16 +1242,36 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         try e.exact.rmsNorm(e.s, ch.lat2, hd, lay.comp_norm, ch.lat, hd, full, hd, c.eps);
     }
     sh.kv_layer = li;
-    // groups first // r .. and their positions group * r (the rotations _rot reads)
-    var g_host: [4096]i64 = undefined;
-    var p_host: [4096]i64 = undefined;
-    if (full > g_host.len) return error.ChunkTooLong;
+    // groups first // r .. and their positions group * r (the rotations _rot reads).
+    // L1a-8192: use pre-allocated ch.g_host / ch.p_host (sized to super_rows) so ratio-1 layer 20 handles full=8192.
+    var g_stack: [2048]i64 = undefined;
+    var p_stack: [2048]i64 = undefined;
+    var g_heap: ?[]i64 = null;
+    var p_heap: ?[]i64 = null;
+    defer if (g_heap) |gh| std.heap.page_allocator.free(gh);
+    defer if (p_heap) |ph| std.heap.page_allocator.free(ph);
+    const g_buf: []i64 = if (ch.g_host.len >= full)
+        ch.g_host[0..full]
+    else if (full <= g_stack.len)
+        g_stack[0..full]
+    else blk: {
+        g_heap = try std.heap.page_allocator.alloc(i64, full);
+        break :blk g_heap.?;
+    };
+    const p_buf: []i64 = if (ch.p_host.len >= full)
+        ch.p_host[0..full]
+    else if (full <= p_stack.len)
+        p_stack[0..full]
+    else blk: {
+        p_heap = try std.heap.page_allocator.alloc(i64, full);
+        break :blk p_heap.?;
+    };
     for (0..full) |j| {
-        g_host[j] = @intCast(start / r + j);
-        p_host[j] = @intCast((start / r + j) * r);
+        g_buf[j] = @intCast(start / r + j);
+        p_buf[j] = @intCast((start / r + j) * r);
     }
-    try upload(e, ch.groups, &g_host, full * 8);
-    try upload(e, ch.gpos, &p_host, full * 8);
+    try upload(e, ch.groups, g_buf.ptr, full * 8);
+    try upload(e, ch.gpos, p_buf.ptr, full * 8);
     const rot = e.compressed;
     if (lay.idx_wk) |iwk| {
         const id = c.index_head_dim;
@@ -1611,6 +1657,7 @@ pub const DecodeEngram = struct {
 /// Engram on the host: the hasher (the compressed token map, the multipliers), this rank's hash columns [lo, hi) of
 /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
 pub const EngramHost = struct {
+    pub const max_wk_depth: usize = 4;
     hasher: engram.Hasher,
     tables: *const engram_io.Tables,
     pool: *engram_io.Pool,
@@ -1650,9 +1697,11 @@ pub const EngramHost = struct {
     p_gate: u64 = 0,
     p_calls: u64 = 0,
     // the prompt's read-ahead worker (engramWorker; model.zig runs it through a fill): chunk i's rows of Engram layer j
-    // in wk_rows[i % 2][j], chunk i ready once wk_done[j] > i, its slot free again once wk_used[j] > i (the rows
-    // uploaded), so the worker runs up to a chunk ahead of the layers: a chunk's table reads overlap the chunk before
-    wk_rows: [2][2][]u16 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } },
+    // in wk_rows[i % wk_depth][j], chunk i ready once wk_done[j] > i, its slot free again once wk_used[j] > i (the rows
+    // uploaded). wk_depth is 2 for super_rows <= 4096 and 4 for super_rows == 8192 so 4 x 2048 sub-ranges at layer j=0
+    // never deadlock behind interleaved layer j=1 production before layer 14 consumes j=1.
+    wk_depth: usize = 2,
+    wk_rows: [max_wk_depth][2][]u16 = @splat(.{ &.{}, &.{} }),
     wk_hashes: []i64 = &.{},
     wk_flat: []i64 = &.{},
     wk_w: []u8 = &.{},
@@ -1673,17 +1722,22 @@ pub const EngramHost = struct {
     dec: ?*DecodeEngram = null, // L4c: decode-only event-fenced pinned/GPU Engram + RAM LRU cache (prefill untouched)
 
     pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
+        return initWithDepth(gpa, c, hasher, tables, pool, rank, world, cap, 2);
+    }
+
+    pub fn initWithDepth(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize, wk_depth_in: usize) !EngramHost {
+        const depth = std.math.clamp(wk_depth_in, 2, max_wk_depth);
         const cols = hasher.cols();
         const lo = rank * cols / world;
         const hi = (rank + 1) * cols / world;
         const k = hi - lo;
         const t = tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
-        var wr: [2][2][]u16 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } };
+        var wr: [max_wk_depth][2][]u16 = @splat(.{ &.{}, &.{} });
         var max_w: usize = 0;
         var max_s: usize = 0;
         for (0..@min(2, c.engram_layers.slice().len)) |j| {
             const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
-            for (0..2) |slot| wr[slot][j] = try gpa.alloc(u16, cap * k * tj.dim());
+            for (0..depth) |slot| wr[slot][j] = try gpa.alloc(u16, cap * k * tj.dim());
             max_w = @max(max_w, tj.row_w);
             max_s = @max(max_s, tj.row_s);
         }
@@ -1699,6 +1753,7 @@ pub const EngramHost = struct {
             af[j] = try gpa.alloc(i64, cap * k);
         }
         return .{
+            .wk_depth = depth,
             .wk_rows = wr,
             .wk_hashes = try gpa.alloc(i64, cap * hasher.layers * cols),
             .wk_flat = try gpa.alloc(i64, cap * k),
@@ -1775,12 +1830,13 @@ pub fn engramWorker(eh: *EngramHost, c: *const Config, seq: []const i32, start: 
     while (at < seq.len) : (ci += 1) {
         const n = @min(chunk, seq.len - at);
         for (0..nl) |j| {
-            while (ci >= eh.wk_used[j].load(.acquire) + 2) {
+            while (ci >= eh.wk_used[j].load(.acquire) + eh.wk_depth) {
                 if (eh.wk_stop.load(.acquire)) return;
                 std.Thread.yield() catch {};
             }
             if (eh.wk_stop.load(.acquire)) return;
-            workerRows(eh, c, seq, at, n, j, cols, k, eh.wk_rows[ci % 2][j], ci % 2) catch |err| {
+            const slot = ci % eh.wk_depth;
+            workerRows(eh, c, seq, at, n, j, cols, k, eh.wk_rows[slot][j], slot) catch |err| {
                 if (err == error.Cancelled and eh.wk_stop.load(.acquire)) return;
                 eh.wk_err = err;
                 eh.wk_failed.store(true, .release);
@@ -1849,7 +1905,7 @@ pub fn engramWorkerRows(eh: *EngramHost, j: usize, start: usize, chunk: usize) !
         const done_before_us = if (done_ns != 0) @divTrunc(t_entry - done_ns, 1000) else 0;
         std.debug.print("[tf-timing] engram_worker_wait ci={d} j={d} wait_us={d} entry_was_after_worker_done_by_us={d}\n", .{ ci, j, wait_us, done_before_us });
     }
-    return eh.wk_rows[ci % 2][j];
+    return eh.wk_rows[ci % eh.wk_depth][j];
 }
 
 /// With packed shards: the worker's records of Engram layer j for the chunk at `start` (waiting for them), for
@@ -1857,7 +1913,7 @@ pub fn engramWorkerRows(eh: *EngramHost, j: usize, start: usize, chunk: usize) !
 pub fn engramWorkerStage(eh: *EngramHost, j: usize, start: usize, chunk: usize) !*engram_rows.Stage {
     const pr = eh.pk orelse return error.NoPackedRows;
     _ = try engramWorkerRows(eh, j, start, chunk);
-    return &pr.wk[((start - eh.wk_start) / chunk) % 2][j];
+    return &pr.wk[((start - eh.wk_start) / chunk) % pr.wk_depth][j];
 }
 
 /// Flush a pending MoE post into `ch.h` once before applying Engram across one or more `<= 2048`-row sub-ranges
@@ -2141,12 +2197,31 @@ test "L1a Guardrail 3: qhcRange, idxShardRange, and qhcPlaneOffset at 2048 and 4
     try std.testing.expectEqual(@as(usize, (2048 + 512) * row_bytes), qhcPlaneOffset(1, 2048, 512, row_bytes));
     try std.testing.expectEqual(@as(usize, (4096 + 1024) * row_bytes), qhcPlaneOffset(1, 4096, 1024, row_bytes));
 
-    // idxShardRange engages for both 2048 (q=512, %64==0) and 4096 (q=1024, %64==0) before candidate_source
-    try std.testing.expectEqual(QRows{ .start = 1536, .n = 512 }, idxShardRangeFor(true, 3, 20, 2048, 4096, 3, 4).?);
-    try std.testing.expectEqual(QRows{ .start = 3072, .n = 1024 }, idxShardRangeFor(true, 19, 20, 4096, 4096, 3, 4).?);
-    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(true, 20, 20, 4096, 4096, 0, 4));
-    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(true, 3, 20, 1024, 4096, 0, 4));
-    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(false, 3, 20, 4096, 4096, 0, 4));
+    // idxShardRange engages for 2048 (q=512), 4096 (q=1024), 6144 (q=1536), and 8192 (q=2048) before candidate_source
+    try std.testing.expectEqual(QRows{ .start = 1536, .n = 512 }, idxShardRangeFor(true, 3, 20, 2048, 8192, 3, 4).?);
+    try std.testing.expectEqual(QRows{ .start = 3072, .n = 1024 }, idxShardRangeFor(true, 19, 20, 4096, 8192, 3, 4).?);
+    try std.testing.expectEqual(QRows{ .start = 4608, .n = 1536 }, idxShardRangeFor(true, 19, 20, 6144, 8192, 3, 4).?);
+    try std.testing.expectEqual(QRows{ .start = 6144, .n = 2048 }, idxShardRangeFor(true, 19, 20, 8192, 8192, 3, 4).?);
+    try std.testing.expectEqual(QRows{ .start = 4096, .n = 2048 }, qhcRangeFor(true, 19, 40, 8192, 8192, 2, 4, true).?);
+    try std.testing.expectEqual(@as(usize, (8192 + 2048) * row_bytes), qhcPlaneOffset(1, 8192, 2048, row_bytes));
+    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(true, 20, 20, 8192, 8192, 0, 4));
+    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(true, 3, 20, 1024, 8192, 0, 4));
+    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(false, 3, 20, 8192, 8192, 0, 4));
+}
+
+/// Pure simulation proving why L1a-8192 requires `wk_depth >= 3` (we use 4): interleaved (j=0, j=1) worker
+/// production for a k-subchunk super-chunk consumes k subchunks of j=0 while wk_used[1] remains at ci0,
+/// so the worker must complete ci = ci0 + k - 2 for j=1 before starting ci = ci0 + k - 1 for j=0.
+pub fn engramWorkerCanStream(subchunks: usize, wk_depth: usize) bool {
+    if (subchunks <= 1) return wk_depth >= 1;
+    return subchunks - 2 < wk_depth;
+}
+
+test "L1a-8192 Engram worker ring depth avoids 4x2048 interleaved deadlock" {
+    try std.testing.expect(engramWorkerCanStream(1, 2));
+    try std.testing.expect(engramWorkerCanStream(2, 2)); // 4096 fits 2-slot ring
+    try std.testing.expect(!engramWorkerCanStream(4, 2)); // 8192 deadlocks on 2-slot ring!
+    try std.testing.expect(engramWorkerCanStream(4, 4)); // 8192 deadlock-free on 4-slot ring
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

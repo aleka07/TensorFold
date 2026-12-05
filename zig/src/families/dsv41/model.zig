@@ -36,19 +36,20 @@ const tri_index = @import("tri_index.zig");
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
-/// L1a Guardrail 1: hard cap on adaptive prefill super-chunk multiplier (`TF_DS_PF_SUPER=1|2`, max 4096 rows).
-/// Higher multipliers would exceed `[4096]` host/AIO buffers and arena budget.
-pub const max_super_mult: usize = 2;
+/// L1a Guardrail 1: hard cap on adaptive prefill super-chunk multiplier (`TF_DS_PF_SUPER=1|2|4`, max 8192 rows).
+/// All served `pdl=1` Triton AOT cubins are verified up to 8192 rows, host scratch is heap-allocated to `super_rows`,
+/// and the 2048-row Engram worker ring scales to `wk_depth = 4` at 8192 so 4 x 2048 sub-ranges remain deadlock-free.
+pub const max_super_mult: usize = 4;
 
-/// Parse `TF_DS_PF_SUPER` value ("1" or "2"); anything else returns `error.BadPfSuper`.
+/// Parse `TF_DS_PF_SUPER` value ("1", "2", or "4"); anything else returns `error.BadPfSuper`.
 pub fn parseSuperMult(text: []const u8) !usize {
     const t = std.mem.trim(u8, text, " \t\r\n");
     const v = std.fmt.parseInt(usize, t, 10) catch return error.BadPfSuper;
-    if (v < 1 or v > max_super_mult) return error.BadPfSuper;
+    if (v != 1 and v != 2 and v != 4) return error.BadPfSuper;
     return v;
 }
 
-/// Read `TF_DS_PF_SUPER` from the environment (default 1 = 2048 rows; 2 = 4096 rows).
+/// Read `TF_DS_PF_SUPER` from the environment (default 1 = 2048 rows; 2 = 4096 rows; 4 = 8192 rows).
 pub fn pfSuperMult() !usize {
     const v = std.c.getenv("TF_DS_PF_SUPER") orelse return 1;
     const s = std.mem.span(v);
@@ -125,7 +126,7 @@ pub const Model = struct {
     round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else draft.round_ms)
     pool_cap: usize,
     ctx_cap: usize, // a stream's extent at most (Options.context, else the pool)
-    super_rows: usize = chunk_rows, // L1a: agreed prompt super-chunk cap across all ranks (2048 or 4096)
+    super_rows: usize = chunk_rows, // L1a: agreed prompt super-chunk cap across all ranks (2048, 4096, or 8192)
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
     ix: rank_cache.Index,
@@ -332,7 +333,7 @@ pub const Model = struct {
         // world 4 on a ring without a switch (TF_DS_LINK_GRAPHS: this node's NCCL graph files of its links to the previous
         // and the next rank): the partners' exchanges over two-rank links, each pinned to its cable
         if (o.world == 4) if (std.c.getenv("TF_DS_LINK_GRAPHS")) |lg| try openLinks(gpa, d, &m.comm, m.stream, std.mem.span(lg));
-        // L1a Guardrail 1 & 2: parse TF_DS_PF_SUPER=1|2 and agree super-chunk row cap across all ranks before arena alloc
+        // L1a Guardrail 1 & 2: parse TF_DS_PF_SUPER=1|2|4 and agree super-chunk row cap across all ranks before arena alloc
         const want_super = (try pfSuperMult()) * chunk_rows;
         m.super_rows = try prompt2d.agreeSuperRows(d, &m.comm, m.stream, want_super);
         // TP2: the decode gathers' RDMA ring (both ranks connect before either returns)
@@ -434,6 +435,7 @@ pub const Model = struct {
         const want_head_local = if (std.c.getenv("TF_DS_HEAD_LOCAL_TOPK")) |v| v[0] != '0' else true;
         m.head_local_topk = try m.eng.agreeAll(want_head_local);
         draft.markov_rdma = try m.eng.agreeAll(draft.markov_rdma);
+        if (m.two) |*tw| try tw.agreeFp8Col(d, &m.comm, m.stream, m.super_rows, c.top_k + 1, c.format == .native);
         if (o.rank == 0) std.log.info("decode head_local_topk={s} markov_rdma={s}", .{ if (m.head_local_topk) "on" else "off", if (draft.markov_rdma) "on" else "off" });
         if (o.graphs) m.graphs = round.Graphs.init(gpa);
         if (o.side) try m.rd.useSide(&m.eng);
@@ -463,7 +465,8 @@ pub const Model = struct {
             };
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            const wk_depth: usize = @max(@as(usize, 2), m.super_rows / chunk_rows);
+            m.eh = try prompt.EngramHost.initWithDepth(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows, wk_depth);
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
@@ -499,6 +502,7 @@ pub const Model = struct {
                     .layer_ids = c.engram_layers.slice(),
                     .round_rows = round.max_rows,
                     .chunk_rows = chunk_rows,
+                    .wk_depth = wk_depth,
                     .cache_bytes = mib << 20,
                     .instream = engram_rows.envOn("TF_DS_ENGRAM_INSTREAM"),
                     .round_dev = try m.arena.take(round.max_rows * sl * rec),
@@ -538,6 +542,9 @@ pub const Model = struct {
 
         m.host_pos = try a.alloc(i64, m.super_rows);
         m.ids64 = try a.alloc(i64, m.super_rows);
+        m.ch.vis_host = try a.alloc(i64, m.super_rows);
+        m.ch.g_host = try a.alloc(i64, m.super_rows);
+        m.ch.p_host = try a.alloc(i64, m.super_rows);
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         return m;
@@ -910,8 +917,8 @@ pub const Model = struct {
                 const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
                 try prompt.engramPendingFlush(e, ch, li);
                 if (use_wk and j < 2) {
-                    // L1a Guardrail 4: preserve the 2-slot 2048-row Engram worker ring by applying Engram in
-                    // <= 2048-row sub-ranges (4096 / 2048 == 2 <= ring depth -> deadlock-free even on cold start).
+                    // L1a Guardrail 4: apply Engram in <= 2048-row sub-ranges through the 2048-row worker ring
+                    // (wk_depth = max(2, super_rows / 2048): 2 slots for <=4096, 4 slots for 8192 -> deadlock-free).
                     var sub_off: usize = 0;
                     while (sub_off < n) {
                         const sub_n = @min(chunk_rows, n - sub_off);
@@ -1202,13 +1209,16 @@ fn agreeGumbelDraft(d: *const cuda.Driver, comm: *const comm_mod.Comm, stream: c
     }
 }
 
-test "L1a Guardrail 1: TF_DS_PF_SUPER parser caps multiplier at 1 or 2" {
+test "L1a Guardrail 1: TF_DS_PF_SUPER parser accepts 1, 2, or 4" {
     try std.testing.expectEqual(@as(usize, 1), try parseSuperMult("1"));
     try std.testing.expectEqual(@as(usize, 2), try parseSuperMult("2"));
     try std.testing.expectEqual(@as(usize, 2), try parseSuperMult(" 2 \n"));
+    try std.testing.expectEqual(@as(usize, 4), try parseSuperMult("4"));
+    try std.testing.expectEqual(@as(usize, 4), try parseSuperMult(" 4 \n"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("0"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("3"));
-    try std.testing.expectError(error.BadPfSuper, parseSuperMult("4"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("5"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("6"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("8"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("-1"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("abc"));

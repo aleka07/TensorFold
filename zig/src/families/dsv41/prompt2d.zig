@@ -188,7 +188,7 @@ pub const Two = struct {
     pad: u64, // this node's part at the wider pair's width (when the pairs' widths differ)
     part_bytes: usize, // the largest part a node sends
     u_full: u64, // bf16 [cap, uw0 + uw1]: the rank's wo_a output, pair 0's groups then pair 1's
-    xd_full: u64, // fp16 [cap * slots, gu0 + gu1]: the rank's expert intermediate, pair 0's blocks then pair 1's
+    xd_full: u64, // fp16 (EXL3) or bf16 (Format.native) [cap * slots, gu0 + gu1 + ir]: the rank's expert intermediate
     own: u64, // fp16 [round rows, uw[p]]: a round's half of wo_b's rotated input rows (wo_a's epilogue, round2d.woRot)
     rings: ?*const ring2d.Rings, // the RDMA rings (TF_DS_2D_INTO, TF_DS_2D_GROUPS), when the caller opened them
     // TF_DS_2D_GU=parity: the rest block's width (0: "first"), the rest launches' scratch for a decode window and for a
@@ -213,6 +213,12 @@ pub const Two = struct {
     // WP6(b) (docs/prefill-plan.md, indexer row-sharding): agreed at startup (agreeIdxShard), independent of qhc
     // and owner_gather -- the indexer's own scoring kernels, not the HC-mix/gather path those two touch.
     idx_shard: bool = false,
+    // L1b (TF_DS_PF_FP8_COL=1, agreed at startup after existing agreements): pre-exchange FP8+UE8M0 activation
+    // compression across the 2D TP4 column link for prefill wo_b and MoE down (Format.native MXFP4/FP8 only).
+    fp8_col: bool = false,
+    // L1b Guardrail (TF_DS_2D_COL_RDMA=0|1, default 1, agreed at startup): allow rs.col RDMA for prompt column
+    // exchanges (n >= 64) when packet fits ring_bytes; 0 forces 2-rank NCCL linkGather for clean transport A/B.
+    col_rdma: bool = true,
 
     /// The widths from the split (both pairs'), and the buffers for chunks of up to `cap` rows (and rounds) from `a`.
     pub fn init(c: *const Config, w: *const weights.Weights, a: *prompt.Arena, s: plan.Split, cap: usize) !Two {
@@ -223,6 +229,11 @@ pub const Two = struct {
         const x1 = s1.expertParts(c.*);
         var t: Two = undefined;
         t.pair_sum = false; // agreePairSum sets it on a model start; other callers keep the four-quarter gather
+        t.qhc = false;
+        t.owner_gather = false;
+        t.idx_shard = false;
+        t.fp8_col = false;
+        t.col_rdma = true;
         t.r = s.rank;
         t.p = pp;
         t.heads = s.headSpan(c.*)[1];
@@ -293,16 +304,42 @@ pub const Two = struct {
     /// The column partner's pack (a parity split's main rows, then its rest rows: `bytes` each way) into t.peer: over
     /// the column ring when the caller opened the rings and it fits, else NCCL send / recv with the partner.
     pub fn packExchange(t: *const Two, e: *const prompt.Engine, mine: u64, rows: usize, width: usize) !void {
-        if (t.rings) |rs| {
+        const allow_rdma = rows < 64 * e.slots() or t.col_rdma;
+        if (allow_rdma) if (t.rings) |rs| {
             var dsts: [2]rdma_mod.Ring.Dst = .{ .{}, .{} };
             dsts[1 - t.p] = .{ .ptr = t.peer, .row4 = @intCast(width * 2 / 16), .stride4 = width * 2 / 16 };
             if (rs.col.gatherInto(e.s, mine, @intCast(rows), @intCast(width * 2 / 16), &dsts)) |_| return else |err| switch (err) {
                 error.TooLarge => {},
                 else => return err,
             }
-        }
+        };
         const g: u32 = @intCast(t.r + 2 * t.p);
         try t.exchange(e, mine, rows * width, t.peer, rows * width, .f16, 2, t.nccl[g ^ 2]);
+    }
+
+    /// L1b: exchange an equal-sized 16B-aligned packed FP8 message (`send_pkt`, `pkt_bytes`) with the column partner
+    /// (node `g ^ 2`) and return the device pointer to the partner's received packet inside `t.parts` (zero extra D2D
+    /// copy). Uses `rs.col` RDMA when `allow_rdma` and `pkt_bytes <= ring_bytes`, else 2-rank NCCL `linkGather`, else
+    /// world-4 NCCL `allGather`.
+    pub fn exchangeColPacket(t: *const Two, e: *const prompt.Engine, send_pkt: u64, pkt_bytes: usize, allow_rdma: bool) !u64 {
+        if (pkt_bytes == 0 or pkt_bytes % 16 != 0) return error.NotFloat4;
+        if (allow_rdma) if (t.rings) |rs| {
+            var dsts: [2]rdma_mod.Ring.Dst = .{ .{}, .{} };
+            dsts[1 - t.p] = .{ .ptr = t.parts, .row4 = @intCast(pkt_bytes / 16), .stride4 = pkt_bytes / 16 };
+            if (rs.col.gatherInto(e.s, send_pkt, 1, @intCast(pkt_bytes / 16), &dsts)) |_| return t.parts else |err| switch (err) {
+                error.TooLarge => {},
+                else => return err,
+            }
+        };
+        const g: u32 = @intCast(t.r + 2 * t.p);
+        if (e.comm.linkTo(t.nccl[g ^ 2])) |l| {
+            if (2 * pkt_bytes > 4 * t.part_bytes or pkt_bytes > t.part_bytes) return error.PartTooBig;
+            try e.comm.linkGather(l.comm, send_pkt, t.parts, pkt_bytes, .u8, e.s);
+            return t.parts + (1 - l.me) * pkt_bytes;
+        }
+        if (pkt_bytes > t.part_bytes) return error.PartTooBig;
+        try e.comm.allGather(send_pkt, t.parts, pkt_bytes, .u8, e.s);
+        return t.parts + t.nccl[g ^ 2] * pkt_bytes;
     }
 
     /// moe_2d's parity experts after the main gate / up and the rest's: the packs exchanged with the column partner,
@@ -429,23 +466,24 @@ pub const Two = struct {
         if (on == w and !t.pair_sum) std.log.info("TF_DS_PAIR_SUM=1: {d} of {d} ranks have both partners as ring neighbours; every rank keeps the four-quarter gather", .{ linked, w });
         if (t.pair_sum) {
             std.log.info("TF_DS_PAIR_SUM=1: prompt gathers of 64+ rows as pair sums on all {d} ranks", .{w});
-            // Warm two-rank ring links at both 2048-row and super-chunk message sizes (L1a Guardrail 3) so NCCL
-            // connects channels for every prompt collective size before the first live request.
+            // Warm two-rank ring links at every 2048-aligned prompt chunk size up to super_rows (2048..8192)
+            // so NCCL connects channels for every prompt collective size before the first live request.
             const wmax = @max(t.ow[0], t.ow[1]);
             try d.check(d.api.cuMemsetD8Async(t.pad, 0, t.part_bytes, stream.handle), "cuMemsetD8Async");
-            const warm_sizes = [_]usize{ @min(cap, 2048), cap };
             const link_ord: [2]usize = if (comm.rank % 2 == 0) .{ 1, 0 } else .{ 0, 1 };
-            for (warm_sizes, 0..) |nw, si| {
-                if (si > 0 and nw == warm_sizes[0]) continue;
-                if (nw == 0 or nw * wmax * 4 > t.part_bytes) continue;
-                for (link_ord) |which| if (comm.links[which]) |l| {
-                    try comm.linkSum(l, t.pad, nw * wmax, stream);
-                    try comm.linkGather(l, t.pad, t.parts, nw * wmax, .f32, stream);
-                    if (w != 0 and nw % w == 0) {
-                        try comm.linkGather(l, t.pad, t.parts, (nw / w) * wmax, .f32, stream);
-                    }
-                    try stream.synchronize();
-                };
+            var nw: usize = @min(cap, 2048);
+            while (nw > 0 and nw <= cap) : (nw += 2048) {
+                if (nw * wmax * 4 <= t.part_bytes) {
+                    for (link_ord) |which| if (comm.links[which]) |l| {
+                        try comm.linkSum(l, t.pad, nw * wmax, stream);
+                        try comm.linkGather(l, t.pad, t.parts, nw * wmax, .f32, stream);
+                        if (w != 0 and nw % w == 0) {
+                            try comm.linkGather(l, t.pad, t.parts, (nw / w) * wmax, .f32, stream);
+                        }
+                        try stream.synchronize();
+                    };
+                }
+                if (nw == cap) break;
             }
         }
     }
@@ -551,21 +589,22 @@ pub const Two = struct {
             // (L1a Guardrail 3: q * D bf16 for per-layer x-gather and, when it fits t.pad/t.parts, q * 4 * D bf16
             // for qhcResyncBoundary).
             if (w != 0 and cap % w == 0) {
-                const warm_sizes = [_]usize{ @min(cap, 2048), cap };
                 const q_max = cap / w;
                 var wsend = try cuda.DeviceBuffer.alloc(d, q_max * d2 * 2);
                 defer wsend.free();
                 var wrecv = try cuda.DeviceBuffer.alloc(d, w * q_max * d2 * 2);
                 defer wrecv.free();
-                for (warm_sizes, 0..) |nw, si| {
-                    if (si > 0 and nw == warm_sizes[0]) continue;
-                    if (nw == 0 or nw % w != 0) continue;
-                    const q = nw / w;
-                    try comm.allGather(wsend.ptr, wrecv.ptr, q * d2, .bf16, stream);
-                    if (q * 4 * d2 * 2 <= t.part_bytes) {
-                        try comm.allGather(t.pad, t.parts, q * 4 * d2, .bf16, stream);
+                var nw: usize = @min(cap, 2048);
+                while (nw > 0 and nw <= cap) : (nw += 2048) {
+                    if (nw % w == 0) {
+                        const q = nw / w;
+                        try comm.allGather(wsend.ptr, wrecv.ptr, q * d2, .bf16, stream);
+                        if (q * 4 * d2 * 2 <= t.part_bytes) {
+                            try comm.allGather(t.pad, t.parts, q * 4 * d2, .bf16, stream);
+                        }
+                        try stream.synchronize();
                     }
-                    try stream.synchronize();
+                    if (nw == cap) break;
                 }
             }
         }
@@ -625,10 +664,67 @@ pub const Two = struct {
         if (t.idx_shard) std.log.info("TF_DS_IDX_SHARD=1: the indexer's scoring and top-k, for layers before the candidate source on a full chunk, run only each rank's owned quarter, all-gathering the picks", .{});
     }
 
+    /// L1b (TF_DS_PF_FP8_COL=1, TF_DS_2D_COL_RDMA=0|1): agreed across all ranks at startup AFTER all existing
+    /// agreements. Refuses to start on any rank disagreement; when enabled on Format.native, warms 2-rank NCCL links
+    /// at the exact FP8 packet sizes for every 2048-aligned chunk size up to `cap`.
+    pub fn agreeFp8Col(t: *Two, d: *const cuda.Driver, comm: *const Comm, stream: cuda.Stream, cap: usize, slots: usize, is_native: bool) !void {
+        const want_fp8 = try pfFp8ColEnv();
+        const want_rdma = try colRdmaEnv();
+        const w = comm.world;
+        const mine: u32 = @as(u32, @intFromBool(want_fp8)) | (@as(u32, @intFromBool(want_rdma)) << 1);
+        var dev = try cuda.DeviceBuffer.alloc(d, (1 + w) * 4);
+        defer dev.free();
+        try dev.upload(0, std.mem.asBytes(&mine));
+        try comm.allGather(dev.ptr, dev.ptr + 4, 1, .u32, stream);
+        try stream.synchronize();
+        var all: [8]u32 = undefined;
+        if (w > all.len) return error.WorldTooLarge;
+        try dev.download(4, std.mem.sliceAsBytes(all[0..w]));
+        var fp8_on: usize = 0;
+        var rdma_on: usize = 0;
+        for (all[0..w]) |x| {
+            fp8_on += x & 1;
+            rdma_on += (x >> 1) & 1;
+        }
+        if (fp8_on != 0 and fp8_on != w) {
+            std.log.err("TF_DS_PF_FP8_COL: set on {d} of {d} ranks (this one: {d}); start every rank with the same value", .{ fp8_on, w, @intFromBool(want_fp8) });
+            return error.PfFp8ColMismatch;
+        }
+        if (rdma_on != 0 and rdma_on != w) {
+            std.log.err("TF_DS_2D_COL_RDMA: set on {d} of {d} ranks (this one: {d}); start every rank with the same value", .{ rdma_on, w, @intFromBool(want_rdma) });
+            return error.ColRdmaMismatch;
+        }
+        const aligned32 = t.uw[0] % 32 == 0 and t.uw[1] % 32 == 0 and t.gu[0] % 32 == 0 and t.gu[1] % 32 == 0 and t.ir % 32 == 0;
+        t.fp8_col = fp8_on == w and is_native and aligned32;
+        t.col_rdma = rdma_on == w;
+        if (fp8_on == w and !t.fp8_col) {
+            std.log.info("TF_DS_PF_FP8_COL=1: requires Format.native and 32-column aligned widths (native={}, aligned32={}); keeping BF16 column exchange", .{ is_native, aligned32 });
+        }
+        if (t.fp8_col) {
+            std.log.info("TF_DS_PF_FP8_COL=1: exact FP8+UE8M0 pre-exchange across column link on all {d} ranks (col_rdma={s})", .{ w, if (t.col_rdma) "on" else "off" });
+            // Warm two-rank ring links at exact FP8 column packet sizes (wo_b + MoE) for 2048..cap.
+            try d.check(d.api.cuMemsetD8Async(t.pad, 0, t.part_bytes, stream.handle), "cuMemsetD8Async");
+            const link_ord: [2]usize = if (comm.rank % 2 == 0) .{ 1, 0 } else .{ 0, 1 };
+            const uw_max = @max(t.uw[0], t.uw[1]);
+            const gu_max = @max(t.gu[0], t.gu[1]);
+            var nw: usize = @min(cap, 2048);
+            while (nw > 0 and nw <= cap) : (nw += 2048) {
+                const wo_bytes = mx.fp8CatPacketBytes(nw, uw_max);
+                const moe_bytes = if (t.ir != 0) mx.fp8ParityPacketBytes(nw * slots, t.gu[t.p], t.ir) else mx.fp8CatPacketBytes(nw * slots, gu_max);
+                for (link_ord) |which| if (comm.links[which]) |l| {
+                    if (wo_bytes <= t.part_bytes) try comm.linkGather(l, t.pad, t.parts, wo_bytes, .u8, stream);
+                    if (moe_bytes <= t.part_bytes) try comm.linkGather(l, t.pad, t.parts, moe_bytes, .u8, stream);
+                    try stream.synchronize();
+                };
+                if (nw == cap) break;
+            }
+        }
+    }
+
     /// cat_rank (Comm2D.cat_rank): `src` [n, w[p]] -> `dst` [n, w0 + w1]: this node's TP2 rank's whole width, pair 0's
     /// part then pair 1's (from its column partner, the same rank of the other pair).
     pub fn catRank(t: *const Two, e: *const prompt.Engine, src: u64, dst: u64, n: usize, w: [2]usize, esize: usize) !void {
-        if (t.rings) |rs| if (try ringed(rs.catRank(e.s, src, dst, n, w, esize))) return;
+        if (t.rings) |rs| if ((n < 64 or t.col_rdma) and try ringed(rs.catRank(e.s, src, dst, n, w, esize))) return;
         // a prompt chunk's (64 rows or more; decode windows as before): the column partner's part alone, over the
         // two-rank link to it when the communicator has one (a quarter of the four-rank all-gather's bytes; the same
         // bytes land in dst)
@@ -671,6 +767,20 @@ pub const Two = struct {
     /// wo_2d after wo_a: the rank's four groups (this node's two in ch.u [n, uw[p]], the partner's two), then wo_b
     /// for this pair's output columns: ch.pa [n, ow[p]] fp32, the matching columns of TP2's partial.
     pub fn woB(t: *const Two, e: *const prompt.Engine, ch: *prompt.Chunk, lay: weights.Layer) !void {
+        if (t.fp8_col and ch.n > 0 and lay.wo_b.fmt == .fp8) if (e.mx) |k| {
+            const total_k = t.uw[0] + t.uw[1];
+            const wm = @max(t.uw[0], t.uw[1]);
+            const pkt_bytes = mx.fp8CatPacketBytes(ch.n, wm);
+            if (ch.n > ch.mxs.rows or total_k > ch.mxs.max_k or lay.wo_b.k != total_k) return error.ScratchTooSmall;
+            if (pkt_bytes > t.part_bytes) return error.PartTooBig;
+            try mx.fp8PackBf16(k, e.s, ch.u, t.uw[t.p], ch.n, t.uw[t.p], t.pad, pkt_bytes);
+            const peer_pkt = try t.exchangeColPacket(e, t.pad, pkt_bytes, ch.n < 64 or t.col_rdma);
+            const pkt0 = if (t.p == 0) t.pad else peer_pkt;
+            const pkt1 = if (t.p == 1) t.pad else peer_pkt;
+            try mx.fp8UnpackCat(k, e.s, pkt0, pkt1, ch.mxs.q, total_k, ch.mxs.s, total_k / 32, ch.n, t.uw[0], t.uw[1]);
+            try mx.gemm(k, e.s, lay.wo_b, ch.mxs.q, total_k, ch.mxs.s, total_k / 32, ch.n, ch.pa, lay.wo_b.n, .f32, false, ch.mxs.z);
+            return;
+        };
         try t.catRank(e, ch.u, t.u_full, ch.n, t.uw, 2);
         try prompt.mm(e, ch, lay.wo_b, t.u_full, t.uw[0] + t.uw[1], ch.pa, .fp32, lay.wo_b.n);
     }
@@ -702,6 +812,32 @@ pub const Two = struct {
         const k = e.mx.?;
         try mx.gateUpCached(k, e.s, e.d, ex, &ch.mxe, x, ldx, pick, wts, rows, e.c.swiglu_limit, xd, ex.width, split_k);
         if (!split_k) if (prompt.ptimer) |pt| pt.mark(e.s, .m_gu) catch {};
+        if (!split_k and t.fp8_col and rows > 0 and ex.native != null and !ex.native.?.nv) {
+            const p = rows * ch.mxe.slots;
+            if (t.ir != 0) {
+                const rest = ex.rest orelse return error.NoRest;
+                const ig = t.gu[t.p];
+                const pkt_bytes = mx.fp8ParityPacketBytes(p, ig, t.ir);
+                if (pkt_bytes > t.part_bytes) return error.PartTooBig;
+                try mx.fp8PackParity(k, e.s, xd, pick, rest.owner, t.p, ex.count, p, ig, t.ir, t.pad, pkt_bytes);
+                const peer_pkt = try t.exchangeColPacket(e, t.pad, pkt_bytes, rows < 64 or t.col_rdma);
+                const pkt0 = if (t.p == 0) t.pad else peer_pkt;
+                const pkt1 = if (t.p == 1) t.pad else peer_pkt;
+                try mx.fp8UnpackParity(k, e.s, pkt0, pkt1, pick, rest.owner, ex.count, ch.mxe.hq, ex.down_k, ch.mxe.hs, ex.down_k / 32, p, ig, t.ir);
+            } else {
+                const wm = @max(t.gu[0], t.gu[1]);
+                const pkt_bytes = mx.fp8CatPacketBytes(p, wm);
+                if (pkt_bytes > t.part_bytes) return error.PartTooBig;
+                try mx.fp8PackBf16(k, e.s, xd, t.gu[t.p], p, t.gu[t.p], t.pad, pkt_bytes);
+                const peer_pkt = try t.exchangeColPacket(e, t.pad, pkt_bytes, rows < 64 or t.col_rdma);
+                const pkt0 = if (t.p == 0) t.pad else peer_pkt;
+                const pkt1 = if (t.p == 1) t.pad else peer_pkt;
+                try mx.fp8UnpackCat(k, e.s, pkt0, pkt1, ch.mxe.hq, ex.down_k, ch.mxe.hs, ex.down_k / 32, p, t.gu[0], t.gu[1]);
+            }
+            if (prompt.ptimer) |pt| pt.mark(e.s, .m_x) catch {};
+            try mx.downQuantizedCached(k, e.s, ex, &ch.mxe, pick, rows, out, t.dw[t.p], false, false);
+            return;
+        }
         if (t.ir != 0) try t.assembleParity(e, ex, xd, pick, rows * ch.mxe.slots) else try t.catRank(e, xd, t.xd_full, rows * ch.mxe.slots, t.gu, 2);
         if (!split_k) if (prompt.ptimer) |pt| pt.mark(e.s, .m_x) catch {};
         try mx.downCached(k, e.s, ex, &ch.mxe, t.xd_full, ex.down_k, pick, rows, out, t.dw[t.p], false, split_k);
@@ -734,8 +870,32 @@ pub const Two = struct {
     }
 };
 
+/// Strict 0/1 boolean flag parser for startup-agreed switches (`TF_DS_PF_FP8_COL`, `TF_DS_2D_COL_RDMA`).
+pub fn parseBoolFlag(text: []const u8) !bool {
+    const s = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadBoolFlag;
+}
+
+/// Read `TF_DS_PF_FP8_COL` (default false; "1" enables exact FP8 column pre-exchange on Format.native).
+pub fn pfFp8ColEnv() !bool {
+    const v = std.c.getenv("TF_DS_PF_FP8_COL") orelse return false;
+    const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+    if (s.len == 0) return false;
+    return parseBoolFlag(s) catch return error.BadPfFp8Col;
+}
+
+/// Read `TF_DS_2D_COL_RDMA` (default true; "0" forces NCCL linkGather on prompt column exchanges n >= 64).
+pub fn colRdmaEnv() !bool {
+    const v = std.c.getenv("TF_DS_2D_COL_RDMA") orelse return true;
+    const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+    if (s.len == 0) return true;
+    return parseBoolFlag(s) catch return error.BadColRdma;
+}
+
 /// TF_DS_PF_SUPER agreement at startup across every rank (L1a Guardrail 2): refuses to start if any rank disagrees
-/// on super-chunk capacity (`2048` or `4096`), preventing arena size or collective mismatches between rank 0 and followers.
+/// on super-chunk capacity (`2048`, `4096`, or `8192`), preventing arena size or collective mismatches.
 pub fn agreeSuperRows(d: *const cuda.Driver, comm: *const Comm, stream: cuda.Stream, want_rows: usize) !usize {
     const w = comm.world;
     if (w <= 1) return want_rows;
@@ -765,4 +925,14 @@ test "a node's split: TP over two, the 2D split over four" {
     try std.testing.expectEqual(plan.Split{ .rank = 0, .world = 2, .pair = 1 }, try split(2, 4));
     try std.testing.expectEqual(plan.Split{ .rank = 1, .world = 2, .pair = 1 }, try split(3, 4));
     try std.testing.expectError(error.UnsupportedWorld, split(0, 3));
+}
+
+test "L1b startup flag parser strictly accepts 0 or 1" {
+    try std.testing.expectEqual(false, try parseBoolFlag("0"));
+    try std.testing.expectEqual(true, try parseBoolFlag("1"));
+    try std.testing.expectEqual(true, try parseBoolFlag(" 1 \n"));
+    try std.testing.expectEqual(false, try parseBoolFlag(" 0\r\n"));
+    try std.testing.expectError(error.BadBoolFlag, parseBoolFlag("2"));
+    try std.testing.expectError(error.BadBoolFlag, parseBoolFlag("true"));
+    try std.testing.expectError(error.BadBoolFlag, parseBoolFlag(""));
 }

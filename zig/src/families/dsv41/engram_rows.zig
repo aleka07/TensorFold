@@ -62,6 +62,7 @@ pub const Options = struct {
     layer_ids: []const u16, // the Engram layers in order
     round_rows: usize, // a round's rows at most
     chunk_rows: usize, // a prompt chunk's
+    wk_depth: usize = 2, // L1a: worker ring depth (2 for <=4096 super-chunks, 4 for 8192)
     cache_bytes: usize, // the row cache over the layers (0: none)
     instream: bool, // a round's landing as a host step on the stream (needs the round's AIO ring)
     round_dev: u64, // device records of a round (round_rows * slots * record bytes)
@@ -69,6 +70,7 @@ pub const Options = struct {
 };
 
 pub const Rows = struct {
+    pub const max_wk_depth: usize = 4;
     gpa: std.mem.Allocator,
     owned: bool,
     node: u32,
@@ -86,7 +88,8 @@ pub const Rows = struct {
     round: [2]Stage, // a round's records by Engram layer slot (pinned)
     chunk: Stage, // a prompt chunk's, read on the pass's thread
     ahead: [2]Stage, // a prompt chunk's read ahead, by Engram layer slot
-    wk: [2][2]Stage, // a fill's worker's records, by chunk parity and Engram layer slot (prompt.engramWorker)
+    wk_depth: usize,
+    wk: [max_wk_depth][2]Stage, // a fill's worker's records, by chunk slot (ci % wk_depth) and Engram layer slot (prompt.engramWorker)
     round_dev: u64,
     chunk_dev: u64,
     pool: *engram_io.Pool,
@@ -124,10 +127,11 @@ pub const Rows = struct {
         errdefer ahead0.deinit(gpa);
         var ahead1 = try Stage.init(gpa, null, 1, o.chunk_rows * sl, rec);
         errdefer ahead1.deinit(gpa);
-        var wk: [2][2]Stage = undefined;
+        const wk_depth = std.math.clamp(o.wk_depth, 2, max_wk_depth);
+        var wk: [max_wk_depth][2]Stage = undefined;
         var made: usize = 0;
         errdefer for (0..made) |i| wk[i / 2][i % 2].deinit(gpa);
-        for (0..4) |i| {
+        for (0 .. wk_depth * 2) |i| {
             wk[i / 2][i % 2] = try Stage.init(gpa, null, i % 2, o.chunk_rows * sl, rec);
             made += 1;
         }
@@ -157,6 +161,7 @@ pub const Rows = struct {
             .round = .{ round0, round1 },
             .chunk = chunk,
             .ahead = .{ ahead0, ahead1 },
+            .wk_depth = wk_depth,
             .wk = wk,
             .round_dev = o.round_dev,
             .chunk_dev = o.chunk_dev,
@@ -174,7 +179,7 @@ pub const Rows = struct {
         for (&r.round) |*st| st.deinit(gpa);
         r.chunk.deinit(gpa);
         for (&r.ahead) |*st| st.deinit(gpa);
-        for (&r.wk) |*row| {
+        for (r.wk[0..r.wk_depth]) |*row| {
             for (row) |*st| st.deinit(gpa);
         }
         for (&r.caches) |*c| {

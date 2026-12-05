@@ -211,6 +211,10 @@ comptime {
 pub const Kernels = struct {
     module: cuda.Module,
     act_quant: cuda.Function,
+    fp8_pack_bf16: cuda.Function,
+    fp8_unpack_cat: cuda.Function,
+    fp8_pack_parity: cuda.Function,
+    fp8_unpack_parity: cuda.Function,
     gemm: [4]cuda.Function, // row tiles of 1, 2, 4, 8 m16 tiles
     reduce: cuda.Function,
     count: cuda.Function,
@@ -313,6 +317,10 @@ pub const Kernels = struct {
             .counters = counters,
             .module = m,
             .act_quant = try m.function("tf_dsn_act_quant_kernel"),
+            .fp8_pack_bf16 = try m.function("tf_dsn_fp8_pack_bf16_kernel"),
+            .fp8_unpack_cat = try m.function("tf_dsn_fp8_unpack_cat_kernel"),
+            .fp8_pack_parity = try m.function("tf_dsn_fp8_pack_parity_kernel"),
+            .fp8_unpack_parity = try m.function("tf_dsn_fp8_unpack_parity_kernel"),
             .gemm = .{ try m.function("tf_dsn_mx_gemm1_kernel"), try m.function("tf_dsn_mx_gemm2_kernel"), try m.function("tf_dsn_mx_gemm4_kernel"), try m.function("tf_dsn_mx_gemm8_kernel") },
             .reduce = try m.function("tf_dsn_reduce_kernel"),
             .count = try m.function("tf_dsn_group_count_kernel"),
@@ -634,6 +642,90 @@ pub fn quant(k: *const Kernels, s: cuda.Stream, x: u64, x_dtype: DType, ldx: usi
     a.add(@as(u64, 0));
     a.add(@as(i64, 0));
     try launch(k.act_quant, s, .{ cdiv(m * (kdim / 32) * 32, 256), 1, 1 }, 256, &a);
+}
+
+/// L1b: 16B-aligned wire byte size for a planar FP8 packet of `rows` rows of width `w` (multiple of 32):
+/// `rows * w` E4M3 codes followed by `rows * (w / 32)` UE8M0 exponent bytes, padded to a multiple of 16 bytes.
+pub fn fp8CatPacketBytes(rows: usize, w: usize) usize {
+    return std.mem.alignForward(usize, rows * w + rows * (w / 32), 16);
+}
+
+/// L1b: 16B-aligned wire byte size for a MoE parity planar FP8 packet of `p` entries (main `ig`, rest `ir`,
+/// both multiples of 32): `p * (ig + ir + ig/32 + ir/32)` bytes, padded to a multiple of 16 bytes.
+pub fn fp8ParityPacketBytes(p: usize, ig: usize, ir: usize) usize {
+    return std.mem.alignForward(usize, p * (ig + ir + ig / 32 + ir / 32), 16);
+}
+
+/// L1b: quantize bf16 x [m, kdim] (kdim % 32 == 0) into planar FP8 packet `[q | e | zero pad]` for column exchange.
+pub fn fp8PackBf16(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, kdim: usize, pkt: u64, pkt_bytes: usize) !void {
+    if (m == 0) return;
+    if (kdim == 0 or kdim % 32 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(@as(i64, @intCast(ldx)));
+    a.add(@as(c_int, @intCast(m)));
+    a.add(@as(c_int, @intCast(kdim)));
+    a.add(pkt);
+    a.add(@as(i64, @intCast(pkt_bytes)));
+    try launch(k.fp8_pack_bf16, s, .{ cdiv(m * kdim, 256), 1, 1 }, 256, &a);
+}
+
+/// L1b: unpack pair 0 [m, w0] and pair 1 [m, w1] planar FP8 packets into consumer `q_out [m, w0+w1]` and
+/// float scale `s_out [m, (w0+w1)/32]` via exact `ue8m0(e)` reconstruction.
+pub fn fp8UnpackCat(k: *const Kernels, s: cuda.Stream, pkt0: u64, pkt1: u64, q_out: u64, ldq: usize, s_out: u64, lds: usize, m: usize, w0: usize, w1: usize) !void {
+    if (m == 0) return;
+    if (w0 == 0 or w1 == 0 or w0 % 32 != 0 or w1 % 32 != 0 or ldq % 16 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(pkt0);
+    a.add(pkt1);
+    a.add(q_out);
+    a.add(@as(i64, @intCast(ldq)));
+    a.add(s_out);
+    a.add(@as(i64, @intCast(lds)));
+    a.add(@as(c_int, @intCast(m)));
+    a.add(@as(c_int, @intCast(w0)));
+    a.add(@as(c_int, @intCast(w1)));
+    try launch(k.fp8_unpack_cat, s, .{ m, 1, 1 }, 256, &a);
+}
+
+/// L1b: quantize MoE parity bf16 intermediate `xd` (main `[p, ig]`, rest `[p, ir]`) into 4-plane FP8 packet,
+/// deterministically zero-filling non-owner rest entries (`owner[pick[row]] != my_pair`).
+pub fn fp8PackParity(k: *const Kernels, s: cuda.Stream, xd: u64, pick: u64, owner: u64, my_pair: usize, e_count: usize, p: usize, ig: usize, ir: usize, pkt: u64, pkt_bytes: usize) !void {
+    if (p == 0) return;
+    if (ig == 0 or ir == 0 or ig % 32 != 0 or ir % 32 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(xd);
+    a.add(pick);
+    a.add(owner);
+    a.add(@as(c_int, @intCast(my_pair)));
+    a.add(@as(c_int, @intCast(e_count)));
+    a.add(@as(c_int, @intCast(p)));
+    a.add(@as(c_int, @intCast(ig)));
+    a.add(@as(c_int, @intCast(ir)));
+    a.add(pkt);
+    a.add(@as(i64, @intCast(pkt_bytes)));
+    try launch(k.fp8_pack_parity, s, .{ cdiv(p * (ig + ir), 256), 1, 1 }, 256, &a);
+}
+
+/// L1b: unpack + assemble pair 0 and pair 1 MoE parity planar FP8 packets into `q_out [p, 2*ig+ir]` and
+/// float scales `s_out [p, (2*ig+ir)/32]` directly for `downQuantizedCached`.
+pub fn fp8UnpackParity(k: *const Kernels, s: cuda.Stream, pkt0: u64, pkt1: u64, pick: u64, owner: u64, e_count: usize, q_out: u64, ldq: usize, s_out: u64, lds: usize, p: usize, ig: usize, ir: usize) !void {
+    if (p == 0) return;
+    if (ig == 0 or ir == 0 or ig % 32 != 0 or ir % 32 != 0 or ldq % 16 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(pkt0);
+    a.add(pkt1);
+    a.add(pick);
+    a.add(owner);
+    a.add(@as(c_int, @intCast(e_count)));
+    a.add(q_out);
+    a.add(@as(i64, @intCast(ldq)));
+    a.add(s_out);
+    a.add(@as(i64, @intCast(lds)));
+    a.add(@as(c_int, @intCast(p)));
+    a.add(@as(c_int, @intCast(ig)));
+    a.add(@as(c_int, @intCast(ir)));
+    try launch(k.fp8_unpack_parity, s, .{ p, 1, 1 }, 128, &a);
 }
 
 /// quant for a decode launch (the same codes and scales): with dec_on tf_dsn_dec_quant, an ordinary launch (every
@@ -1282,20 +1374,28 @@ fn tileList(k: *const Kernels, s: cuda.Stream, sc: ExpertScratch) !void {
 /// id order into out [r, down_n] fp32 (row stride ldo; accumulate: added to it).
 /// split: a decode launch, the GEMV kernel (as gateUp).
 pub fn down(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
-    return downImpl(k, s, ex, null, sc, h, ldh, pick, r, out, ldo, accumulate, split);
+    return downImpl(k, s, ex, null, sc, h, ldh, pick, r, out, ldo, accumulate, split, false);
 }
 
 /// down reusing gateUpCached's tile list when it was built for the same grouping generation (L1c).
 pub fn downCached(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: *ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
-    return downImpl(k, s, ex, sc, sc.*, h, ldh, pick, r, out, ldo, accumulate, split);
+    return downImpl(k, s, ex, sc, sc.*, h, ldh, pick, r, out, ldo, accumulate, split, false);
 }
 
-fn downImpl(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc_mut: ?*ExpertScratch, sc: ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
+/// L1b: down consuming pre-quantized `(sc.hq, sc.hs)` directly (skipping redundant post-exchange `act_quant`),
+/// reusing gateUpCached's tile list. Only valid for MXFP4/FP8 experts (`!nx.nv`).
+pub fn downQuantizedCached(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: *ExpertScratch, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
+    return downImpl(k, s, ex, sc, sc.*, 0, ex.down_k, pick, r, out, ldo, accumulate, split, true);
+}
+
+fn downImpl(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc_mut: ?*ExpertScratch, sc: ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool, prequant: bool) !void {
     const nx = ex.native orelse return error.NotNativeExperts;
     const i: usize = ex.down_k;
     const n: usize = ex.down_n;
     const p = r * sc.slots;
-    if (nx.nv) {
+    if (prequant) {
+        if (nx.nv) return error.UnsupportedShape;
+    } else if (nx.nv) {
         if (sc.hnq == 0 or i % 128 != 0 or n % 16 != 0 or (split and !k.dec_on) or (!split and !pfExperts(k, sc, i, n, 0))) return error.NvfpNeedsTileKernels;
         // the shared expert's entries (every row's last slot) in FP8, in their entry rows; the routed ones' own codes last
         const last = sc.slots - 1;
@@ -1410,4 +1510,19 @@ test "splits depend on the shape alone and fill the GPU" {
     try std.testing.expectEqual(@as(usize, 16), splits(5120, 640)); // a 2D node's expert gate / up pack
     try std.testing.expectEqual(@as(usize, 16), bfSplits(5120, 384)); // the router
     try std.testing.expectEqual(@as(usize, 16), bfSplits(4096, 1024)); // a wo_a group
+}
+
+test "L1b FP8 column packet sizes and 16-byte alignment" {
+    // wo_a -> wo_b (uw = 2048): 8.39 MB BF16 -> 4.33 MB FP8+UE8M0 (fits inside 4.46 MB RDMA slot at n=2048!)
+    try std.testing.expectEqual(@as(usize, 4_325_376), fp8CatPacketBytes(2048, 2048));
+    try std.testing.expectEqual(@as(usize, 8_650_752), fp8CatPacketBytes(4096, 2048));
+    try std.testing.expectEqual(@as(usize, 17_301_504), fp8CatPacketBytes(8192, 2048));
+    try std.testing.expectEqual(@as(usize, 2_112), fp8CatPacketBytes(1, 2048));
+    // MoE parity (ig=512, ir=128, slots=7): 18.35 MB BF16 -> 9.46 MB FP8+UE8M0
+    try std.testing.expectEqual(@as(usize, 9_461_760), fp8ParityPacketBytes(2048 * 7, 512, 128));
+    try std.testing.expectEqual(@as(usize, 18_923_520), fp8ParityPacketBytes(4096 * 7, 512, 128));
+    try std.testing.expectEqual(@as(usize, 37_847_040), fp8ParityPacketBytes(8192 * 7, 512, 128));
+    // Tail P=7 (not a multiple of 4): 7 * 660 = 4620 -> rounded up to 4624 (16B aligned)
+    try std.testing.expectEqual(@as(usize, 4_624), fp8ParityPacketBytes(7, 512, 128));
+    try std.testing.expectEqual(@as(usize, 0), fp8ParityPacketBytes(7, 512, 128) % 16);
 }

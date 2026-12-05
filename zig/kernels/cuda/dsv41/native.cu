@@ -156,6 +156,151 @@ extern "C" __global__ void tf_dsn_act_quant_kernel(const void* __restrict__ x, i
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// L1b (TF_DS_PF_FP8_COL): exact pre-exchange FP8 activation compression across the 2D TP4 column link.
+// Quantizes each producer's already-rounded bf16 32-element groups with the exact same bit construction as
+// tf_dsn_act_quant_kernel (amax floor 1e-4, round_scale, to_e4m3), storing contiguous E4M3 codes followed by
+// 1-byte UE8M0 exponents (`__float_as_uint(sc) >> 23`, lossless for every bf16 bit pattern since fmaxf(amax, 1e-4f)
+// is always in [1e-4, +inf] and round_scale produces an exact power-of-two fp32 with zero sign/mantissa bits).
+
+// Pack contiguous bf16 x [M, K] (K % 32 == 0) into planar packet:
+//   [q: uint8_t[M, K] | e: uint8_t[M, K/32] | deterministic zero pad to pkt_bytes]
+extern "C" __global__ void tf_dsn_fp8_pack_bf16_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx, int M, int K,
+                                                       uint8_t* __restrict__ pkt, int64_t pkt_bytes) {
+    const int groups = K / kBlk;
+    const int64_t warp = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= int64_t(M) * groups) return;
+    const int m = int(warp / groups), g = int(warp % groups);
+    const int k = g * kBlk + lane;
+    const float v = bf16r(__bfloat162float(x[size_t(m) * ldx + k]));
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float sc = round_scale(fmaxf(amax, 1e-4f));
+    const uint8_t c = to_e4m3(v / sc);
+    uint8_t* q_out = pkt;
+    uint8_t* e_out = pkt + size_t(M) * K;
+    q_out[size_t(m) * K + k] = c;
+    if (lane == 0) e_out[size_t(m) * groups + g] = uint8_t(__float_as_uint(sc) >> 23);
+    if (warp == 0) {
+        const size_t raw = size_t(M) * K + size_t(M) * groups;
+        for (size_t off = raw + lane; off < size_t(pkt_bytes); off += 32) pkt[off] = 0;
+    }
+}
+
+// Unpack pair 0's packet [M, w0] and pair 1's packet [M, w1] directly into consumer q_out [M, w0+w1] (uint4 coalesced)
+// and float scale buffer s_out [M, (w0+w1)/32] via exact ue8m0(exp) reconstruction. Both w0 and w1 must be % 32 == 0.
+extern "C" __global__ void tf_dsn_fp8_unpack_cat_kernel(const uint8_t* __restrict__ pkt0,
+                                                        const uint8_t* __restrict__ pkt1,
+                                                        uint8_t* __restrict__ q_out, int64_t ldq,
+                                                        float* __restrict__ s_out, int64_t lds,
+                                                        int M, int w0, int w1) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int w0_16 = w0 >> 4, w1_16 = w1 >> 4, tot_16 = w0_16 + w1_16;
+    const int g0 = w0 >> 5, g1 = w1 >> 5, tot_g = g0 + g1;
+    const uint4* q0 = reinterpret_cast<const uint4*>(pkt0) + size_t(row) * w0_16;
+    const uint4* q1 = reinterpret_cast<const uint4*>(pkt1) + size_t(row) * w1_16;
+    uint4* qo = reinterpret_cast<uint4*>(q_out + size_t(row) * ldq);
+    for (int c = threadIdx.x; c < tot_16; c += blockDim.x) {
+        qo[c] = (c < w0_16) ? q0[c] : q1[c - w0_16];
+    }
+    const uint8_t* e0 = pkt0 + size_t(M) * w0 + size_t(row) * g0;
+    const uint8_t* e1 = pkt1 + size_t(M) * w1 + size_t(row) * g1;
+    float* so = s_out + size_t(row) * lds;
+    for (int g = threadIdx.x; g < tot_g; g += blockDim.x) {
+        const uint8_t eb = (g < g0) ? e0[g] : e1[g - g0];
+        so[g] = ue8m0(eb);
+    }
+}
+
+// Pack MoE parity intermediate xd (bf16 main [P, ig] followed by bf16 rest [P, ir], both % 32 == 0) into 4 contiguous
+// planar sections so every section keeps natural alignment without padding overhead on the wire:
+//   [q_main: P*ig | q_rest: P*ir | e_main: P*(ig/32) | e_rest: P*(ir/32) | zero pad to pkt_bytes]
+// Non-owner rest entries (owner[pick[row]] != my_pair) are deterministically zero-filled without reading stale xd rest.
+extern "C" __global__ void tf_dsn_fp8_pack_parity_kernel(const __nv_bfloat16* __restrict__ xd,
+                                                         const int* __restrict__ pick,
+                                                         const int* __restrict__ owner,
+                                                         int my_pair, int E, int P, int ig, int ir,
+                                                         uint8_t* __restrict__ pkt, int64_t pkt_bytes) {
+    const int gm = ig / kBlk, gr = ir / kBlk, gtot = gm + gr;
+    const int64_t warp = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= int64_t(P) * gtot) return;
+    const int row = int(warp / gtot), g = int(warp % gtot);
+    uint8_t* q_main = pkt;
+    uint8_t* q_rest = q_main + size_t(P) * ig;
+    uint8_t* e_main = q_rest + size_t(P) * ir;
+    uint8_t* e_rest = e_main + size_t(P) * gm;
+    if (g < gm) {
+        const int k = g * kBlk + lane;
+        const float v = bf16r(__bfloat162float(xd[size_t(row) * ig + k]));
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float sc = round_scale(fmaxf(amax, 1e-4f));
+        q_main[size_t(row) * ig + k] = to_e4m3(v / sc);
+        if (lane == 0) e_main[size_t(row) * gm + g] = uint8_t(__float_as_uint(sc) >> 23);
+    } else {
+        const int rg = g - gm;
+        const int rk = rg * kBlk + lane;
+        const int e = pick[row];
+        const bool mine = (e >= 0 && e < E && owner[e] == my_pair);
+        if (!mine) {
+            q_rest[size_t(row) * ir + rk] = 0;
+            if (lane == 0) e_rest[size_t(row) * gr + rg] = 0;
+        } else {
+            const float v = bf16r(__bfloat162float(xd[size_t(P) * ig + size_t(row) * ir + rk]));
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float sc = round_scale(fmaxf(amax, 1e-4f));
+            q_rest[size_t(row) * ir + rk] = to_e4m3(v / sc);
+            if (lane == 0) e_rest[size_t(row) * gr + rg] = uint8_t(__float_as_uint(sc) >> 23);
+        }
+    }
+    if (warp == 0) {
+        const size_t raw = size_t(P) * (ig + ir + gm + gr);
+        for (size_t off = raw + lane; off < size_t(pkt_bytes); off += 32) pkt[off] = 0;
+    }
+}
+
+// Assemble + unpack MoE parity packets from pair 0 and pair 1 directly into down's quantized buffers
+// q_out [P, 2*ig+ir] (uint4 coalesced) and s_out [P, (2*ig+ir)/32] (exact ue8m0 float scales), selecting each slot's
+// rest block from owner[pick[row]].
+extern "C" __global__ void tf_dsn_fp8_unpack_parity_kernel(const uint8_t* __restrict__ pkt0,
+                                                           const uint8_t* __restrict__ pkt1,
+                                                           const int* __restrict__ pick,
+                                                           const int* __restrict__ owner, int E,
+                                                           uint8_t* __restrict__ q_out, int64_t ldq,
+                                                           float* __restrict__ s_out, int64_t lds,
+                                                           int P, int ig, int ir) {
+    const int row = blockIdx.x;
+    if (row >= P) return;
+    const int e = pick[row];
+    const int own = (e >= 0 && e < E) ? owner[e] : 0;
+    const uint8_t* r_pkt = (own == 0) ? pkt0 : pkt1;
+    const int ig16 = ig >> 4, ir16 = ir >> 4, tot16 = 2 * ig16 + ir16;
+    const int gm = ig >> 5, gr = ir >> 5, tot_g = 2 * gm + gr;
+    const uint4* qm0 = reinterpret_cast<const uint4*>(pkt0) + size_t(row) * ig16;
+    const uint4* qm1 = reinterpret_cast<const uint4*>(pkt1) + size_t(row) * ig16;
+    const uint4* qr = reinterpret_cast<const uint4*>(r_pkt + size_t(P) * ig) + size_t(row) * ir16;
+    uint4* qo = reinterpret_cast<uint4*>(q_out + size_t(row) * ldq);
+    for (int c = threadIdx.x; c < tot16; c += blockDim.x) {
+        qo[c] = (c < ig16) ? qm0[c] : ((c < 2 * ig16) ? qm1[c - ig16] : qr[c - 2 * ig16]);
+    }
+    const size_t e_base = size_t(P) * (ig + ir);
+    const uint8_t* em0 = pkt0 + e_base + size_t(row) * gm;
+    const uint8_t* em1 = pkt1 + e_base + size_t(row) * gm;
+    const uint8_t* er = r_pkt + e_base + size_t(P) * gm + size_t(row) * gr;
+    float* so = s_out + size_t(row) * lds;
+    for (int g = threadIdx.x; g < tot_g; g += blockDim.x) {
+        const uint8_t eb = (g < gm) ? em0[g] : ((g < 2 * gm) ? em1[g - gm] : er[g - 2 * gm]);
+        so[g] = ue8m0(eb);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The MX GEMM: y [M, N] = sum over K blocks kb of (q[m, kb] . w[n, kb]) * s[m, kb] * ws(n, kb).
 // A CTA is 4 warps; a warp owns 32 output columns (four m16n8 tiles) and MT m16 row tiles, over its K split's blocks.
 // Within a 32-wide block the K order is permuted the same way for both operands (each thread reads 8 contiguous bytes

@@ -237,7 +237,7 @@ fn markEnds(marks: []const u32, at: usize) bool {
     return false;
 }
 
-/// L1a Guardrail 5: adaptive prefill chunk size (`2048` or `4096`).
+/// L1a Guardrail 5: adaptive prefill chunk size (`2048`, `4096`, or `8192`).
 /// Emits a `> 2048` super-chunk (up to `super_rows`, 2048-aligned) ONLY on strictly encoder-only prefix spans
 /// (`start > first_start`, `start < last_end`, 2048-aligned) when zero other streams/decoders are live (`alone`),
 /// stopping cleanly at `last_end`, any prompt-cache mark rounded to `2048`, and any image-span boundary (chunks
@@ -870,7 +870,7 @@ pub const Lanes = struct {
         m.fill_seq = self.seqs[slot].items;
     }
 
-    /// One prefill chunk: 2048 rows normally, or up to `m.super_rows` (4096 with TF_DS_PF_SUPER=2) on encoder-only
+    /// One prefill chunk: 2048 rows normally, or up to `m.super_rows` (4096/8192 with TF_DS_PF_SUPER=2|4) on encoder-only
     /// prefix spans when zero other live streams or ready decode rounds exist (L1a Guardrail 5).
     fn prefillStep(ptr: *anyopaque, s: *lanes.Stream) anyerror!bool {
         const self = of(ptr);
@@ -1724,6 +1724,17 @@ test "L1a Guardrail 5: chunkStepSize respects alone, first chunk, marks, image s
     try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(4096, 0, len, last_end, no_marks, &spans, 4096, true)); // 4096..6144
     try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(6144, 0, len, last_end, no_marks, &spans, 4096, true)); // 6144..8192
     try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(8192, 0, len, last_end, no_marks, &spans, 4096, true)); // 8192..12288
+
+    // 6. L1a-8192 (TF_DS_PF_SUPER=4): chunk 0 stays 2048, interior emits 8192, clamps to 6144 before last_end,
+    //    drops to 2048 when !alone, and respects marks & image spans cleanly.
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(2048, 0, len, last_end, no_marks, no_spans, 8192, false));
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(0, 0, len, last_end, no_marks, no_spans, 8192, true));
+    try std.testing.expectEqual(@as(usize, 8192), chunkStepSize(2048, 0, len, last_end, no_marks, no_spans, 8192, true));
+    try std.testing.expectEqual(@as(usize, 8192), chunkStepSize(10240, 0, len, last_end, no_marks, no_spans, 8192, true));
+    try std.testing.expectEqual(@as(usize, 6144), chunkStepSize(26624, 0, len, last_end, no_marks, no_spans, 8192, true)); // 26624..32768
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(32768, 0, len, last_end, no_marks, no_spans, 8192, true)); // decoder half
+    try std.testing.expectEqual(@as(usize, 8192), chunkStepSize(4096, 0, len, last_end, &marks, no_spans, 8192, true)); // stops cleanly at mark 12288
+    try std.testing.expectEqual(@as(usize, 8192), chunkStepSize(8192, 0, len, last_end, no_marks, &spans, 8192, true)); // resumes 8192 after span
 }
 
 test "L3 ring-wrap boundary: 16-row copy window never clobbers window ring (144) or ratio-2 raw ring (64)" {
