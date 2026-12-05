@@ -369,6 +369,13 @@ pub const Two = struct {
         }
     }
 
+    /// 4-rank all-gather of equal-sized 16B-aligned rows `[n, row_bytes]` -> `[4, n, row_bytes]` in NCCL rank order:
+    /// routes over `all4` RDMA ring when open and packet fits (`<= ring_bytes`), else falls back cleanly to NCCL.
+    pub fn allGather4(t: *const Two, e: *const prompt.Engine, src: u64, dst: u64, n: usize, row_bytes: usize) !void {
+        if (t.rings) |rs| if (try ringed(rs.allGatherOrdered(e.s, src, dst, n, row_bytes, t.nccl))) return;
+        try e.comm.allGather(src, dst, n * row_bytes, .u8, e.s);
+    }
+
     /// TF_DS_PAIR_SUM, resolved once for the whole world: every rank sends its setting, its node order (TF_DS_2D_ORDER,
     /// as `nccl`), its gather widths (`ow`), whether both its partners (the TP2 partner, node ^ 1, and the other
     /// pair's same TP2 rank, node ^ 2) are ring neighbours with a link, and whether its RDMA rings are enabled. Every

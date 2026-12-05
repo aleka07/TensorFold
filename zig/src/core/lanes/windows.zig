@@ -46,6 +46,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         if (q.parents) |parents| e.gpa.free(parents);
     };
     if (s.force.items.len > 0) {
+        s.copy_cache.invalidate();
         const width: usize = if (s.drafts) @min(e.cfg.base_width, e.cfg.batch_rows) else 1;
         const take = @min(width - 1, s.force.items.len);
         const forced = try a.dupe(u32, s.force.items[0..take]);
@@ -55,7 +56,10 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         p.tokens = forced;
     } else {
         var copy: []const u32 = &.{};
-        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
+        if (copied) |c| {
+            s.copy_cache.invalidate();
+            copy = c;
+        } else if (s.drafts) copy = try copyProposalCached(e, s, true) else s.copy_cache.invalidate();
         if (copy.len > 0) {
             p.kind = .copy;
             p.tokens = try a.dupe(u32, copy);
@@ -132,20 +136,76 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
     return .{ .tokens = chain, .others = others };
 }
 
-/// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`); the proposer owns them.
+/// Width cap for a copy proposal: solo unmasked streams may ramp up to `max_copy`, while shared or grammar-constrained
+/// streams stay strictly bounded by `family_width - 1`.
+fn copyWidth(e: *const Engine, s: *const Stream) u32 {
+    const base_max = e.cfg.family_width -| 1;
+    if (s.grammar != null) return @min(e.cfg.first_copy, base_max);
+    return if (e.alone) (s.copy_width orelse e.cfg.first_copy) else @min(e.cfg.first_copy, base_max);
+}
+
+/// Single-probe cached copy proposal: probes `SuffixLookup.propose()` at most once per round state so lookahead
+/// probes (depth.zig / headDepth) and planning never double-mutate the proposer's silence counter or proposal counts.
+/// Cache invalidates cleanly on any context, pending, grammar, mode, forced, draft_room, alone, admission_epoch,
+/// width, or proposer change. When `consume` is true, duplicates the cached slice into the round arena and clears cache.
+pub fn copyProposalCached(e: *Engine, s: *Stream, consume: bool) ![]const u32 {
+    const p = s.proposer orelse {
+        s.copy_cache.invalidate();
+        return &.{};
+    };
+    if (e.cfg.max_copy == 0 or s.force.items.len > 0) {
+        s.copy_cache.invalidate();
+        return &.{};
+    }
+    const width = copyWidth(e, s);
+    const room = s.draftRoom();
+    const c = &s.copy_cache;
+    const hit = c.valid and
+        c.context_len == s.context.items.len and
+        c.pending == s.pending and
+        c.grammar == s.grammar and
+        c.mode == s.mode and
+        c.forced == (s.force.items.len > 0) and
+        c.draft_room == room and
+        c.alone == e.alone and
+        c.admission_epoch == e.admission_epoch and
+        c.width == width and
+        c.proposer == p.ptr;
+    if (!hit) {
+        c.invalidate();
+        const copied = p.propose(s.context.items, @min(@as(i64, width), room - 1)) catch return &.{};
+        if (copied.len >= 2 and p.lastMatch() >= e.cfg.enter_match) {
+            try c.tokens.appendSlice(e.gpa, copied);
+        }
+        c.valid = true;
+        c.context_len = s.context.items.len;
+        c.pending = s.pending;
+        c.grammar = s.grammar;
+        c.mode = s.mode;
+        c.forced = s.force.items.len > 0;
+        c.draft_room = room;
+        c.alone = e.alone;
+        c.admission_epoch = e.admission_epoch;
+        c.width = width;
+        c.proposer = p.ptr;
+    }
+    if (consume) {
+        const out = if (c.tokens.items.len > 0) try e.arena.allocator().dupe(u32, c.tokens.items) else &.{};
+        c.invalidate();
+        return out;
+    }
+    return c.tokens.items;
+}
+
+/// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`), cached once per round.
 pub fn copyProposal(e: *Engine, s: *Stream) ![]const u32 {
-    const p = s.proposer orelse return &.{};
-    if (e.cfg.max_copy == 0 or s.force.items.len > 0) return &.{};
-    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
-    const copied = p.propose(s.context.items, @min(@as(i64, width), s.draftRoom() - 1)) catch return &.{};
-    if (copied.len < 2 or p.lastMatch() < e.cfg.enter_match) return &.{};
-    return copied;
+    return copyProposalCached(e, s, false);
 }
 
 pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {
     const e: *Engine = @ptrCast(@alignCast(ptr));
     const s: *Stream = @ptrCast(@alignCast(w.stream.?));
-    const copied = copyProposal(e, s) catch return false;
+    const copied = copyProposalCached(e, s, false) catch return false;
     return copied.len > 0;
 }
 
@@ -153,8 +213,18 @@ pub fn probe(e: *Engine) depth.Probe {
     return .{ .ptr = e, .copy = copyAhead };
 }
 
-pub fn who(s: *Stream) depth.Who {
-    return .{ .state = &s.depth, .draft_room = s.draftRoom(), .finished = s.finished, .forced = s.force.items.len > 0, .granted = s.granted, .gain = s.gain, .gain_at = s.gain_at, .stream = s };
+pub fn who(e: *const Engine, s: *Stream) depth.Who {
+    return .{
+        .state = &s.depth,
+        .draft_room = s.draftRoom(),
+        .finished = s.finished,
+        .forced = s.force.items.len > 0,
+        .suppress_copy_pass = e.alone and e.cfg.suppress_copy_pass and s.grammar == null and s.force.items.len == 0,
+        .granted = s.granted,
+        .gain = s.gain,
+        .gain_at = s.gain_at,
+        .stream = s,
+    };
 }
 
 /// Trim draft prefixes by landing probability to the shared width with the most expected tokens a ms.
@@ -220,7 +290,7 @@ pub fn nodeChances(e: *Engine, s: *Stream, n: usize) ![]const f64 {
             if (try chances(e.backend.ptr, s, out)) return out;
         }
     }
-    return alloc.chainProbabilities(a, try e.rule.rates(who(s)), n);
+    return alloc.chainProbabilities(a, try e.rule.rates(who(e, s)), n);
 }
 
 /// Structured output: the rows an accepted path can use, each row's bits, and the grammar's drafts after a lone chain.
@@ -270,7 +340,7 @@ pub fn build(e: *Engine, p: Plan, early: bool) !be.Window {
     const ds = try accept.depths(a, parents);
     const positions = try a.alloc(u64, rows);
     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks };
+    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .copy = p.kind == .copy, .masks = p.masks };
 }
 
 pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {

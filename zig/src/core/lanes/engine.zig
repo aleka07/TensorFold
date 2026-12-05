@@ -35,6 +35,7 @@ pub const Engine = struct {
     accepted: u64 = 0,
     shared_rounds: u64 = 0,
     alone: bool = true, // this step has one live stream: its copies may take their ramp
+    admission_epoch: u64 = 0, // incremented whenever the admitted live set changes (invalidates cached copy probes)
     steps: u64 = 0,
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
@@ -122,7 +123,7 @@ pub const Engine = struct {
         var asked: ?u32 = null;
         if (e.cfg.family_mtp and s.drafts) {
             // the head reads the prompt's last row and the first token, and drafts the one after it
-            const d: u32 = @intCast(try e.rule.depth(win.who(s)));
+            const d: u32 = @intCast(try e.rule.depth(win.who(e, s)));
             asked = d;
             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
             s.dropHeld(e.gpa);
@@ -145,11 +146,13 @@ pub const Engine = struct {
             return;
         }
         try e.live.append(e.gpa, s);
+        e.admission_epoch += 1;
     }
 
     /// Take over a stream another driver decoded so far: its cache settled, `pending` and `cache_len` set, no drafts held.
     pub fn adopt(e: *Engine, s: *Stream) !void {
         try e.live.append(e.gpa, s);
+        e.admission_epoch += 1;
     }
 
     /// Release a cancelled stream between rounds: no pending draws or drafts.
@@ -159,6 +162,7 @@ pub const Engine = struct {
         for (e.live.items, 0..) |x, i| {
             if (x == s) {
                 _ = e.live.orderedRemove(i);
+                e.admission_epoch += 1;
                 break;
             }
         }
@@ -212,7 +216,9 @@ pub const Engine = struct {
             e.live.items[kept] = s;
             kept += 1;
         }
+        const prev_live = e.live.items.len;
         e.live.shrinkRetainingCapacity(kept);
+        if (kept != prev_live) e.admission_epoch += 1;
         try trail.state(e);
     }
 
@@ -275,7 +281,7 @@ pub const Engine = struct {
         const held_levels = s.held_levels;
         if (e.cfg.family_mtp and s.drafts) {
             if (early and o.cut == null) {
-                var w = win.who(s);
+                var w = win.who(e, s);
                 const d: u32 = @intCast(try e.rule.headDepth(&w, null, win.probe(e)));
                 try e.askDrafts(&.{.{ .stream = s, .follow = o.follow, .rows = o.path, .start = plan.position, .position = s.cache_len + 1, .depth = d, .early = true }});
             } else {
@@ -286,7 +292,7 @@ pub const Engine = struct {
                 const ms = e.clock.elapsedMs(.cost);
                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
-                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(s));
+                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(e, s));
             }
         }
         if (s.graft_room != null and s.rounds > 1) {
@@ -338,7 +344,7 @@ pub const Engine = struct {
             if (e.cfg.family_mtp and p.stream.drafts) try heads.append(a, i);
         }
         const whos = try a.alloc(depth.Who, heads.items.len);
-        for (whos, heads.items) |*w, i| w.* = win.who(plans[i].stream);
+        for (whos, heads.items) |*w, i| w.* = win.who(e, plans[i].stream);
         const budgets = try a.alloc(i64, heads.items.len);
         e.rule.round_streams = plans.len;
         try e.rule.budgets(whos, win.probe(e), budgets);
@@ -390,9 +396,11 @@ pub const Engine = struct {
                 const own: usize = own_end - 1;
                 if (p.kind == .copy) {
                     if (s.proposer) |pr| pr.observe(@intCast(own), @intCast(own_kept));
-                    if (e.alone) {
+                    if (e.alone and s.grammar == null) {
                         const width = s.copy_width orelse e.cfg.first_copy;
                         s.copy_width = if (own_kept == own) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
+                    } else if (s.grammar != null) {
+                        s.copy_width = null;
                     }
                 } else if (p.kind == .head) {
                     if (p.lanes) |l| if (s.odds != null) observeLanes(s, l, path);
@@ -400,7 +408,7 @@ pub const Engine = struct {
                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds[0..own_end];
                     var chain_kept: usize = 0;
                     for (path[1..]) |r| chain_kept += @intFromBool((p.branch_from == 0 or r < p.branch_from) and r < own_end);
-                    try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
+                    try e.rule.observeDepth(win.who(e, s), std.mem.max(u32, chain), @intCast(chain_kept));
                 }
                 var kept_branch: u64 = 0;
                 if (p.branch_from > 0) {
@@ -449,7 +457,7 @@ pub const Engine = struct {
 
     /// Read the kept rows with their following tokens and ask the head for the next round's drafts.
     fn draftLate(e: *Engine, s: *Stream, start: u64, follow: []const u32, path: []const u32, budget: ?i64) !void {
-        var w = win.who(s);
+        var w = win.who(e, s);
         const d: u32 = @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
         try e.askDrafts(&.{.{ .stream = s, .follow = follow, .rows = path, .start = start, .position = s.cache_len + 1, .depth = d }});
     }

@@ -258,6 +258,10 @@ fn pairGather(e: *const Engine, src: u64, dst: u64, R: usize, width: usize) !voi
     return tw.pairGather(e, src, dst, R, width, 4);
 }
 
+/// TF_DS_MARKOV_RDMA (default 1; 0: off): route 2D TP4 MarkovGather over the all4 RDMA ring (in NCCL rank order)
+/// instead of falling back to 5x 4-rank NCCL allGathers/pass when `e.ring == null`.
+pub var markov_rdma: bool = true;
+
 /// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst.
 const MarkovGather = struct {
     e: *const Engine,
@@ -265,6 +269,10 @@ const MarkovGather = struct {
 
     fn run(ctx: *anyopaque, send: u64, rows: usize) anyerror!u64 {
         const g: *MarkovGather = @ptrCast(@alignCast(ctx));
+        if (markov_rdma) if (g.e.two) |tw| {
+            try tw.allGather4(g.e, send, g.dst, rows, 16);
+            return g.dst;
+        };
         try g.e.gatherF32(send, g.dst, rows * 4);
         return g.dst;
     }

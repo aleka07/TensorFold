@@ -29,6 +29,8 @@ const comm = @import("comm.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
+const engram_cache = @import("engram_cache.zig");
+const engram_gpu = @import("engram_gpu.zig");
 const engram_rows = @import("engram_rows.zig");
 const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
@@ -1476,6 +1478,136 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
     }
 }
 
+/// L4c: Decode-only double-buffered pinned host staging + per-slot CUDA event fencing + GPU FP8->BF16 decode +
+/// fixed-cap thread-safe RAM LRU cache (0 B disk). Keeps prefill's pageable `eh.rows` / `eh.wk_rows` / `eh.ahead_rows`
+/// completely untouched and leaves MXFP4 tables on the existing CPU `engram.decodeRow` path.
+pub const DecodeEngram = struct {
+    pub const Slot = struct {
+        host_w: cuda.HostBuffer,
+        host_s: cuda.HostBuffer,
+        dma_done: cuda.Event,
+        in_use: bool = false,
+    };
+
+    gpa: std.mem.Allocator,
+    gpu: engram_gpu.Kernels,
+    n_layers: usize,
+    k: usize,
+    row_w: usize,
+    row_s: usize,
+    dim: usize,
+    max_m: usize,
+    slots: [2][2]Slot = undefined,
+    cur_buf: [2]u1 = .{ 0, 0 },
+    active_buf: [2]u1 = .{ 0, 0 },
+    dev_w: [2]u64 = .{ 0, 0 },
+    dev_s: [2]u64 = .{ 0, 0 },
+    caches: [2]?engram_cache.LruCache = .{ null, null },
+    miss_ids: [2][]i64 = .{ &.{}, &.{} },
+    miss_dst_w: [2][][*]u8 = .{ &.{}, &.{} },
+    miss_dst_s: [2][][*]u8 = .{ &.{}, &.{} },
+    miss_n: [2]usize = .{ 0, 0 },
+
+    /// Initialize decode-only GPU Engram staging & LRU cache for unpacked FP8 tables (returns null for MXFP4 or no kernels).
+    pub fn init(
+        gpa: std.mem.Allocator,
+        d: *const cuda.Driver,
+        arena: *Arena,
+        c: *const Config,
+        tables: *const engram_io.Tables,
+        k: usize,
+        max_rows: usize,
+        cache_bytes: usize,
+    ) !?*DecodeEngram {
+        const layers = c.engram_layers.slice();
+        const n_layers = @min(2, layers.len);
+        if (n_layers == 0 or k == 0 or max_rows == 0 or !cuda.kernels.available) return null;
+        // Verify all Engram tables are uniform FP8 (MXFP4 stays strictly on CPU decodeRow).
+        var row_w: usize = 0;
+        var row_s: usize = 0;
+        var dim: usize = 0;
+        for (0..n_layers) |j| {
+            const tbl = tables.layers.get(@intCast(layers[j])) orelse return null;
+            if (tbl.dim() == 0 or tbl.dim() % 32 != 0 or tbl.row_w != tbl.dim() or tbl.row_s != tbl.dim() / 32) return null;
+            if (j == 0) {
+                row_w = tbl.row_w;
+                row_s = tbl.row_s;
+                dim = tbl.dim();
+            } else if (tbl.row_w != row_w or tbl.row_s != row_s or tbl.dim() != dim) {
+                return null;
+            }
+        }
+        const dec = try gpa.create(DecodeEngram);
+        errdefer gpa.destroy(dec);
+        dec.* = .{
+            .gpa = gpa,
+            .gpu = try engram_gpu.Kernels.load(d, cuda.kernels.dsv41_engram),
+            .n_layers = n_layers,
+            .k = k,
+            .row_w = row_w,
+            .row_s = row_s,
+            .dim = dim,
+            .max_m = max_rows * k,
+        };
+        errdefer dec.gpu.unload();
+        var init_slots: usize = 0;
+        errdefer {
+            for (0..init_slots) |idx| {
+                const lj = idx / 2;
+                const b = idx % 2;
+                dec.slots[lj][b].dma_done.deinit();
+                dec.slots[lj][b].host_s.free();
+                dec.slots[lj][b].host_w.free();
+            }
+            for (0..n_layers) |lj| {
+                if (dec.caches[lj]) |*ca| ca.deinit(gpa);
+                if (dec.miss_ids[lj].len > 0) gpa.free(dec.miss_ids[lj]);
+                if (dec.miss_dst_w[lj].len > 0) gpa.free(dec.miss_dst_w[lj]);
+                if (dec.miss_dst_s[lj].len > 0) gpa.free(dec.miss_dst_s[lj]);
+            }
+        }
+        const per_layer_cache = cache_bytes / n_layers;
+        for (0..n_layers) |j| {
+            dec.dev_w[j] = try arena.take(dec.max_m * row_w);
+            dec.dev_s[j] = try arena.take(dec.max_m * row_s);
+            dec.miss_ids[j] = try gpa.alloc(i64, dec.max_m);
+            dec.miss_dst_w[j] = try gpa.alloc([*]u8, dec.max_m);
+            dec.miss_dst_s[j] = try gpa.alloc([*]u8, dec.max_m);
+            for (0..2) |b| {
+                var hw = try cuda.HostBuffer.alloc(d, dec.max_m * row_w);
+                errdefer hw.free();
+                var hs = try cuda.HostBuffer.alloc(d, dec.max_m * row_s);
+                errdefer hs.free();
+                const ev = try cuda.Event.init(d, false);
+                dec.slots[j][b] = .{ .host_w = hw, .host_s = hs, .dma_done = ev, .in_use = false };
+                init_slots += 1;
+            }
+            if (per_layer_cache > 0) {
+                dec.caches[j] = engram_cache.LruCache.init(gpa, per_layer_cache, row_w, row_s) catch null;
+            }
+        }
+        return dec;
+    }
+
+    pub fn deinit(dec: *DecodeEngram) void {
+        const gpa = dec.gpa;
+        for (0..dec.n_layers) |j| {
+            for (0..2) |b| {
+                if (dec.slots[j][b].in_use) dec.slots[j][b].dma_done.synchronize() catch {};
+                dec.slots[j][b].dma_done.deinit();
+                dec.slots[j][b].host_s.free();
+                dec.slots[j][b].host_w.free();
+            }
+            if (dec.caches[j]) |*ca| ca.deinit(gpa);
+            gpa.free(dec.miss_ids[j]);
+            gpa.free(dec.miss_dst_w[j]);
+            gpa.free(dec.miss_dst_s[j]);
+        }
+        dec.gpu.unload();
+        gpa.destroy(dec);
+    }
+};
+
 /// Engram on the host: the hasher (the compressed token map, the multipliers), this rank's hash columns [lo, hi) of
 /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
 pub const EngramHost = struct {
@@ -1538,6 +1670,7 @@ pub const EngramHost = struct {
     wk_start: usize = 0, // its first chunk's start
     use_rows: ?[]u16 = null, // engramApply's rows when the worker read them
     use_stage: ?*engram_rows.Stage = null, // its records instead with packed shards (engramWorkerStage)
+    dec: ?*DecodeEngram = null, // L4c: decode-only event-fenced pinned/GPU Engram + RAM LRU cache (prefill untouched)
 
     pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
         const cols = hasher.cols();

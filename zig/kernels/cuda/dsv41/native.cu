@@ -2553,7 +2553,9 @@ __device__ __forceinline__ void dec_dense(const DecArgs& a, int bx) {
 // tile's gate (w1) and up (w3) on warps of their own (warp w: tile w / (2 splits), matrix w / splits % 2, chunk
 // w % splits), the tile's partials summed in chunk order, then the epilogue on the gate's lead warp. An expert's
 // entries go in passes of 8 RG.
-template <int RG>
+// MODE: 0 = all active experts (legacy), 1 = routed-only (skips e == a.shared, compile-time fp8=false),
+//       2 = shared-only (grid.y = 1, e = a.shared, compile-time fp8=true, nv=false).
+template <int RG, int MODE = 0>
 __device__ __forceinline__ void dec_gu(const GuArgs& a) {
     // (no launch_dependents: the next kernel may be any of the round's, programmatic or not, and some of those
     // complete without waiting for their predecessor, which would let a later kernel overtake this one; only
@@ -2562,49 +2564,87 @@ __device__ __forceinline__ void dec_gu(const GuArgs& a) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int wb = dec::warpBytes<dec::kRbG, dec::kNsG>(1, RG);
     const int ks = a.splits, per_tile = 2 * ks;
-    // the experts in reverse id order: the shared expert (the last id, the L2 prefetch's) first
-    const int na = a.nact[0];
-    // Track C (docs/UNIFIED-DECODE-IMPROVEMENTS.md, TF_DS_EXPERT_EXIT=1): the grid's rows past the active experts
-    // (it is sized min(experts, rows x slots) on the host, which cannot see the count) leave at once, the whole CTA
-    // together (no barrier is entered, nothing is written, no other CTA waits on them)
-    if (a.early_exit && int(blockIdx.y) >= na) return;
-    const bool live = int(blockIdx.y) < na;
-    const int e = live ? a.act[na - 1 - blockIdx.y] : 0;
+    bool live = false;
+    int e = 0;
+    int base = 0, all = 0;
+    if constexpr (MODE == 2) {
+        if (a.shared < 0) return;
+        e = a.shared;
+        base = a.off[e];
+        all = a.off[e + 1] - base;
+        if (all <= 0) return;
+        live = true;
+    } else {
+        // the experts in reverse id order: the shared expert (the last id, the L2 prefetch's) first
+        const int na = a.nact[0];
+        // Track C (docs/UNIFIED-DECODE-IMPROVEMENTS.md, TF_DS_EXPERT_EXIT=1): the grid's rows past the active experts
+        // (it is sized min(experts, rows x slots) on the host, which cannot see the count) leave at once, the whole CTA
+        // together (no barrier is entered, nothing is written, no other CTA waits on them)
+        if (a.early_exit && int(blockIdx.y) >= na) return;
+        live = int(blockIdx.y) < na;
+        e = live ? a.act[na - 1 - blockIdx.y] : 0;
+        if constexpr (MODE == 1) {
+            // Explicit e == a.shared split: shared expert is computed by the dedicated shared-only launch.
+            if (live && e == a.shared) return;
+        }
+        base = live ? a.off[e] : 0;
+        all = live ? a.off[e + 1] - base : 0;
+    }
     const int tiles_cta = (blockDim.x >> 5) / per_tile;
     const int n0 = (blockIdx.x * tiles_cta + warp / per_tile) * 16;
     const int mat = warp / ks % 2, ch = warp % ks;
     const int ncols = a.n_tiles * 32;
     bool on = live && n0 < ncols;
     if (on && a.owner && n0 / 32 >= a.n_tiles - a.rest_tiles && a.owner[e] == 0) on = false;
-    const bool fp8 = e == a.shared;
-    const int base = live ? a.off[e] : 0, all = live ? a.off[e + 1] - base : 0;
+    const bool fp8 = (MODE == 2) ? true : ((MODE == 1) ? false : (e == a.shared));
     const uint8_t* w[1] = {reinterpret_cast<const uint8_t*>(mat ? a.w3[e] : a.w1[e])};
     const uint8_t* ws[1] = {reinterpret_cast<const uint8_t*>(mat ? a.s3[e] : a.s1[e])};
-    const bool nv = a.fmt == 2 && !fp8;
+    const bool nv = (MODE == 2) ? false : (a.fmt == 2 && !fp8);
     const float ag = nv && live ? a.a1[e] : 1.f, au = nv && live ? a.a3[e] : 1.f;
     for (int p0 = 0; p0 < max(all, 1); p0 += 8 * RG) {
         const int cnt = on ? min(8 * RG, all - p0) : 0;
         auto rows_of = [&](int i) { return a.erow[base + p0 + i]; };
         float acc[1][RG][4];
         int lo = 0, hi = 0, sst = 1;
-        if (nv) {
-            const int64_t rb = dec::rowBytes<3>(a.D);
-            if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
-            auto ent_of = [&](int i) { return a.ent[base + p0 + i]; };
-            dec::core<dec::kRbG, dec::kNsG, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
-                                reinterpret_cast<const float*>(a.ns), a.ldns, cnt, ent_of, dsm + warp * wb, acc);
-        } else if (fp8) {
+        if constexpr (MODE == 2) {
             const int64_t rb = dec::rowBytes<0>(a.D);
             if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
             dec::core<dec::kRbG, dec::kNsG, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
                                 dsm + warp * wb, acc);
+        } else if constexpr (MODE == 1) {
+            if (nv) {
+                const int64_t rb = dec::rowBytes<3>(a.D);
+                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+                auto ent_of = [&](int i) { return a.ent[base + p0 + i]; };
+                dec::core<dec::kRbG, dec::kNsG, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
+                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, ent_of, dsm + warp * wb, acc);
+            } else {
+                const int64_t rb = dec::rowBytes<1>(a.D);
+                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+                dec::core<dec::kRbG, dec::kNsG, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                    dsm + warp * wb, acc);
+            }
         } else {
-            const int64_t rb = dec::rowBytes<1>(a.D);
-            if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
-            dec::core<dec::kRbG, dec::kNsG, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
-                                dsm + warp * wb, acc);
+            if (nv) {
+                const int64_t rb = dec::rowBytes<3>(a.D);
+                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+                auto ent_of = [&](int i) { return a.ent[base + p0 + i]; };
+                dec::core<dec::kRbG, dec::kNsG, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
+                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, ent_of, dsm + warp * wb, acc);
+            } else if (fp8) {
+                const int64_t rb = dec::rowBytes<0>(a.D);
+                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+                dec::core<dec::kRbG, dec::kNsG, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                    dsm + warp * wb, acc);
+            } else {
+                const int64_t rb = dec::rowBytes<1>(a.D);
+                if (on) dec::chunk(int((rb + dec::kRbG - 1) / dec::kRbG), ks, ch, lo, hi, sst);
+                dec::core<dec::kRbG, dec::kNsG, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                    dsm + warp * wb, acc);
+            }
         }
         // every warp's partials into its region, then the tile's lead warp (matrix 0, chunk 0) sums each matrix's
+        // row-group by row-group (preserves exact w2=0..ks-1 FP32 sum order while keeping only 8 live epilogue regs).
         float* mine = reinterpret_cast<float*>(dsm + warp * wb);
 #pragma unroll
         for (int r = 0; r < RG; r++)
@@ -2612,37 +2652,38 @@ __device__ __forceinline__ void dec_gu(const GuArgs& a) {
             for (int c = 0; c < 4; c++) mine[(r * 4 + c) * 32 + lane] = acc[0][r][c];
         __syncthreads();
         if (warp % per_tile == 0 && on) {
-            float gs[RG][4], us[RG][4];
 #pragma unroll
-            for (int r = 0; r < RG; r++)
+            for (int r = 0; r < RG; r++) {
+                float gs[4], us[4];
 #pragma unroll
-                for (int c = 0; c < 4; c++) gs[r][c] = us[r][c] = 0.f;
-            for (int w2 = 0; w2 < ks; w2++) {
-                const float* og = reinterpret_cast<const float*>(dsm + (warp + w2) * wb);
-                const float* ou = reinterpret_cast<const float*>(dsm + (warp + ks + w2) * wb);
-#pragma unroll
-                for (int r = 0; r < RG; r++)
+                for (int c = 0; c < 4; c++) gs[c] = us[c] = 0.f;
+                for (int w2 = 0; w2 < ks; w2++) {
+                    const float* og = reinterpret_cast<const float*>(dsm + (warp + w2) * wb);
+                    const float* ou = reinterpret_cast<const float*>(dsm + (warp + ks + w2) * wb);
 #pragma unroll
                     for (int c = 0; c < 4; c++) {
-                        gs[r][c] = w2 ? gs[r][c] + og[(r * 4 + c) * 32 + lane] : og[(r * 4 + c) * 32 + lane];
-                        us[r][c] = w2 ? us[r][c] + ou[(r * 4 + c) * 32 + lane] : ou[(r * 4 + c) * 32 + lane];
+                        const float vg = og[(r * 4 + c) * 32 + lane];
+                        const float vu = ou[(r * 4 + c) * 32 + lane];
+                        gs[c] = w2 ? gs[c] + vg : vg;
+                        us[c] = w2 ? us[c] + vu : vu;
                     }
-            }
-#pragma unroll
-            for (int r = 0; r < RG; r++)
+                }
 #pragma unroll
                 for (int c = 0; c < 4; c++) {
                     const int i = r * 8 + 2 * t + (c & 1);
                     if (i >= cnt) continue;
-                    gu_store(a, a.ent[base + p0 + i], n0 + g + 8 * (c >> 1), gs[r][c] * ag, us[r][c] * au);
+                    gu_store(a, a.ent[base + p0 + i], n0 + g + 8 * (c >> 1), gs[c] * ag, us[c] * au);
                 }
+            }
         }
         __syncthreads();
     }
 }
 
 // down (DnArgs; splits: the warps a tile): 16 output columns a tile of expert act[blockIdx.y]
-template <int RG>
+// MODE: 0 = all active experts (legacy), 1 = routed-only (skips e == a.shared, compile-time fp8=false),
+//       2 = shared-only (grid.y = 1, e = a.shared, compile-time fp8=true, nv=false).
+template <int RG, int MODE = 0>
 __device__ __forceinline__ void dec_dn(const DnArgs& a) {
     // (no launch_dependents: the next kernel may be any of the round's, programmatic or not, and some of those
     // complete without waiting for their predecessor, which would let a later kernel overtake this one; only
@@ -2650,38 +2691,74 @@ __device__ __forceinline__ void dec_dn(const DnArgs& a) {
     extern __shared__ __align__(16) uint8_t dsm[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int wb = dec::warpBytes<dec::kRbE, dec::kNsE>(1, RG);
-    if (a.early_exit && int(blockIdx.y) >= a.nact[0]) return;  // Track C: as dec_gu
-    const bool live = int(blockIdx.y) < a.nact[0];
-    const int e = live ? a.act[blockIdx.y] : 0;
+    bool live = false;
+    int e = 0;
+    int base = 0, all = 0;
+    if constexpr (MODE == 2) {
+        if (a.shared < 0) return;
+        e = a.shared;
+        base = a.off[e];
+        all = a.off[e + 1] - base;
+        if (all <= 0) return;
+        live = true;
+    } else {
+        const int na = a.nact[0];
+        if (a.early_exit && int(blockIdx.y) >= na) return;  // Track C: as dec_gu
+        live = int(blockIdx.y) < na;
+        e = live ? a.act[blockIdx.y] : 0;
+        if constexpr (MODE == 1) {
+            if (live && e == a.shared) return;
+        }
+        base = live ? a.off[e] : 0;
+        all = live ? a.off[e + 1] - base : 0;
+    }
     const int tiles_cta = (blockDim.x >> 5) / a.splits;
     const int n0 = (blockIdx.x * tiles_cta + warp / a.splits) * 16;
     const bool on = live && n0 < a.N;
-    const bool fp8 = e == a.shared;
-    const int base = live ? a.off[e] : 0, all = live ? a.off[e + 1] - base : 0;
+    const bool fp8 = (MODE == 2) ? true : ((MODE == 1) ? false : (e == a.shared));
     const uint8_t* w[1] = {reinterpret_cast<const uint8_t*>(a.w2[e])};
     const uint8_t* ws[1] = {reinterpret_cast<const uint8_t*>(a.s2[e])};
-    const bool nv = a.fmt == 2 && !fp8;
+    const bool nv = (MODE == 2) ? false : (a.fmt == 2 && !fp8);
     const float al = nv && live ? a.a2[e] : 1.f;
     for (int p0 = 0; p0 < max(all, 1); p0 += 8 * RG) {
         const int cnt = on ? min(8 * RG, all - p0) : 0;
         auto rows_of = [&](int i) { return a.ent[base + p0 + i]; };
         float acc[1][RG][4];
         int lo = 0, hi = 0, sst = 1;
-        if (nv) {
-            const int64_t rb = dec::rowBytes<3>(a.I);
-            if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
-            dec::core<dec::kRbE, dec::kNsE, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
-                                reinterpret_cast<const float*>(a.ns), a.ldns, cnt, rows_of, dsm + warp * wb, acc);
-        } else if (fp8) {
+        if constexpr (MODE == 2) {
             const int64_t rb = dec::rowBytes<0>(a.I);
             if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
             dec::core<dec::kRbE, dec::kNsE, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
                                 dsm + warp * wb, acc);
+        } else if constexpr (MODE == 1) {
+            if (nv) {
+                const int64_t rb = dec::rowBytes<3>(a.I);
+                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+                dec::core<dec::kRbE, dec::kNsE, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
+                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, rows_of, dsm + warp * wb, acc);
+            } else {
+                const int64_t rb = dec::rowBytes<1>(a.I);
+                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+                dec::core<dec::kRbE, dec::kNsE, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                    dsm + warp * wb, acc);
+            }
         } else {
-            const int64_t rb = dec::rowBytes<1>(a.I);
-            if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
-            dec::core<dec::kRbE, dec::kNsE, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
-                                dsm + warp * wb, acc);
+            if (nv) {
+                const int64_t rb = dec::rowBytes<3>(a.I);
+                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+                dec::core<dec::kRbE, dec::kNsE, 3, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.nq, a.ldnq,
+                                    reinterpret_cast<const float*>(a.ns), a.ldns, cnt, rows_of, dsm + warp * wb, acc);
+            } else if (fp8) {
+                const int64_t rb = dec::rowBytes<0>(a.I);
+                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+                dec::core<dec::kRbE, dec::kNsE, 0, 1, RG>(w, ws, a.sldw, a.sldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                    dsm + warp * wb, acc);
+            } else {
+                const int64_t rb = dec::rowBytes<1>(a.I);
+                if (on) dec::chunk(int((rb + dec::kRbE - 1) / dec::kRbE), a.splits, warp % a.splits, lo, hi, sst);
+                dec::core<dec::kRbE, dec::kNsE, 1, 1, RG>(w, ws, a.ldw, a.ldws, rb, on ? n0 : 0, lo, hi, sst, a.q, a.ldq, a.s, a.lds, cnt, rows_of,
+                                    dsm + warp * wb, acc);
+            }
         }
         const bool lead = dec::reduce<1, RG>(acc, a.splits, dsm, wb);
         if (lead && on) {
@@ -2718,13 +2795,25 @@ __device__ __forceinline__ void dec_multi(const DecMulti& m) {
     extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_fp8_r##RG##_kernel(DecMulti a) { dec_multi<0, RG>(a); } \
     extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_fp4_r##RG##_kernel(DecMulti a) { dec_multi<1, RG>(a); } \
     extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_bf_r##RG##_kernel(DecMulti a) { dec_multi<2, RG>(a); }  \
-    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_r##RG##_kernel(GuArgs a) { dec_gu<RG>(a); }         \
-    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_r##RG##_kernel(DnArgs a) { dec_dn<RG>(a); }
+    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_r##RG##_kernel(GuArgs a) { dec_gu<RG, 0>(a); }       \
+    extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_r##RG##_kernel(DnArgs a) { dec_dn<RG, 0>(a); }
 TF_DSN_DEC(1)
 TF_DSN_DEC(2)
 TF_DSN_DEC(4)
 TF_DSN_DEC(8)
 #undef TF_DSN_DEC
+
+// L4c: dedicated routed-only RG=1 kernels (skips e == a.shared, compile-time fp8=false) and shared-only RG=2/4/8
+// kernels (grid.y = 1, e = a.shared, compile-time fp8=true, nv=false) so R > 8 routed experts keep RG=1 occupancy
+// while the shared expert keeps wide RG=2/4/8 reuse.
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_routed_r1_kernel(GuArgs a) { dec_gu<1, 1>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_routed_r1_kernel(DnArgs a) { dec_dn<1, 1>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_shared_r2_kernel(GuArgs a) { dec_gu<2, 2>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_gu_shared_r4_kernel(GuArgs a) { dec_gu<4, 2>(a); }
+extern "C" __global__ void __launch_bounds__(256, 1) tf_dsn_dec_gu_shared_r8_kernel(GuArgs a) { dec_gu<8, 2>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_shared_r2_kernel(DnArgs a) { dec_dn<2, 2>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_shared_r4_kernel(DnArgs a) { dec_dn<4, 2>(a); }
+extern "C" __global__ void __launch_bounds__(256) tf_dsn_dec_dn_shared_r8_kernel(DnArgs a) { dec_dn<8, 2>(a); }
 
 // act_quant (tf_dsn_act_quant's codes and scales, the same arithmetic) for decode launches: an ordinary launch that
 // lets the next kernel (a decode tensor-core kernel, launched as a programmatic dependent launch) start its weights'

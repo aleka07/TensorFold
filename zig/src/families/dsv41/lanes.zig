@@ -32,6 +32,8 @@ const max_rows = round.max_rows;
 
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
 pub const window_rows = 6;
+/// Widest solo unmasked verbatim copy-burst window (fits inside existing ring_extra=16 window ring and 64-slot raw ring).
+pub const max_copy_rows: u32 = 16;
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
@@ -414,9 +416,18 @@ pub const Lanes = struct {
     first_row: []f32 = &.{},
     first_of: ?*const lanes.Stream = null,
     masked: []f32 = &.{},
+    copy_rows: u32 = max_copy_rows, // solo unmasked verbatim copy cap (TF_DS_COPY_ROWS, default 16, 0 -> 6)
+    suppress_copy_pass: bool = true, // skip redundant solo DSpark pass on cached copy hit (0 when TF_DS_COPY_ROWS=0 or TF_DS_COPY_SUPPRESS=0)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
-        var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        const cr = copyRowsEnv();
+        var ln: Lanes = .{
+            .gpa = gpa,
+            .m = m,
+            .peer = if (m.world > 1) m.peer() else null,
+            .copy_rows = cr.rows,
+            .suppress_copy_pass = copySuppressEnv(cr.enabled),
+        };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -471,6 +482,8 @@ pub const Lanes = struct {
         const drafting = self.m.drafting();
         return .{
             .exact_width = window_rows,
+            .copy_width = self.copy_rows,
+            .suppress_copy_pass = self.suppress_copy_pass,
             .gpu_tokens = false,
             .mtp = drafting,
             .speculate = drafting,
@@ -489,6 +502,23 @@ pub const Lanes = struct {
             .pass_ms = passMs(),
             .draft_row_ms = draftRowMs(),
         };
+    }
+
+    /// TF_DS_COPY_ROWS=N (default 16, clamped to window_rows..16; 0 disables solo copy widening & pass suppression).
+    fn copyRowsEnv() struct { rows: u32, enabled: bool } {
+        const v = std.c.getenv("TF_DS_COPY_ROWS") orelse return .{ .rows = max_copy_rows, .enabled = true };
+        const raw = std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(v), " "), 10) catch return .{ .rows = max_copy_rows, .enabled = true };
+        if (raw == 0) return .{ .rows = window_rows, .enabled = false };
+        return .{ .rows = @max(window_rows, @min(raw, max_copy_rows)), .enabled = true };
+    }
+
+    /// TF_DS_COPY_SUPPRESS=0 disables solo DSpark pass suppression on cached copy hits (default: follows copy_rows enabled).
+    fn copySuppressEnv(default_on: bool) bool {
+        const v = std.c.getenv("TF_DS_COPY_SUPPRESS") orelse return default_on;
+        const s = std.mem.trim(u8, std.mem.span(v), " ");
+        if (std.mem.eql(u8, s, "0")) return false;
+        if (std.mem.eql(u8, s, "1")) return true;
+        return default_on;
     }
 
     /// TF_DS_PREPASS=1: the decode plan's A2 pre-pass choice (core/lanes/depth.zig Rule.prepassSelect). Unset or any other value: off.
@@ -882,7 +912,8 @@ pub const Lanes = struct {
             if (w.parents != null) return error.TreesNotBuilt;
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            const row_limit: usize = if (w.copy and windows.len == 1 and w.masks.len == 0 and w.held == 0) self.copy_rows else window_rows;
+            if (rows > row_limit) return error.WindowTooWide;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -893,8 +924,38 @@ pub const Lanes = struct {
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
+        // L4b-exact: decide exact local argmax / top-K vs full-logits head reduction before broadcasting .verify.
+        // Grammar-masked rows stay strictly on the existing full-logits path.
+        var greedy = !masked;
+        for (windows) |w| {
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+        }
+        var cand_count: usize = 0;
+        if (!greedy and !masked and (m.head_local_topk or candOn())) {
+            cand_count = 1;
+            for (windows) |w| if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                if (sm.top_k == 0 or sampling.candidateCount(m.vocab, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }) > sampling.max_candidates) {
+                    cand_count = 0;
+                    break;
+                }
+                cand_count = @max(cand_count, sampling.candidateCount(m.vocab, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }));
+            };
+        }
+        const head_mode: round.HeadMode = if (!m.head_local_topk or masked)
+            .full
+        else if (greedy)
+            .greedy_local
+        else if (cand_count > 0)
+            .topk_local
+        else
+            .full;
+        const wire_cand: u8 = if (head_mode == .topk_local) @intCast(cand_count) else 0;
         const t0 = m.now();
         if (try self.begin(.verify)) {
+            try self.wire.int(gpa, u8, @intFromEnum(head_mode));
+            try self.wire.int(gpa, u8, wire_cand);
             try self.wire.int(gpa, u32, @intCast(windows.len));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
@@ -908,30 +969,18 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
+        try m.verify(rows, self.built.absorb[0..windows.len], head_mode, cand_count);
         const t2 = m.now();
-        // every row greedy and none masked: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = !masked;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        // Track B (TF_DS_SAMPLE_CAND=1): a sampled round's rows as their first candidates from the GPU (the host's
-        // draws read only those; sampling.sampleCandidates), the whole logits only when a row needs them
-        var cand_count: usize = 0;
-        if (!greedy and !masked and candOn()) { // a masked row is drawn from its whole row
-            cand_count = 1;
-            for (windows) |w| if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                if (sm.top_k == 0 or sampling.candidateCount(m.vocab, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }) > sampling.max_candidates) {
-                    cand_count = 0;
-                    break;
-                }
-                cand_count = @max(cand_count, sampling.candidateCount(m.vocab, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }));
-            };
-        }
-        const cand = if (cand_count > 0) try m.roundCandidates(rows.ids.len, cand_count) else null;
+        const tokens: []const u32 = if (greedy)
+            (if (head_mode == .greedy_local) try m.roundArgmaxLocal(rows.ids.len) else try m.roundArgmax(rows.ids.len))
+        else
+            &.{};
+        const cand = if (head_mode == .topk_local and !m.head_local_fallback)
+            try m.roundCandidatesLocal(rows.ids.len, cand_count)
+        else if (head_mode == .full and cand_count > 0 and candOn())
+            try m.roundCandidates(rows.ids.len, cand_count)
+        else
+            null;
         var whole = cand == null;
         if (cand) |cd| for (cd.flags) |fl| {
             whole = whole or fl != 0;
@@ -1301,6 +1350,14 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 _ = m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay) catch |err| refused(err);
             },
             .verify => {
+                const head_mode: round.HeadMode = switch (try r.int(u8)) {
+                    0 => .full,
+                    1 => .greedy_local,
+                    2 => .topk_local,
+                    else => return error.BadFrame,
+                };
+                const cand_count: usize = try r.int(u8);
+                if (head_mode == .topk_local and (cand_count == 0 or cand_count > sampling.max_candidates)) return error.BadFrame;
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
@@ -1314,7 +1371,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                m.verify(rows, built.absorb[0..nw]) catch |err| refused(err);
+                m.verify(rows, built.absorb[0..nw], head_mode, cand_count) catch |err| refused(err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
@@ -1597,4 +1654,66 @@ test "L1a Guardrail 5: chunkStepSize respects alone, first chunk, marks, image s
     try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(4096, 0, len, last_end, no_marks, &spans, 4096, true)); // 4096..6144
     try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(6144, 0, len, last_end, no_marks, &spans, 4096, true)); // 6144..8192
     try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(8192, 0, len, last_end, no_marks, &spans, 4096, true)); // 8192..12288
+}
+
+test "L3 ring-wrap boundary: 16-row copy window never clobbers window ring (144) or ratio-2 raw ring (64)" {
+    const prompt_mod = @import("prompt.zig");
+    const window: usize = 128;
+    const ring_rows: usize = window + prompt_mod.ring_extra; // 144
+    const raw_rows: usize = prompt_mod.raw_rows; // 64
+    const W: usize = max_copy_rows; // 16
+    try std.testing.expectEqual(@as(usize, 144), ring_rows);
+    try std.testing.expectEqual(@as(usize, 64), raw_rows);
+    try std.testing.expectEqual(@as(usize, 16), W);
+    // Test across wrap boundaries (including start = 127, 128, 143, 144, 10000)
+    for ([_]usize{ 0, 1, 63, 64, 127, 128, 130, 143, 144, 287, 10000 }) |start| {
+        const lo = start -| (window - 1);
+        var seen_ring: [ring_rows]bool = @splat(false);
+        for (lo..start + W) |pos| {
+            const slot = pos % ring_rows;
+            // Every live window position [lo .. start + W) must occupy a distinct slot in the 144-slot ring
+            try std.testing.expect(!seen_ring[slot]);
+            seen_ring[slot] = true;
+        }
+        // Ratio-2 raw ring: positions [(start & ~1) .. start + W) must occupy distinct slots in 64-slot raw ring
+        var seen_raw: [raw_rows]bool = @splat(false);
+        const raw_lo = start & ~@as(usize, 1);
+        for (raw_lo..start + W) |pos| {
+            const slot = pos % raw_rows;
+            try std.testing.expect(!seen_raw[slot]);
+            seen_raw[slot] = true;
+        }
+    }
+}
+
+test "L4b-exact verify wire frame carries head_mode and cand_count cleanly" {
+    const gpa = std.testing.allocator;
+    var w: Wire = .{};
+    defer w.deinit(gpa);
+    try w.begin(gpa, .verify, 42);
+    try w.int(gpa, u8, @intFromEnum(round.HeadMode.topk_local));
+    try w.int(gpa, u8, 58);
+    try w.int(gpa, u32, 1);
+    try w.int(gpa, u32, 0);
+    try w.int(gpa, u64, 0);
+    try w.int(gpa, u64, 4096);
+    try w.int(gpa, u64, 100);
+    try w.int(gpa, u8, 1);
+    try w.ids(gpa, &.{ 11, 22, 33 });
+
+    var r: Reader = .{ .b = w.buf.items };
+    try std.testing.expectEqual(@as(u8, @backingInt(Kind.verify)), try r.int(u8));
+    try std.testing.expectEqual(@as(u64, 42), try r.int(u64));
+    try std.testing.expectEqual(@as(u8, @intFromEnum(round.HeadMode.topk_local)), try r.int(u8));
+    try std.testing.expectEqual(@as(u8, 58), try r.int(u8));
+    try std.testing.expectEqual(@as(u32, 1), try r.int(u32));
+    try std.testing.expectEqual(@as(u32, 0), try r.int(u32));
+    try std.testing.expectEqual(@as(u64, 0), try r.int(u64));
+    try std.testing.expectEqual(@as(u64, 4096), try r.int(u64));
+    try std.testing.expectEqual(@as(u64, 100), try r.int(u64));
+    try std.testing.expectEqual(@as(u8, 1), try r.int(u8));
+    var got: std.ArrayList(i32) = .empty;
+    defer got.deinit(gpa);
+    try r.ids(gpa, &got);
+    try std.testing.expectEqualSlices(i32, &.{ 11, 22, 33 }, got.items);
 }

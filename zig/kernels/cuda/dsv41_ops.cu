@@ -539,6 +539,257 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_top_cand_rows_kernel(co
     flags[blockIdx.x] = 0;
 }
 
+// L4b-exact: local argmax on a rank's vocabulary shard [rows, n] (global ids vocab_lo .. vocab_lo + n - 1),
+// packing 16 B/row (4 x u32 = 1 float4 for all4 RDMA): [val_bits, global_id, row0_is_nan, 0].
+// Matches tf_ds_argmax_rows_kernel / sampling.argmax 0-ULP including NaN and tie-breaking by lowest global id.
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_local_argmax_rows_kernel(const float* logits,
+                                                                                  unsigned long long ld, int n,
+                                                                                  int vocab_lo, unsigned* pkt) {
+    const float* row = logits + (unsigned long long)blockIdx.x * ld;
+    const float ninf = -__int_as_float(0x7f800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = row[i];
+        const int gid = vocab_lo + i;
+        if (v == v && (v > bv || (v == bv && gid < bi))) {
+            bv = v;
+            bi = gid;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int nw = (blockDim.x + 31) >> 5;
+    bv = lane < nw ? sv[lane] : ninf;
+    bi = lane < nw ? si[lane] : 0x7fffffff;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        unsigned* o = pkt + (size_t)blockIdx.x * 4;
+        o[0] = __float_as_uint(bv);
+        o[1] = (unsigned)bi;
+        o[2] = (vocab_lo == 0 && n > 0 && row[0] != row[0]) ? 1u : 0u;
+        o[3] = 0u;
+    }
+}
+
+// L4b-exact: merge gathered [world, rows, 4] u32 local argmax packets into global [rows] u32.
+// Independent of rank ordering in `gathered` because each packet carries exact global token id and row[0] NaN bit.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_merge_argmax_rows_kernel(const unsigned* gathered, int world,
+                                                                                 int rows, unsigned* out) {
+    const int r = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= rows) return;
+    const float ninf = -__int_as_float(0x7f800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    bool row0_nan = false;
+    for (int s = 0; s < world; ++s) {
+        const unsigned* p = gathered + ((size_t)s * rows + (size_t)r) * 4;
+        if (p[2] != 0u) row0_nan = true;
+        const int oi = (int)p[1];
+        if (oi != 0x7fffffff) {
+            const float ov = __uint_as_float(p[0]);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+    }
+    out[r] = row0_nan ? 0u : (unsigned)bi;
+}
+
+// L4b-exact: exact radix-select local top-K (K <= 64) on a rank's vocabulary shard [rows, n] BEFORE all4 RDMA gather.
+// Packs each row into `pkt_u32` u32 words (multiple of 4 = 16B aligned, max 132 u32 = 528 B):
+//   p[0] = flag (0 ok, 1 NaN, 2 > kTies local ties), p[1] = k,
+//   p[2 + 2*a] = __float_as_uint(val[a]), p[2 + 2*a + 1] = (unsigned)(vocab_lo + local_id[a]).
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_local_top_cand_rows_kernel(const float* logits,
+                                                                                    unsigned long long ld, int n,
+                                                                                    int vocab_lo, int count,
+                                                                                    int pkt_u32, unsigned* pkt) {
+    constexpr int kTies = 2048, kWarps = 32;
+    __shared__ unsigned whist[kWarps][256];
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_prefix, s_mask, s_left, s_above, s_ties;
+    __shared__ float c_val[64];
+    __shared__ int c_id[64];
+    __shared__ int t_id[kTies];
+    const float* row = logits + (unsigned long long)blockIdx.x * ld;
+    unsigned* out_p = pkt + (size_t)blockIdx.x * (size_t)pkt_u32;
+    const int k = count < n ? count : n;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (threadIdx.x == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_left = (unsigned)k;
+        s_above = 0u;
+        s_ties = 0u;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = threadIdx.x; b < kWarps * 256; b += blockDim.x) (&whist[0][0])[b] = 0u;
+        __syncthreads();
+        const unsigned prefix = s_prefix, mask = s_mask;
+        bool nan = false;
+        const int trips = (n + (int)blockDim.x - 1) / (int)blockDim.x;
+        for (int t = 0; t < trips; t++) {
+            const int i = t * (int)blockDim.x + (int)threadIdx.x;
+            unsigned bin = 256u;
+            if (i < n) {
+                const float v = row[i];
+                if (shift == 24) nan |= v != v;
+                const unsigned key = cand_key(v);
+                if ((key & mask) == prefix) bin = (key >> shift) & 255u;
+            }
+            const unsigned peers = __match_any_sync(0xffffffffu, bin);
+            if (bin != 256u && lane == __ffs(peers) - 1) atomicAdd(&whist[warp][bin], (unsigned)__popc(peers));
+        }
+        if (shift == 24 && __syncthreads_or(nan)) {
+            if (threadIdx.x == 0) {
+                out_p[0] = 1u;
+                out_p[1] = 0u;
+            }
+            return;
+        }
+        __syncthreads();
+        for (int b = threadIdx.x; b < 256; b += blockDim.x) {
+            unsigned sum = 0u;
+            for (int w = 0; w < kWarps; w++) sum += whist[w][b];
+            hist[b] = sum;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned left = s_left, above = 0u;
+            int b = 255;
+            for (; b > 0; b--) {
+                if (above + hist[b] >= left) break;
+                above += hist[b];
+            }
+            s_left = left - above;
+            s_prefix = prefix | ((unsigned)b << shift);
+            s_mask = mask | (255u << shift);
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_prefix;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const unsigned key = cand_key(row[i]);
+        if (key > cut) {
+            const unsigned at = atomicAdd(&s_above, 1u);
+            if (at < 64u) {
+                c_val[at] = row[i];
+                c_id[at] = i;
+            }
+        } else if (key == cut) {
+            const unsigned at = atomicAdd(&s_ties, 1u);
+            if (at < (unsigned)kTies) t_id[at] = i;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    const unsigned above = s_above, ties = s_ties, left = s_left;
+    if (ties > (unsigned)kTies || above + left != (unsigned)k) {
+        out_p[0] = 2u;
+        out_p[1] = 0u;
+        return;
+    }
+    for (unsigned j = 0; j < left; j++) {
+        unsigned best = j;
+        for (unsigned q = j + 1; q < ties; q++)
+            if (t_id[q] < t_id[best]) best = q;
+        const int tmp = t_id[j];
+        t_id[j] = t_id[best];
+        t_id[best] = tmp;
+        c_val[above + j] = row[t_id[j]];
+        c_id[above + j] = t_id[j];
+    }
+    for (int a = 1; a < k; a++) {
+        const float v = c_val[a];
+        const int id = c_id[a];
+        int b = a;
+        while (b > 0 && cand_before(v, id, c_val[b - 1], c_id[b - 1])) {
+            c_val[b] = c_val[b - 1];
+            c_id[b] = c_id[b - 1];
+            b--;
+        }
+        c_val[b] = v;
+        c_id[b] = id;
+    }
+    out_p[0] = 0u;
+    out_p[1] = (unsigned)k;
+    for (int a = 0; a < k; a++) {
+        out_p[2 + 2 * a] = __float_as_uint(c_val[a]);
+        out_p[2 + 2 * a + 1] = (unsigned)(vocab_lo + c_id[a]);
+    }
+    for (int w = 2 + 2 * k; w < pkt_u32; w++) out_p[w] = 0u;
+}
+
+// L4b-exact: exact K-way merge of gathered [world, rows, pkt_u32] local top-K packets into [rows, count] vals & ids.
+// 1 warp per row; shared cursor table avoids any local-memory stack frame or register spills.
+extern "C" __global__ void __launch_bounds__(32) tf_ds_merge_top_cand_rows_kernel(const unsigned* gathered, int world,
+                                                                                  int rows, int count, int pkt_u32,
+                                                                                  float* vals, long long* ids,
+                                                                                  int* flags) {
+    __shared__ int pos[8];
+    __shared__ int len[8];
+    const int r = (int)blockIdx.x;
+    if (r >= rows || threadIdx.x != 0) return;
+    int fl = 0;
+    for (int s = 0; s < world; ++s) {
+        const unsigned* p = gathered + ((size_t)s * (size_t)rows + (size_t)r) * (size_t)pkt_u32;
+        const int f = (int)p[0];
+        if (f != 0 && (fl == 0 || f == 1)) fl = f;
+        pos[s] = 0;
+        len[s] = (int)p[1];
+    }
+    if (fl != 0) {
+        flags[r] = fl;
+        return;
+    }
+    for (int out_i = 0; out_i < count; ++out_i) {
+        int best_s = -1;
+        float best_v = 0.0f;
+        long long best_id = 0;
+        for (int s = 0; s < world; ++s) {
+            const int cur = pos[s];
+            if (cur >= len[s]) continue;
+            const unsigned* p = gathered + ((size_t)s * (size_t)rows + (size_t)r) * (size_t)pkt_u32;
+            const float v = __uint_as_float(p[2 + 2 * cur]);
+            const long long id = (long long)p[2 + 2 * cur + 1];
+            if (best_s < 0 || cand_before(v, id, best_v, best_id)) {
+                best_s = s;
+                best_v = v;
+                best_id = id;
+            }
+        }
+        if (best_s < 0) break;
+        vals[(size_t)r * (size_t)count + out_i] = best_v;
+        ids[(size_t)r * (size_t)count + out_i] = best_id;
+        pos[best_s] += 1;
+    }
+    flags[r] = 0;
+}
+
 // ---- the vision tower (vit.zig): DeepSeek's ViT and aligner as the served lane runs them on torch, each torch op its
 // own rounding point (this file builds with --fmad=false, so a product and a sum stay two roundings).
 
