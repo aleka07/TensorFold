@@ -230,11 +230,12 @@ pub const Launches = struct {
         }.f;
         const sm90 = attr(d, dev, .compute_capability_major) >= 9;
         const l2 = attr(d, dev, .l2_cache_size);
-        const pf = sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH", false);
+        const l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false);
+        const pf = !l2_stage and sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH", false);
         return .{
             .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
             .l2_prefetch = if (pf) l2 / 2 else 0,
-            .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false),
+            .l2_stage = l2_stage,
             .l2 = l2,
             .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
         };
@@ -2145,10 +2146,9 @@ pub const Forward = struct {
                     try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
                 }
                 try s.wait(sd.join);
-                // TF_INKLING2_L2_STAGE: decode calls stage this layer's 8-bit o into L2 from the side stream beside prep and
-                // attention, which move little memory (o runs ~1.9x faster from L2 on GB10, tools/l2_gate). Hints only. Not
-                // on the last layer: the next layer's side-stream join brings every fork back to the main stream.
-                if (f.decode and f.m.launches.l2_stage and i + 1 < f.w.layers.len) switch (a.o) {
+                // TF_INKLING2_L2_STAGE: decode calls stage this layer's 8-bit/4-bit o into L2 from the side stream beside
+                // prep and attention (hints only; post-loop join below closes layer 47 cleanly for CUDA graph capture).
+                if (f.decode and f.m.launches.l2_stage) switch (a.o) {
                     .q8 => |q| {
                         try sd.fork.record(s);
                         try sd.stream.wait(sd.fork);
@@ -2248,7 +2248,7 @@ pub const Forward = struct {
                     try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
                 }
                 // TF_INKLING2_L2_STAGE: and the router's bf16 rows beside the exchange, the conv and the mlp mix
-                if (f.decode and f.m.launches.l2_stage and i + 1 < f.w.layers.len) {
+                if (f.decode and f.m.launches.l2_stage) {
                     try sd.fork.record(s);
                     try sd.stream.wait(sd.fork);
                     try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
@@ -2507,6 +2507,11 @@ pub const Forward = struct {
                 try prof.mark(.mix_conv);
                 try f.convRun(.{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams, p);
             }
+        }
+        // Close layer 47's L2_STAGE side-stream fork before all post-loop taps and early returns (graph capture safety).
+        if (f.decode and f.m.launches.l2_stage) {
+            try f.m.side.join.record(f.m.side.stream);
+            try s.wait(f.m.side.join);
         }
         try prof.mark(.other);
         try prof.end48L();
