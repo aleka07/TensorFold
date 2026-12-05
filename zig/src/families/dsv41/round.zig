@@ -96,6 +96,22 @@ pub const Window = struct { row: usize, n: usize, seq: []const i32 };
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
 const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
 
+/// L4b-exact: how the round's lm_head output `rd.hl` is reduced and gathered across ranks after Stretch 2's graph.
+pub const HeadMode = enum(u8) {
+    full = 0, // full-logits gather into rd.logits (grammar-masked, probe, top_k=0/large, or TF_DS_HEAD_LOCAL_TOPK=0)
+    greedy_local = 1, // exact local argmax -> 16 B/row allGather -> merge into amax
+    topk_local = 2, // exact local top-K (K <= 64) -> <=528 B/row allGather -> merge into cand_{vals,ids,flags}
+};
+
+pub const HeadOut = struct {
+    mode: HeadMode = .full,
+    cand_count: usize = 0,
+    amax: u64 = 0,
+    cand_vals: u64 = 0,
+    cand_ids: u64 = 0,
+    cand_flags: u64 = 0,
+};
+
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
 pub const Round = struct {
     r: usize = 0,
@@ -175,6 +191,9 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    head_pkt_local: u64, // L4b-exact: [R, <=528 B] local argmax/top-K packets
+    head_pkt_gather: u64, // L4b-exact: [comm.world, R, <=528 B] gathered packets in NCCL rank order
+    head_out: HeadOut = .{},
     taps: u64, // bf16 [R, taps * D]
     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
     wo_suh: []u64,
@@ -309,6 +328,10 @@ pub const Round = struct {
         rd.hl = try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
+        const max_pkt_bytes = ops_mod.Ops.localCandPktU32(64) * 4;
+        rd.head_pkt_local = try a.take(R * max_pkt_bytes);
+        rd.head_pkt_gather = try a.take(e.comm.world * R * max_pkt_bytes);
+        rd.head_out = .{};
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
@@ -1137,9 +1160,54 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         ahead = true;
         li = end;
     }
-    if (graphs != null) {
-        try Probe.check(probe, .logits, w.layers.len, rd.logits);
-        if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+    try finishHead(e, rd, probe);
+    if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+}
+
+/// Materialize full [R, vocab] logits into `rd.logits` from intact local shard `rd.hl` (full path and lockstep fallback).
+pub fn materializeLogits(e: *const Engine, rd: *Round, probe: ?Probe) !void {
+    const w = e.w;
+    const R = rd.r;
+    const hn: usize = w.head.n;
+    const hh = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
+    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
+    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    try rd.mark(e, .head);
+    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+}
+
+/// Post-graph head completion: full logits (when masked, probed, top_k=0/large, or disabled), exact local argmax (K=1),
+/// or exact local top-K (K <= 64) reduced locally BEFORE 4-rank gather and merged deterministically with global IDs.
+fn finishHead(e: *const Engine, rd: *Round, probe: ?Probe) !void {
+    const ho = rd.head_out;
+    if (probe != null or ho.mode == .full) return materializeLogits(e, rd, probe);
+    const R = rd.r;
+    const hn: usize = e.w.head.n;
+    const world: usize = e.comm.world;
+    switch (ho.mode) {
+        .full => unreachable,
+        .greedy_local => {
+            try e.ops.localArgmaxRows(e.s, rd.hl, hn, hn, e.w.vocab_lo, R, rd.head_pkt_local);
+            const src = if (world > 1) blk: {
+                if (e.two) |tw| try tw.allGather4(e, rd.head_pkt_local, rd.head_pkt_gather, R, 16) else try e.gatherF32(rd.head_pkt_local, rd.head_pkt_gather, R * 4);
+                break :blk rd.head_pkt_gather;
+            } else rd.head_pkt_local;
+            try e.ops.mergeArgmaxRows(e.s, src, world, R, ho.amax);
+            try rd.mark(e, .head);
+        },
+        .topk_local => {
+            const count = ho.cand_count;
+            const pkt_u32 = ops_mod.Ops.localCandPktU32(count);
+            const pkt_bytes = pkt_u32 * 4;
+            try e.ops.localTopCandRows(e.s, rd.hl, hn, hn, e.w.vocab_lo, R, count, pkt_u32, rd.head_pkt_local);
+            const src = if (world > 1) blk: {
+                if (e.two) |tw| try tw.allGather4(e, rd.head_pkt_local, rd.head_pkt_gather, R, pkt_bytes) else try e.gatherF32(rd.head_pkt_local, rd.head_pkt_gather, R * pkt_u32);
+                break :blk rd.head_pkt_gather;
+            } else rd.head_pkt_local;
+            try e.ops.mergeTopCandRows(e.s, src, world, R, count, pkt_u32, ho.cand_vals, ho.cand_ids, ho.cand_flags);
+            try rd.mark(e, .head);
+        },
     }
 }
 
@@ -1217,18 +1285,12 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
-    // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
+    // the head projection on every row into local shard rd.hl (identical across full/greedy_local/topk_local;
+    // the gather/merge runs in finishHead post-graph so round.Graphs needs no mode-specific captures)
     try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
     const hn: usize = w.head.n;
     try prompt.groupedDecode(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, rd.hl);
-    const hh = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
-    try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
-    if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
@@ -1294,6 +1356,49 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
         if (eh.io != null) eh.t_hash += stamp(eh) - t0;
         return;
     }
+    if (eh.dec) |dec| {
+        // L4c: decode-only double-buffered pinned staging guarded by per-slot CUDA event + RAM LRU cache.
+        const m = R * k;
+        for (c.engram_layers.slice(), 0..) |li, j| {
+            const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
+            const b = dec.cur_buf[j];
+            dec.cur_buf[j] ^= 1;
+            dec.active_buf[j] = b;
+            const st = &dec.slots[j][b];
+            // Fence pinned buffer reuse against prior round's async HtoD copy before CPU/AIO touches it.
+            if (st.in_use) {
+                try st.dma_done.synchronize();
+                st.in_use = false;
+            }
+            const f0 = aheadRow(j) * k;
+            var mn: usize = 0;
+            for (0..R) |r| {
+                for (0..k) |q| {
+                    const idx = r * k + q;
+                    const id = eh.hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
+                    eh.flat[f0 + idx] = id;
+                    const dst_w = st.host_w.bytes[idx * dec.row_w ..][0..dec.row_w];
+                    const dst_s = st.host_s.bytes[idx * dec.row_s ..][0..dec.row_s];
+                    const hit = if (dec.caches[j]) |*ca| ca.getSplit(@intCast(id), dst_w, dst_s) else false;
+                    if (!hit) {
+                        dec.miss_ids[j][mn] = id;
+                        dec.miss_dst_w[j][mn] = dst_w.ptr;
+                        dec.miss_dst_s[j][mn] = dst_s.ptr;
+                        mn += 1;
+                    }
+                }
+            }
+            dec.miss_n[j] = mn;
+            if (eh.aio) |aio| {
+                ah.ids[j] = if (mn > 0) try aio.startUnpackedScatter(tbl, dec.miss_ids[j][0..mn], dec.miss_dst_w[j][0..mn], dec.miss_dst_s[j][0..mn]) else 0;
+            } else {
+                ah.ids[j] = 0;
+            }
+            _ = m;
+        }
+        if (eh.io != null) eh.t_hash += stamp(eh) - t0;
+        return;
+    }
     for (c.engram_layers.slice(), 0..) |li, j| {
         const tbl = eh.tables.layers.get(li) orelse return error.MissingEngramTable;
         const f0 = aheadRow(j) * k;
@@ -1317,6 +1422,46 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
         try pr.roundLand(j, ah.R, e.comm, e.s, rd.e_in);
         if (eh.io != null) {
             eh.t_read += stamp(eh) - tp;
+            eh.calls += 1;
+        }
+        return;
+    }
+    if (eh.dec) |dec| {
+        const tbl = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+        const k = eh.hi - eh.lo;
+        const f0 = aheadRow(j) * k;
+        const m = ah.R * k;
+        const mn = dec.miss_n[j];
+        const st = &dec.slots[j][dec.active_buf[j]];
+        const t1 = stamp(eh);
+        if (mn > 0) {
+            if (ah.aio) {
+                try eh.aio.?.wait(ah.ids[j]);
+            } else {
+                const w0 = f0 * tbl.row_w;
+                const s0 = f0 * tbl.row_s;
+                try eh.pool.gather(tbl, dec.miss_ids[j][0..mn], eh.w[w0..][0 .. mn * tbl.row_w], eh.s[s0..][0 .. mn * tbl.row_s]);
+                for (0..mn) |q| {
+                    @memcpy(dec.miss_dst_w[j][q][0..dec.row_w], eh.w[w0 + q * dec.row_w ..][0..dec.row_w]);
+                    @memcpy(dec.miss_dst_s[j][q][0..dec.row_s], eh.s[s0 + q * dec.row_s ..][0..dec.row_s]);
+                }
+            }
+            if (dec.caches[j]) |*ca| {
+                for (0..mn) |q| ca.putSplit(@intCast(dec.miss_ids[j][q]), dec.miss_dst_w[j][q][0..dec.row_w], dec.miss_dst_s[j][q][0..dec.row_s]);
+            }
+        }
+        const t2 = stamp(eh);
+        // Async pinned HtoD of raw FP8 weights & scales -> record slot event -> GPU decode to BF16 (0-ULP vs CPU).
+        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_w[j], st.host_w.bytes.ptr, m * dec.row_w, e.s.handle), "cuMemcpyHtoDAsync");
+        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_s[j], st.host_s.bytes.ptr, m * dec.row_s, e.s.handle), "cuMemcpyHtoDAsync");
+        try st.dma_done.record(e.s);
+        st.in_use = true;
+        const t3 = stamp(eh);
+        try dec.gpu.decodeSplit(e.s, dec.dev_w[j], dec.dev_s[j], rd.e_in, m, dec.dim);
+        if (eh.io != null) {
+            eh.t_read += t2 - t1;
+            eh.t_upload += t3 - t2;
+            eh.t_decode += stamp(eh) - t3;
             eh.calls += 1;
         }
         return;

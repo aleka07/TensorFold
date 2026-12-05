@@ -35,6 +35,7 @@ pub const Who = struct {
     draft_room: i64,
     finished: bool,
     forced: bool,
+    suppress_copy_pass: bool = false,
     granted: ?u32 = null,
     gain: ?f64 = null,
     gain_at: [9]f64 = @splat(0),
@@ -299,7 +300,7 @@ pub const Rule = struct {
         else
             try r.depth(who.*);
         if (who.forced) return 0;
-        if (d != 0 and probe.copy(probe.ptr, who)) return 1;
+        if (d != 0 and probe.copy(probe.ptr, who)) return if (who.suppress_copy_pass) 0 else 1;
         return d;
     }
 

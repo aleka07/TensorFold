@@ -105,6 +105,33 @@ pub const Held = struct {
     parents: ?[]i32 = null,
 };
 
+/// Single-probe cached result of `SuffixLookup.propose()` for one round, avoiding double-mutating proposer silence.
+pub const CachedCopy = struct {
+    valid: bool = false,
+    context_len: usize = 0,
+    pending: ?u32 = null,
+    grammar: ?*const grammar.Constraint = null,
+    mode: ?Mode = null,
+    forced: bool = false,
+    draft_room: i64 = 0,
+    alone: bool = false,
+    admission_epoch: u64 = 0,
+    width: u32 = 0,
+    proposer: ?*anyopaque = null,
+    tokens: std.ArrayList(u32) = .empty, // empty while valid => cached miss
+
+    pub fn invalidate(c: *CachedCopy) void {
+        c.valid = false;
+        c.tokens.clearRetainingCapacity();
+    }
+
+    pub fn deinit(c: *CachedCopy, gpa: Allocator) void {
+        c.tokens.deinit(gpa);
+        c.tokens = .empty;
+        c.valid = false;
+    }
+};
+
 /// An image in the prompt (a vision family's): the span of `tokens` positions from `at` it fills (each position carries
 /// the image token id), and the payload its family's Vision.prepare made, or with `rows` its span's embedding rows
 /// ready (a gate's input).
@@ -206,6 +233,7 @@ pub const Stream = struct {
     gain: ?f64 = null, // the expected landed drafts of its last grant (allocate; depth.Rule.prepassSelect)
     gain_at: [9]f64 = @splat(0), // gain_at[j]: those of its first j granted drafts (j <= granted, 8 at most)
     copy_width: ?u32 = null,
+    copy_cache: CachedCopy = .{},
 
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
         var s: Stream = .{
@@ -237,15 +265,17 @@ pub const Stream = struct {
     }
 
     pub fn deinit(s: *Stream, gpa: Allocator) void {
+        s.dropRoundState(gpa);
+        s.copy_cache.deinit(gpa);
         s.context.deinit(gpa);
         s.force.deinit(gpa);
-        s.dropRoundState(gpa);
     }
 
     /// Forget the round loop's state (Python `_release_stream_state`).
     pub fn dropRoundState(s: *Stream, gpa: Allocator) void {
         if (s.depth) |*d| d.deinit(gpa);
         s.dropHeld(gpa);
+        s.copy_cache.invalidate();
         s.depth = null;
         s.mode = null;
         s.inflight = null;
@@ -305,6 +335,7 @@ pub const Stream = struct {
 
     /// Begin the thinking budget's close: its first token now, the rest forced after it.
     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
+        s.copy_cache.invalidate();
         s.think_open = false;
         s.force.clearRetainingCapacity();
         try s.force.appendSlice(gpa, s.think_close[1..]);
@@ -324,6 +355,7 @@ pub const Stream = struct {
 
     /// Append tokens until the stream finishes; how many landed (a prefix of `tokens`).
     pub fn commit(s: *Stream, gpa: Allocator, tokens: []const u32) !usize {
+        if (tokens.len > 0) s.copy_cache.invalidate();
         var landed: usize = 0;
         for (tokens) |t| {
             if (s.finished) break;

@@ -44,3 +44,16 @@ extern "C" __global__ void tf_dse_decode_kernel(const uint8_t* __restrict__ rec,
     const float x = __fmul_rn(tf_dse_e4m3(src[v]), tf_dse_pow2((int)src[dim + v / 32] - 127));
     out[i] = tf_dse_bf16(x);
 }
+
+// L4c: decode split FP8 weights `w` [m, dim] and E8M0 scales `s` [m, dim / 32] into bf16 `out` [m, dim] (0-ULP vs CPU decodeRow).
+extern "C" __global__ void tf_dse_decode_split_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ s,
+                                                      uint16_t* __restrict__ out, int m, int dim) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long n = (long long)m * dim;
+    if (i >= n) return;
+    const long long row = i / dim;
+    const int v = (int)(i % dim);
+    const int sb = dim >> 5;
+    const float x = __fmul_rn(tf_dse_e4m3(w[i]), tf_dse_pow2((int)s[row * sb + (v >> 5)] - 127));
+    out[i] = tf_dse_bf16(x);
+}

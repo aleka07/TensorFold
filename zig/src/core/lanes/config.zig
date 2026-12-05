@@ -13,7 +13,9 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
 /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
 pub const Model = struct {
     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
+    copy_width: u32 = 0, // widest solo verbatim copy window (0: exact_width); keeps family_width/grammar/forced <= exact_width
     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
+    suppress_copy_pass: bool = false, // skip redundant head pass when a solo stream already has a cached copy hit
     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
     mtp: bool = false, // a draft head is loaded
     speculate: bool = false, // the head can draft from a verify's rows
@@ -39,9 +41,11 @@ pub const Model = struct {
 
 pub const Config = struct {
     family_width: u32,
+    copy_rows: u32,
     max_copy: u32,
     first_copy: u32,
     base_width: u32,
+    suppress_copy_pass: bool = false,
     family_mtp: bool,
     speculate_early: bool,
     pipelined: bool,
@@ -74,9 +78,10 @@ pub const Config = struct {
     pub fn init(gpa: Allocator, m: Model, max_rows: u32, max_draft: u32) !Config {
         if (max_rows < 1) return error.BadMaxRows;
         const width: u32 = @max(1, @min(@max(m.exact_width, 1), max_rows));
-        const max_copy = width - 1;
+        const copy_rows: u32 = @max(width, @min(if (m.copy_width != 0) m.copy_width else width, max_rows));
+        const max_copy = copy_rows - 1;
         const first_rows: i64 = if (m.first_copy_rows != 0) m.first_copy_rows else width;
-        const first_copy: u32 = @intCast(@max(1, @min(@as(i64, max_copy), first_rows - 1)));
+        const first_copy: u32 = @intCast(@max(1, @min(@as(i64, width -| 1), first_rows - 1)));
         const prior = if (m.draft_prior.len > 0) m.draft_prior else &default_prior;
         const streams = width >= 2 and m.streams_exact and m.hidden_rows;
         const batch_rows: u32 = if (m.batch_rows != 0) m.batch_rows else 32;
@@ -103,9 +108,11 @@ pub const Config = struct {
         errdefer gpa.free(depth_prior);
         return .{
             .family_width = width,
+            .copy_rows = copy_rows,
             .max_copy = max_copy,
             .first_copy = first_copy,
             .base_width = @min(width, first_copy + 1),
+            .suppress_copy_pass = m.suppress_copy_pass,
             .family_mtp = m.mtp and width >= 2 and m.speculate,
             .speculate_early = m.speculate_early,
             .pipelined = m.gpu_tokens,

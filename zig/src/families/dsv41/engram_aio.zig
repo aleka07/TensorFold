@@ -299,6 +299,96 @@ pub const Aio = struct {
         return a.submitRecordsLocked(pk, ids, dsts);
     }
 
+    /// L4c: submit unpacked weight + scale reads for `ids` into arbitrary per-row scatter destinations `dst_w[i]` /
+    /// `dst_s[i]` (e.g., cache-miss slots inside pinned decode staging), avoiding heap allocs for `cbs`/`ptrs` when
+    /// `2 * ids.len <= 2048`. Returns batch id (`0` if `ids.len == 0`).
+    fn submitUnpackedScatterLocked(a: *Aio, t: engram_io.Table, ids: []const i64, dst_w: []const [*]u8, dst_s: []const [*]u8) !u64 {
+        const reads = 2 * ids.len;
+        if (reads == 0) return 0;
+        if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
+        if (t.row_w + block > slot or t.row_s + block > slot) return error.RowTooWide;
+        for (ids) |x| if (x < 0 or @as(u64, @intCast(x)) >= t.rows) return error.RowOutOfRange;
+        const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
+        const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
+        while (true) {
+            var busy = false;
+            for (a.live.items) |l| {
+                const b = a.batches.get(l[0]) orelse continue;
+                const lap_lo = a.head -| a.slots;
+                const lap_hi = (a.head + reads) -| a.slots;
+                if (b.left > 0 and l[1] < lap_hi and l[1] + b.n > lap_lo) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) break;
+            a.reap();
+        }
+        const id = a.next_id;
+        a.next_id += 1;
+        var b: Batch = .{
+            .first = a.head,
+            .n = reads,
+            .left = reads,
+            .dst = try a.gpa.alloc(?[*]u8, reads),
+            .skew = try a.gpa.alloc(usize, reads),
+            .bytes = try a.gpa.alloc(usize, reads),
+        };
+        errdefer a.freeBatch(b);
+        var cbs_stack: [2048]Iocb = undefined;
+        var ptrs_stack: [2048]*Iocb = undefined;
+        const heap_cbs = reads > cbs_stack.len;
+        const cbs = if (heap_cbs) try a.gpa.alloc(Iocb, reads) else cbs_stack[0..reads];
+        defer if (heap_cbs) a.gpa.free(cbs);
+        const ptrs = if (heap_cbs) try a.gpa.alloc(*Iocb, reads) else ptrs_stack[0..reads];
+        defer if (heap_cbs) a.gpa.free(ptrs);
+        for (0..reads) |j| {
+            const i = j >> 1;
+            const sc = j & 1 == 1;
+            const rb = if (sc) t.row_s else t.row_w;
+            const row: u64 = @intCast(ids[i]);
+            const off = (if (sc) t.base_s else t.base_w) + row * rb;
+            const lo = std.mem.alignBackward(u64, off, block);
+            b.skew[j] = @intCast(off - lo);
+            b.bytes[j] = rb;
+            b.dst[j] = if (sc) dst_s[i] else dst_w[i];
+            cbs[j] = .{
+                .data = (id << 20) | j,
+                .lio_opcode = cmd_pread,
+                .fildes = @intCast(if (sc) fd_s else fd_w),
+                .buf = @intFromPtr(a.ring[((a.head + j) % a.slots) * slot ..].ptr),
+                .nbytes = std.mem.alignForward(u64, off + rb - lo, block),
+                .offset = @intCast(lo),
+            };
+            ptrs[j] = &cbs[j];
+        }
+        try a.batches.put(a.gpa, id, b);
+        errdefer _ = a.batches.remove(id);
+        try a.live.append(a.gpa, .{ id, b.first });
+        a.head += reads;
+        var sent: usize = 0;
+        while (sent < reads) {
+            const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
+            if (r <= 0) {
+                const bp = a.batches.getPtr(id).?;
+                bp.left -= reads - sent;
+                bp.failed = true;
+                break;
+            }
+            sent += @intCast(r);
+        }
+        return id;
+    }
+
+    /// Submit unpacked misses for `ids` landing directly into `dst_w[i]` / `dst_s[i]`; empty `ids` returns 0.
+    pub fn startUnpackedScatter(a: *Aio, t: engram_io.Table, ids: []const i64, dst_w: []const [*]u8, dst_s: []const [*]u8) !u64 {
+        if (dst_w.len != ids.len or dst_s.len != ids.len) return error.BadSize;
+        if (ids.len == 0) return 0;
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        return a.submitUnpackedScatterLocked(t, ids, dst_w, dst_s);
+    }
+
     /// Submit rows `ids` of table `t` (weight and scale rows), landing in out_w ([ids.len, row_w]) and out_s as they
     /// complete (keep both alive until `wait` returns). Returns the batch id.
     pub fn start(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !u64 {
@@ -386,4 +476,22 @@ test "AIO rows equal the pool's, across a ring that wraps" {
     var big_s: [9 * 3]u8 = undefined;
     const nine: [9]i64 = @splat(0);
     try std.testing.expectError(error.TooManyRows, aio.start(tab, &nine, &big_w, &big_s));
+
+    // L4c: startUnpackedScatter into non-contiguous slots equals Pool.gather
+    const sc_ids = [_]i64{ 5, 199, 42, 299 };
+    var sw: [8 * 100]u8 = @splat(0);
+    var ss: [8 * 3]u8 = @splat(0);
+    const dst_w = [_][*]u8{ sw[1 * 100 ..].ptr, sw[3 * 100 ..].ptr, sw[5 * 100 ..].ptr, sw[7 * 100 ..].ptr };
+    const dst_s = [_][*]u8{ ss[1 * 3 ..].ptr, ss[3 * 3 ..].ptr, ss[5 * 3 ..].ptr, ss[7 * 3 ..].ptr };
+    var want_sw: [4 * 100]u8 = undefined;
+    var want_ss: [4 * 3]u8 = undefined;
+    try pool.gather(tab, &sc_ids, &want_sw, &want_ss);
+    try std.testing.expectEqual(@as(u64, 0), try aio.startUnpackedScatter(tab, &.{}, &.{}, &.{}));
+    const sid = try aio.startUnpackedScatter(tab, &sc_ids, &dst_w, &dst_s);
+    try aio.wait(sid);
+    for (0..4) |i| {
+        const slot_i = 2 * i + 1;
+        try std.testing.expectEqualSlices(u8, want_sw[i * 100 ..][0..100], sw[slot_i * 100 ..][0..100]);
+        try std.testing.expectEqualSlices(u8, want_ss[i * 3 ..][0..3], ss[slot_i * 3 ..][0..3]);
+    }
 }

@@ -139,7 +139,8 @@ pub const Model = struct {
     aio: ?*engram_aio.Aio = null,
     paio: ?*engram_aio.Aio = null, // the prompt chunks' Engram reads, on a ring of their own
     eh: ?prompt.EngramHost = null,
-    erows: ?*engram_rows.Rows = null, // TF_DS_ENGRAM_PACKED: Engram's rows from packed shards (engram_rows.zig)
+    erows: ?*engram_rows.Rows = null,
+    edec: ?*prompt.DecodeEngram = null, // L4c: decode-only event-fenced pinned/GPU Engram + RAM LRU cache // TF_DS_ENGRAM_PACKED: Engram's rows from packed shards (engram_rows.zig)
     host_pos: []i64,
     ids64: []i64,
     vocab: usize,
@@ -177,6 +178,10 @@ pub const Model = struct {
     // world 4: the 2D split's exchanges (prompt2d.zig, TP4's), with the RDMA rings when asked
     two: ?prompt2d.Two = null,
     rdma_rings: ?ring2d.Rings = null,
+    // L4b-exact (TF_DS_HEAD_LOCAL_TOPK, default 1, agreed across all ranks at startup): exact local argmax / top-K
+    // before all4 gather, eliminating the R >= 35 head RDMA-to-NCCL cliff on unmasked rows.
+    head_local_topk: bool = true,
+    head_local_fallback: bool = false,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
@@ -229,12 +234,15 @@ pub const Model = struct {
         m.paio = null;
         m.eh = null;
         m.erows = null;
+        m.edec = null;
         m.rdma_mod = null;
         m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
         m.two = null;
         m.rdma_rings = null;
+        m.head_local_topk = true;
+        m.head_local_fallback = false;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -273,6 +281,7 @@ pub const Model = struct {
         }
         if (std.c.getenv("TF_DS_DRAFT_PROF")) |v| draft.dprof = v[0] == '1';
         if (std.c.getenv("TF_DS_DRAFT_LINK")) |v| draft.pair_link = v[0] != '0';
+        if (std.c.getenv("TF_DS_MARKOV_RDMA")) |v| draft.markov_rdma = v[0] != '0';
         if (std.c.getenv("TF_DS_CONF_CAL")) |v| {
             var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
             draft.conf_cal[0] = std.fmt.parseFloat(f64, it.next() orelse "1") catch return error.BadConfCal;
@@ -396,6 +405,10 @@ pub const Model = struct {
         m.amax = try m.arena.take(round.max_rows * 4);
         m.cand = try m.arena.take(round.max_rows * (sampling.max_candidates * 12 + 4));
         m.eng.agree_flag = try m.arena.take(64); // G0.3: the graph captures' agreement byte
+        const want_head_local = if (std.c.getenv("TF_DS_HEAD_LOCAL_TOPK")) |v| v[0] != '0' else true;
+        m.head_local_topk = try m.eng.agreeAll(want_head_local);
+        draft.markov_rdma = try m.eng.agreeAll(draft.markov_rdma);
+        if (o.rank == 0) std.log.info("decode head_local_topk={s} markov_rdma={s}", .{ if (m.head_local_topk) "on" else "off", if (draft.markov_rdma) "on" else "off" });
         if (o.graphs) m.graphs = round.Graphs.init(gpa);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
@@ -466,6 +479,28 @@ pub const Model = struct {
                     .chunk_dev = try m.arena.take(chunk_rows * sl * rec),
                 });
                 eh.pk = m.erows;
+            } else {
+                // L4c: decode-only event-fenced double-buffered pinned/GPU Engram + unpacked fixed-cap RAM LRU cache.
+                // Prefill keeps its pageable eh.rows / wk_rows / ahead_rows; MXFP4 tables stay on CPU decodeRow.
+                const dec_gpu_on = if (std.c.getenv("TF_DS_DECODE_ENGRAM_GPU")) |v| v[0] != '0' else true;
+                if (dec_gpu_on) {
+                    const mem_mib: usize = if (std.c.getenv("TF_DS_ENGRAM_MEM_MIB")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024 else 1024;
+                    const eh = &m.eh.?;
+                    const k = eh.hi - eh.lo;
+                    m.edec = try prompt.DecodeEngram.init(gpa, d, &m.arena, c, &m.tables.?, k, round.max_rows, mem_mib << 20);
+                    eh.dec = m.edec;
+                    if (o.rank == 0 and m.edec != null) {
+                        var cap_bytes: usize = 0;
+                        for (0..m.edec.?.n_layers) |lj| if (m.edec.?.caches[lj]) |ca| {
+                            cap_bytes += ca.totalBytes();
+                        };
+                        std.log.info("decode GPU Engram enabled: pinned=2x2x({d}+{d})B, ram_lru={d} MiB (0 B disk)", .{
+                            m.edec.?.max_m * m.edec.?.row_w,
+                            m.edec.?.max_m * m.edec.?.row_s,
+                            cap_bytes >> 20,
+                        });
+                    }
+                }
             }
         } else if (c.engram_layers.slice().len > 0) return error.NoEngramTables;
 
@@ -501,6 +536,7 @@ pub const Model = struct {
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         m.rd.dropPar();
+        if (m.edec) |dec| dec.deinit();
         if (m.erows) |r| r.close();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
@@ -918,8 +954,21 @@ pub const Model = struct {
     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, head_mode: round.HeadMode, cand_count: usize) !void {
         const e = &m.eng;
+        const R = rows.ids.len;
+        const d = m.ctx.d;
+        const mc = sampling.max_candidates;
+        const cand_vals_dev = m.cand;
+        const cand_ids_dev = m.cand + round.max_rows * mc * 4;
+        const cand_flags_dev = cand_ids_dev + round.max_rows * mc * 8;
+        m.head_local_fallback = false;
+        m.rd.head_out = switch (head_mode) {
+            .full => .{ .mode = .full },
+            .greedy_local => .{ .mode = .greedy_local, .amax = m.amax },
+            .topk_local => .{ .mode = .topk_local, .cand_count = cand_count, .cand_vals = cand_vals_dev, .cand_ids = cand_ids_dev, .cand_flags = cand_flags_dev },
+        };
+        defer m.rd.head_out = .{};
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.pool_cap, null, if (m.graphs) |*g| g else null);
@@ -930,7 +979,6 @@ pub const Model = struct {
             if (m.timer) |t| try t.finish();
             if (m.rd.clk != 0) {
                 var h: [1 + 2 * round.Round.max_clocks]u64 = undefined;
-                const d = m.ctx.d;
                 try d.check(d.api.cuMemcpyDtoH_v2(&h, m.rd.clk, h.len * 8), "cuMemcpyDtoH");
                 const n = @min(h[0], round.Round.max_clocks);
                 for (1..n) |i| {
@@ -955,6 +1003,22 @@ pub const Model = struct {
         }
         try m.stream.synchronize();
         if (m.erows) |r| try r.roundCheck(); // a stream host step's failed read fails the round
+        if (head_mode == .topk_local) {
+            // Lockstep NaN / >2048-tie fallback on ALL ranks: rd.hl is intact, so all ranks materialize full logits together.
+            try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_flags, cand_flags_dev, R * 4), "cuMemcpyDtoH");
+            var fallback = false;
+            for (m.cand_flags[0..R]) |fl| {
+                if (fl != 0) {
+                    fallback = true;
+                    break;
+                }
+            }
+            if (fallback) {
+                try round.materializeLogits(e, &m.rd, null);
+                try m.stream.synchronize();
+                m.head_local_fallback = true;
+            }
+        }
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 
@@ -997,9 +1061,18 @@ pub const Model = struct {
         return m.amax_host[0..R];
     }
 
+    /// L4b-exact: read back global argmax already merged into m.amax and synchronized inside verify.
+    pub fn roundArgmaxLocal(m: *Model, R: usize) ![]const u32 {
+        const d = m.ctx.d;
+        try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, m.amax, R * 4), "cuMemcpyDtoH");
+        return m.amax_host[0..R];
+    }
+
+    pub const Candidates = struct { vals: []const f32, ids: []const i64, flags: []const i32 };
+
     /// Track B: the round's first `count` candidates a row (sampling.topCandidates' set and order) on the host, from the
     /// device's logits: vals and ids [R, count], flags [R] (non-zero: that row must be read whole, roundLogits).
-    pub fn roundCandidates(m: *Model, R: usize, count: usize) !struct { vals: []const f32, ids: []const i64, flags: []const i32 } {
+    pub fn roundCandidates(m: *Model, R: usize, count: usize) !Candidates {
         const d = m.ctx.d;
         const mc = sampling.max_candidates;
         const vals = m.cand;
@@ -1010,6 +1083,17 @@ pub const Model = struct {
         try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_vals, vals, R * count * 4), "cuMemcpyDtoH");
         try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_ids, ids, R * count * 8), "cuMemcpyDtoH");
         try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_flags, flags, R * 4), "cuMemcpyDtoH");
+        return .{ .vals = m.cand_vals[0 .. R * count], .ids = m.cand_ids[0 .. R * count], .flags = m.cand_flags[0..R] };
+    }
+
+    /// L4b-exact: read back global top-K candidates already merged and synchronized inside verify (flags already on host).
+    pub fn roundCandidatesLocal(m: *Model, R: usize, count: usize) !Candidates {
+        const d = m.ctx.d;
+        const mc = sampling.max_candidates;
+        const vals = m.cand;
+        const ids = m.cand + round.max_rows * mc * 4;
+        try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_vals, vals, R * count * 4), "cuMemcpyDtoH");
+        try d.check(d.api.cuMemcpyDtoH_v2(&m.cand_ids, ids, R * count * 8), "cuMemcpyDtoH");
         return .{ .vals = m.cand_vals[0 .. R * count], .ids = m.cand_ids[0 .. R * count], .flags = m.cand_flags[0..R] };
     }
 

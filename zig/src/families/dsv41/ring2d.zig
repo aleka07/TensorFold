@@ -122,6 +122,30 @@ pub const Rings = struct {
         for (0..2) |rr| dsts[rr] = .{ .ptr = dst + rr * rows * width * esize, .row4 = try float4s(width * esize), .stride4 = try float4s(width * esize) };
         try rs.pair.gatherInto(stream, src, @intCast(rows), try float4s(width * esize), &dsts);
     }
+
+    /// Compute the 4 RDMA gather destinations in NCCL rank order (`nccl[q]` is the NCCL rank of 2D node `q`),
+    /// producing a layout bit-identical to 4-rank NCCL `allGather` under any `TF_DS_2D_ORDER` permutation.
+    pub fn orderedGatherDsts(dst: u64, rows: usize, row_bytes: usize, nccl: [4]u32) ![4]rdma.Ring.Dst {
+        const row4 = try float4s(row_bytes);
+        const slot_bytes: u64 = @as(u64, rows) * @as(u64, row_bytes);
+        var dsts: [4]rdma.Ring.Dst = undefined;
+        for (0..4) |q| {
+            if (nccl[q] >= 4) return error.BadOrder;
+            dsts[q] = .{
+                .ptr = dst + @as(u64, nccl[q]) * slot_bytes,
+                .row4 = row4,
+                .stride4 = row4,
+            };
+        }
+        return dsts;
+    }
+
+    /// All-gather equal-sized 16B-aligned rows from all 4 nodes over `all4` RDMA, writing 2D node `q`'s rows
+    /// at slot `nccl[q]` (`[4, rows, row_bytes]`), matching NCCL `allGather` rank order bit-for-bit.
+    pub fn allGatherOrdered(rs: *const Rings, stream: cuda.Stream, src: u64, dst: u64, rows: usize, row_bytes: usize, nccl: [4]u32) !void {
+        const dsts = try orderedGatherDsts(dst, rows, row_bytes, nccl);
+        try rs.all4.gatherInto(stream, src, @intCast(rows), dsts[rs.g].row4, &dsts);
+    }
 };
 
 /// Where node q's word j of part `kind` lands, for the checks: (TP2 rank, pair) of the node owning it.
@@ -135,4 +159,35 @@ test "a 2D node's ring ranks and members" {
     try std.testing.expectEqual([2]u32{ 0, 1 }, owner(2));
     try std.testing.expectError(error.NotFloat4, Rings.float4s(10));
     try std.testing.expectEqual(@as(u32, 640), try Rings.float4s(2560 * 4));
+}
+
+test "L4a allGatherOrdered maps 2D nodes to exact NCCL slots under 0,1,3,2 and 0,3,1,2" {
+    const base: u64 = 0x10000;
+    const rows: usize = 8;
+    const row_bytes: usize = 16; // MarkovGather float4 per row
+    const slot_bytes: u64 = rows * row_bytes;
+
+    // TF_DS_2D_ORDER=0,1,3,2 -> nccl = {0, 1, 3, 2}
+    const d1 = try Rings.orderedGatherDsts(base, rows, row_bytes, .{ 0, 1, 3, 2 });
+    try std.testing.expectEqual(base + 0 * slot_bytes, d1[0].ptr);
+    try std.testing.expectEqual(base + 1 * slot_bytes, d1[1].ptr);
+    try std.testing.expectEqual(base + 3 * slot_bytes, d1[2].ptr);
+    try std.testing.expectEqual(base + 2 * slot_bytes, d1[3].ptr);
+    for (d1) |x| {
+        try std.testing.expectEqual(@as(u32, 1), x.row4);
+        try std.testing.expectEqual(@as(u64, 1), x.stride4);
+    }
+
+    // TF_DS_2D_ORDER=0,3,1,2 -> nccl = {0, 2, 3, 1}
+    const d2 = try Rings.orderedGatherDsts(base, 48, 528, .{ 0, 2, 3, 1 });
+    const k64_slot: u64 = 48 * 528;
+    try std.testing.expectEqual(base + 0 * k64_slot, d2[0].ptr);
+    try std.testing.expectEqual(base + 2 * k64_slot, d2[1].ptr);
+    try std.testing.expectEqual(base + 3 * k64_slot, d2[2].ptr);
+    try std.testing.expectEqual(base + 1 * k64_slot, d2[3].ptr);
+    try std.testing.expectEqual(@as(u32, 33), d2[0].row4);
+
+    // Reject unaligned rows and invalid ranks
+    try std.testing.expectError(error.NotFloat4, Rings.orderedGatherDsts(base, 4, 12, .{ 0, 1, 3, 2 }));
+    try std.testing.expectError(error.BadOrder, Rings.orderedGatherDsts(base, 4, 16, .{ 0, 1, 4, 2 }));
 }

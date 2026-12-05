@@ -41,6 +41,10 @@ pub const Ops = struct {
     copy16: cuda.Function,
     argmax_rows: cuda.Function,
     top_cand_rows: cuda.Function,
+    local_argmax_rows: cuda.Function,
+    merge_argmax_rows: cuda.Function,
+    local_top_cand_rows: cuda.Function,
+    merge_top_cand_rows: cuda.Function,
     gpu_clock: cuda.Function,
     rest_group: cuda.Function,
     remap_picks: cuda.Function,
@@ -76,6 +80,10 @@ pub const Ops = struct {
             .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
             .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
             .top_cand_rows = try fm.function("tf_ds_top_cand_rows_kernel"),
+            .local_argmax_rows = try fm.function("tf_ds_local_argmax_rows_kernel"),
+            .merge_argmax_rows = try fm.function("tf_ds_merge_argmax_rows_kernel"),
+            .local_top_cand_rows = try fm.function("tf_ds_local_top_cand_rows_kernel"),
+            .merge_top_cand_rows = try fm.function("tf_ds_merge_top_cand_rows_kernel"),
             .gpu_clock = try fm.function("tf_ds_clock_kernel"),
             .rest_group = try fm.function("tf_ds_rest_group_kernel"),
             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
@@ -318,6 +326,65 @@ pub const Ops = struct {
         a.add(ids);
         a.add(flags);
         try go(o.top_cand_rows, s, rows, 1024, &a);
+    }
+
+    /// 16B-aligned uint32 words per row for `localTopCandRows`: 2 header words + 2 * count payload words, rounded up to 4.
+    pub fn localCandPktU32(count: usize) usize {
+        return ((2 * count + 2 + 3) / 4) * 4;
+    }
+
+    /// L4b-exact: per-rank local argmax over shard [rows, n] (global ids vocab_lo..vocab_lo+n-1) into pkt [rows, 4] u32 (16 B/row).
+    pub fn localArgmaxRows(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, vocab_lo: usize, rows: usize, pkt: u64) !void {
+        if (rows == 0 or n == 0) return;
+        var a: cuda.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intCast(vocab_lo)));
+        a.add(pkt);
+        try go(o.local_argmax_rows, s, rows, 1024, &a);
+    }
+
+    /// L4b-exact: merge gathered [world, rows, 4] u32 local argmax packets into exact global [rows] u32.
+    pub fn mergeArgmaxRows(o: *const Ops, s: cuda.Stream, gathered: u64, world: usize, rows: usize, out: u64) !void {
+        if (rows == 0) return;
+        var a: cuda.Args = .{};
+        a.add(gathered);
+        a.add(@as(c_int, @intCast(world)));
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(out);
+        try go(o.merge_argmax_rows, s, blocks(rows, 256), 256, &a);
+    }
+
+    /// L4b-exact: per-rank exact local top-K (K <= 64) over shard [rows, n] into pkt [rows, pkt_u32] u32 (16B-aligned).
+    pub fn localTopCandRows(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, vocab_lo: usize, rows: usize, count: usize, pkt_u32: usize, pkt: u64) !void {
+        if (rows == 0 or n == 0) return;
+        if (count == 0 or count > 64) return error.TooManyCandidates;
+        var a: cuda.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intCast(vocab_lo)));
+        a.add(@as(c_int, @intCast(count)));
+        a.add(@as(c_int, @intCast(pkt_u32)));
+        a.add(pkt);
+        try go(o.local_top_cand_rows, s, rows, 1024, &a);
+    }
+
+    /// L4b-exact: exact K-way merge of gathered [world, rows, pkt_u32] local top-K packets into [rows, count] vals/ids & flags.
+    pub fn mergeTopCandRows(o: *const Ops, s: cuda.Stream, gathered: u64, world: usize, rows: usize, count: usize, pkt_u32: usize, vals: u64, ids: u64, flags: u64) !void {
+        if (rows == 0) return;
+        if (count == 0 or count > 64 or world == 0 or world > 8) return error.TooManyCandidates;
+        var a: cuda.Args = .{};
+        a.add(gathered);
+        a.add(@as(c_int, @intCast(world)));
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(count)));
+        a.add(@as(c_int, @intCast(pkt_u32)));
+        a.add(vals);
+        a.add(ids);
+        a.add(flags);
+        try go(o.merge_top_cand_rows, s, rows, 32, &a);
     }
 
     /// A parity split's rest grouping (experts2d _rest_group_kernel): the places of (uids, count, members [maxu, maxm])

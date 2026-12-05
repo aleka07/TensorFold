@@ -231,6 +231,12 @@ pub const Kernels = struct {
     // the decode tensor-core kernels (tf_dsn_dec_*): [kind][row groups 1, 2, 4, 8], kinds fp8, fp4, bf16 (DecArgs), gate /
     // up (GuArgs), down (DnArgs); the cross-CTA split's counters (int zeros, each launch leaves them zero)
     dec: [5][4]cuda.Function,
+    // L4c: routed-only RG=1 + shared-only RG={2,4,8} (indexed by decRg(r) - 1) for R > 8 MoE split
+    dec_gu_routed_r1: cuda.Function,
+    dec_dn_routed_r1: cuda.Function,
+    dec_gu_shared: [3]cuda.Function, // r2, r4, r8
+    dec_dn_shared: [3]cuda.Function, // r2, r4, r8
+    split_shared: bool, // TF_DS_MOE_SPLIT_SHARED (default 1; 0: single legacy dec_gu/dec_dn launch)
     dec_group: cuda.Function, // a decode launch's grouping in one CTA
     dec_quant: cuda.Function, // act_quant for decode launches (a programmatic dependent launch)
     dec_l2pf: cuda.Function, // the active experts' down weights into L2 (beside the 2D exchange)
@@ -268,11 +274,33 @@ pub const Kernels = struct {
             dec[i][r] = try m.function(name);
             try dec[i][r].allowDynamicShared(decShared(if (i < 3) dec_dense_cfg else if (i == 3) dec_gu_cfg else dec_experts_cfg, @as(usize, 1) << @intCast(r)));
         };
+        const dec_gu_routed_r1 = try m.function("tf_dsn_dec_gu_routed_r1_kernel");
+        try dec_gu_routed_r1.allowDynamicShared(decShared(dec_gu_cfg, 1));
+        const dec_dn_routed_r1 = try m.function("tf_dsn_dec_dn_routed_r1_kernel");
+        try dec_dn_routed_r1.allowDynamicShared(decShared(dec_experts_cfg, 1));
+        var dec_gu_shared: [3]cuda.Function = undefined;
+        var dec_dn_shared: [3]cuda.Function = undefined;
+        for (0..3) |ri| {
+            const rg_val: usize = @as(usize, 2) << @intCast(ri);
+            var gb: [64]u8 = undefined;
+            const gname = try std.fmt.bufPrintSentinel(&gb, "tf_dsn_dec_gu_shared_r{d}_kernel", .{rg_val}, 0);
+            dec_gu_shared[ri] = try m.function(gname);
+            try dec_gu_shared[ri].allowDynamicShared(decShared(dec_gu_cfg, rg_val));
+            var db: [64]u8 = undefined;
+            const dname = try std.fmt.bufPrintSentinel(&db, "tf_dsn_dec_dn_shared_r{d}_kernel", .{rg_val}, 0);
+            dec_dn_shared[ri] = try m.function(dname);
+            try dec_dn_shared[ri].allowDynamicShared(decShared(dec_experts_cfg, rg_val));
+        }
         var counters = try cuda.DeviceBuffer.alloc(d, dec_counters * 4);
         errdefer counters.free();
         try d.check(d.api.cuMemsetD32_v2(counters.ptr, 0, dec_counters), "cuMemsetD32");
         return .{
             .dec = dec,
+            .dec_gu_routed_r1 = dec_gu_routed_r1,
+            .dec_dn_routed_r1 = dec_dn_routed_r1,
+            .dec_gu_shared = dec_gu_shared,
+            .dec_dn_shared = dec_dn_shared,
+            .split_shared = if (std.c.getenv("TF_DS_MOE_SPLIT_SHARED")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true,
             .dec_group = try m.function("tf_dsn_dec_group_kernel"),
             .dec_quant = try m.function("tf_dsn_dec_quant_kernel"),
             .dec_l2pf = try m.function("tf_dsn_dec_l2pf_kernel"),
@@ -1160,7 +1188,14 @@ pub fn gateUp(k: *const Kernels, s: cuda.Stream, d: *const cuda.Driver, ex: weig
             ga.add(b);
             const tpc = dec_warps / (2 * dec_gu_ks);
             const rg = decRg(r);
-            return cuda.launch.launch(k.dec[3][rg], .{ .grid = .{ .x = @intCast(cdiv(nx.tiles * 2, tpc)), .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &ga);
+            const gx: u32 = @intCast(cdiv(nx.tiles * 2, tpc));
+            if (k.split_shared and r > 8 and ex.count > 1) {
+                // L4c: Launch 1 (shared-only, RG=2/4/8, grid.y=1, PDL behind dec_quant), then Launch 2
+                // (routed-only, RG=1, skips e == a.shared, MANDATORY .pdl = false on 2nd launch!).
+                try cuda.launch.launch(k.dec_gu_shared[rg - 1], .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &ga);
+                return cuda.launch.launch(k.dec_gu_routed_r1, .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, 1), .pdl = false }, s, &ga);
+            }
+            return cuda.launch.launch(k.dec[3][rg], .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_gu_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &ga);
         }
         ga.add(a);
         if (k.sab) return launch(k.gu_sab, s, .{ cdiv(nx.tiles * 32, 16), ny, 1 }, 256, &ga);
@@ -1252,7 +1287,15 @@ pub fn down(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: ExpertSc
         da.add(b);
         const tpc = dec_warps / dec_dn_ks;
         const rg = decRg(r);
-        try cuda.launch.launch(k.dec[4][rg], .{ .grid = .{ .x = @intCast(cdiv(n / 16, tpc)), .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &da);
+        const gx: u32 = @intCast(cdiv(n / 16, tpc));
+        if (k.split_shared and r > 8 and ex.count > 1) {
+            // L4c: Launch 1 (shared-only, RG=2/4/8, grid.y=1, PDL behind dec_quant), then Launch 2
+            // (routed-only, RG=1, skips e == a.shared, MANDATORY .pdl = false on 2nd launch!).
+            try cuda.launch.launch(k.dec_dn_shared[rg - 1], .{ .grid = .{ .x = gx, .y = 1, .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &da);
+            try cuda.launch.launch(k.dec_dn_routed_r1, .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, 1), .pdl = false }, s, &da);
+        } else {
+            try cuda.launch.launch(k.dec[4][rg], .{ .grid = .{ .x = gx, .y = @intCast(ny), .z = 1 }, .block = .{ .x = 32 * dec_warps }, .shared = decShared(dec_experts_cfg, @as(usize, 1) << @intCast(rg)), .pdl = k.dec_pdl }, s, &da);
+        }
     } else if (split) {
         if (k.sab) try launch(k.dn_sab, s, .{ cdiv(n, 16), ny, 1 }, 256, &args) else try launch(k.dn_gemv, s, .{ cdiv(n, 8), ny, 1 }, 256, &args);
     } else if (pfExperts(k, sc, i, n, 0)) {
