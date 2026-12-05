@@ -106,7 +106,7 @@ pub fn readPassPayload(
         const flags = try r.int(u32);
         if (q0[i] < 0) return error.BadFrame;
         if ((flags & draft.PassSampling.flag_sampled) != 0 and
-            (top_k == 0 or top_k > draft.gumbel_k_max or !(temp > 0.0)))
+            (top_k == 0 or top_k > draft.gumbel_top_k_max or !(temp > 0.0)))
         {
             return error.BadFrame;
         }
@@ -1849,6 +1849,33 @@ test "versioned .pass frame round-trips mixed sampling params and rejects bad ve
     w.buf.items[9] = 1;
     var bad_ver: Reader = .{ .b = w.buf.items, .at = 9 };
     try std.testing.expectError(error.PassFrameVersionMismatch, readPassPayload(&bad_ver, &rt, &rq, &rs, &rsm));
+
+    // R2 Blocker #7: passSamplingFor aligns strictly with target top_k + 8 <= 64 (K=56 coupled; K=57 & K=64 uncoupled greedy)
+    const ps56 = passSamplingFor(true, 300, .{ .seed = 11, .temperature = 0.8, .top_k = 56, .top_p = 0.95 }, false);
+    const ps57 = passSamplingFor(true, 300, .{ .seed = 11, .temperature = 0.8, .top_k = 57, .top_p = 0.95 }, false);
+    const ps64 = passSamplingFor(true, 300, .{ .seed = 11, .temperature = 0.8, .top_k = 64, .top_p = 0.95 }, false);
+    try std.testing.expect(ps56.isSampled() and ps56.top_k == 56);
+    try std.testing.expect(!ps57.isSampled() and ps57.top_k == 0);
+    try std.testing.expect(!ps64.isSampled() and ps64.top_k == 0);
+
+    // Wire validation accepts K=56 and rejects tampered sampled frames with K=57 or K=64
+    var w56: Wire = .{};
+    defer w56.deinit(gpa);
+    try writePassPayload(&w56, gpa, &.{1}, &.{300}, &.{0}, 3, &.{ps56});
+    var r56: Reader = .{ .b = w56.buf.items };
+    const pf56 = try readPassPayload(&r56, &rt, &rq, &rs, &rsm);
+    try std.testing.expectEqual(@as(usize, 1), pf56.n);
+    try std.testing.expect(rsm[0].isSampled() and rsm[0].top_k == 56);
+
+    for ([_]u32{ 57, 64 }) |bad_k| {
+        var bad_ps = ps56;
+        bad_ps.top_k = bad_k;
+        var wb: Wire = .{};
+        defer wb.deinit(gpa);
+        try writePassPayload(&wb, gpa, &.{1}, &.{300}, &.{0}, 3, &.{bad_ps});
+        var rb: Reader = .{ .b = wb.buf.items };
+        try std.testing.expectError(error.BadFrame, readPassPayload(&rb, &rt, &rq, &rs, &rsm));
+    }
 }
 
 test "L2 fake-backend proof: identical draft/target logits at T=0.7 achieve 100.0% draft acceptance" {

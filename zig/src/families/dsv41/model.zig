@@ -452,7 +452,15 @@ pub const Model = struct {
         try m.stream.synchronize();
         try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize"); // the setup's legacy-stream copies too
 
-        // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
+        // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers.
+        // Function-scope errdefers (reverse of Model.close() order) ensure DecodeEngram and Engram host
+        // resources are always released if any subsequent open step (vision bias or host scratch/logits) fails.
+        errdefer if (m.tables) |*t| t.close();
+        errdefer if (m.epool) |p| p.deinit(gpa);
+        errdefer if (m.paio) |x| x.deinit();
+        errdefer if (m.aio) |x| x.deinit();
+        errdefer if (m.erows) |r| r.close();
+        errdefer if (m.edec) |dec| dec.deinit();
         if (o.engram_dir) |edir| {
             const map_text = try std.Io.Dir.cwd().readFileAlloc(io, o.token_map orelse return error.NoTokenMap, a, .limited(1 << 26));
             const map = try std.json.parseFromSliceLeaky([]i32, a, map_text, .{});
@@ -517,6 +525,7 @@ pub const Model = struct {
                     const mem_mib: usize = if (std.c.getenv("TF_DS_ENGRAM_MEM_MIB")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024 else 1024;
                     const eh = &m.eh.?;
                     const k = eh.hi - eh.lo;
+                    // Owned by the function-scope `errdefer if (m.edec) |dec| dec.deinit()` registered above.
                     m.edec = try prompt.DecodeEngram.init(gpa, d, &m.arena, c, &m.tables.?, k, round.max_rows, mem_mib << 20);
                     eh.dec = m.edec;
                     if (o.rank == 0 and m.edec != null) {
@@ -540,14 +549,19 @@ pub const Model = struct {
             m.loadVisionBias(path) catch |err| if (o.vision_bias != null or err != error.FileNotFound) return err;
         }
 
+        const vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
+        try allocOpenTailScratch(a, m, vocab);
+        return m;
+    }
+
+    fn allocOpenTailScratch(a: std.mem.Allocator, m: *Model, vocab: usize) !void {
         m.host_pos = try a.alloc(i64, m.super_rows);
         m.ids64 = try a.alloc(i64, m.super_rows);
         m.ch.vis_host = try a.alloc(i64, m.super_rows);
         m.ch.g_host = try a.alloc(i64, m.super_rows);
         m.ch.p_host = try a.alloc(i64, m.super_rows);
-        m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
+        m.vocab = vocab;
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
-        return m;
     }
 
     pub fn close(m: *Model) void {
@@ -1223,4 +1237,132 @@ test "L1a Guardrail 1: TF_DS_PF_SUPER parser accepts 1, 2, or 4" {
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("-1"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult("abc"));
     try std.testing.expectError(error.BadPfSuper, parseSuperMult(""));
+}
+
+test "R2 Blocker #2: Model.open errdefer frees DecodeEngram when tail host scratch or logits allocations fail" {
+    const FakeState = struct {
+        live_kernels: usize = 0,
+        live_hosts: usize = 0,
+        live_events: usize = 0,
+        arena_cursor: u64 = 0x1000,
+    };
+    const FakeBackend = struct {
+        pub const Kernels = struct { state: *FakeState };
+        pub const HostBuffer = struct { state: *FakeState };
+        pub const Event = struct { state: *FakeState };
+        pub const Driver = *FakeState;
+        pub const ArenaPtr = *FakeState;
+
+        pub fn available() bool {
+            return true;
+        }
+        pub fn loadKernels(d: Driver) !Kernels {
+            d.live_kernels += 1;
+            return .{ .state = d };
+        }
+        pub fn unloadKernels(k: *Kernels) void {
+            k.state.live_kernels -= 1;
+        }
+        pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
+            const p = arena.arena_cursor;
+            arena.arena_cursor += bytes;
+            return p;
+        }
+        pub fn allocHost(d: Driver, _: usize) !HostBuffer {
+            d.live_hosts += 1;
+            return .{ .state = d };
+        }
+        pub fn freeHost(b: *HostBuffer) void {
+            b.state.live_hosts -= 1;
+        }
+        pub fn initEvent(d: Driver) !Event {
+            d.live_events += 1;
+            return .{ .state = d };
+        }
+        pub fn deinitEvent(ev: *Event) void {
+            ev.state.live_events -= 1;
+        }
+        pub fn syncEvent(_: Event) void {}
+        pub fn syncContext(_: Event) void {}
+    };
+    const FakeDecodeEngram = prompt.DecodeEngramImpl(FakeBackend);
+
+    var cfg: Config = undefined;
+    cfg.engram_layers = .{};
+    cfg.engram_layers.items[0] = 1;
+    cfg.engram_layers.items[1] = 15;
+    cfg.engram_layers.len = 2;
+
+    var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
+    defer tables.layers.deinit(std.testing.allocator);
+    const tbl: engram_io.Table = .{
+        .fd_w = -1,
+        .fd_s = -1,
+        .fd_wd = -1,
+        .fd_sd = -1,
+        .base_w = 0,
+        .base_s = 0,
+        .rows = 64,
+        .row_w = 64,
+        .row_s = 2,
+    };
+    try tables.layers.put(std.testing.allocator, 1, tbl);
+    try tables.layers.put(std.testing.allocator, 15, tbl);
+
+    const Harness = struct {
+        fn openTail(
+            edec_gpa: std.mem.Allocator,
+            tail_fail_index: usize,
+            state: *FakeState,
+            c: *const Config,
+            t: *const engram_io.Tables,
+            super_rows: usize,
+            vocab: usize,
+        ) !struct { dec: *FakeDecodeEngram, host: std.heap.ArenaAllocator, m: Model } {
+            var host = std.heap.ArenaAllocator.init(std.testing.allocator);
+            errdefer host.deinit();
+            var m: Model = undefined;
+            m.super_rows = super_rows;
+            var edec: ?*FakeDecodeEngram = null;
+            errdefer if (edec) |dec| dec.deinit();
+            // Nested block mirrors `if (o.engram_dir) { ... if (dec_gpu_on) { ... } }` in Model.open().
+            if (true) {
+                edec = try FakeDecodeEngram.init(edec_gpa, state, state, c, t, 4, 8, 16384);
+            }
+            var tail_fa = std.testing.FailingAllocator.init(host.allocator(), .{ .fail_index = tail_fail_index });
+            try Model.allocOpenTailScratch(tail_fa.allocator(), &m, vocab);
+            return .{ .dec = edec.?, .host = host, .m = m };
+        }
+    };
+
+    // Fail at every single tail allocation (host_pos, ids64, vis_host, g_host, p_host, logits) after DecodeEngram succeeds!
+    var tail_failures: usize = 0;
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var edec_fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var state: FakeState = .{};
+        if (Harness.openTail(edec_fa.allocator(), fail_idx, &state, &cfg, &tables, 2048, 4096)) |ok| {
+            var owned = ok;
+            try std.testing.expectEqual(@as(usize, 1), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 8), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 4), state.live_events);
+            owned.dec.deinit();
+            owned.host.deinit();
+            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 0), state.live_events);
+            try std.testing.expectEqual(edec_fa.allocated_bytes, edec_fa.freed_bytes);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            tail_failures += 1;
+            // Function-scope errdefer MUST have freed DecodeEngram (pinned buffers, events, kernels, LRU caches, miss slices).
+            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 0), state.live_events);
+            try std.testing.expectEqual(edec_fa.allocated_bytes, edec_fa.freed_bytes);
+        }
+    }
+    // Exactly 6 post-DecodeEngram allocations: host_pos, ids64, vis_host, g_host, p_host, logits.
+    try std.testing.expectEqual(@as(usize, 6), tail_failures);
 }

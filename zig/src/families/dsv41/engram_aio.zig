@@ -325,16 +325,20 @@ pub const Aio = struct {
             a.reap();
         }
         const id = a.next_id;
-        a.next_id += 1;
-        var b: Batch = .{
+        const dst = try a.gpa.alloc(?[*]u8, reads);
+        errdefer a.gpa.free(dst);
+        const skew = try a.gpa.alloc(usize, reads);
+        errdefer a.gpa.free(skew);
+        const bytes = try a.gpa.alloc(usize, reads);
+        errdefer a.gpa.free(bytes);
+        const b: Batch = .{
             .first = a.head,
             .n = reads,
             .left = reads,
-            .dst = try a.gpa.alloc(?[*]u8, reads),
-            .skew = try a.gpa.alloc(usize, reads),
-            .bytes = try a.gpa.alloc(usize, reads),
+            .dst = dst,
+            .skew = skew,
+            .bytes = bytes,
         };
-        errdefer a.freeBatch(b);
         var cbs_stack: [2048]Iocb = undefined;
         var ptrs_stack: [2048]*Iocb = undefined;
         const heap_cbs = reads > cbs_stack.len;
@@ -365,6 +369,7 @@ pub const Aio = struct {
         try a.batches.put(a.gpa, id, b);
         errdefer _ = a.batches.remove(id);
         try a.live.append(a.gpa, .{ id, b.first });
+        a.next_id += 1;
         a.head += reads;
         var sent: usize = 0;
         while (sent < reads) {
@@ -493,5 +498,122 @@ test "AIO rows equal the pool's, across a ring that wraps" {
         const slot_i = 2 * i + 1;
         try std.testing.expectEqualSlices(u8, want_sw[i * 100 ..][0..100], sw[slot_i * 100 ..][0..100]);
         try std.testing.expectEqualSlices(u8, want_ss[i * 3 ..][0..3], ss[slot_i * 3 ..][0..3]);
+    }
+}
+
+test "R2 Blocker #2: startUnpackedScatter leaks 0 bytes at every FailingAllocator index (stack and heap cbs paths)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const base = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const rows = 32;
+    var json_buf: [256]u8 = undefined;
+    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},64],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},2],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 64, rows, rows * 64, rows * 66 });
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(base);
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, json.len, .little);
+    try file.appendSlice(base, &len);
+    try file.appendSlice(base, json);
+    for (0..rows * 66) |i| try file.append(base, @intCast((i * 13 + 5) % 251));
+    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
+    const dir = try std.fs.path.join(base, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer base.free(dir);
+    var t = try engram_io.Tables.open(base, io, dir);
+    defer t.close();
+    const tab = t.layers.get(1).?;
+
+    // Probe AIO availability once before running failure loops.
+    if (Aio.init(base, io, 16)) |probe| {
+        probe.deinit();
+    } else |e| switch (e) {
+        error.AioUnavailable => return error.SkipZigTest,
+        else => return e,
+    }
+
+    // 1. Stack cbs path (reads = 8 <= 2048): fail at every index across Aio.init + dst + skew + bytes + batches.put + live.append.
+    {
+        const sc_ids = [_]i64{ 0, 7, 15, 31 };
+        var sw: [4 * 64]u8 = @splat(0);
+        var ss: [4 * 2]u8 = @splat(0);
+        const dst_w = [_][*]u8{ sw[0..].ptr, sw[64..].ptr, sw[128..].ptr, sw[192..].ptr };
+        const dst_s = [_][*]u8{ ss[0..].ptr, ss[2..].ptr, ss[4..].ptr, ss[6..].ptr };
+        var oom_count: usize = 0;
+        var succeeded = false;
+        var fail_idx: usize = 0;
+        while (fail_idx < 32) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_idx });
+            const aio = Aio.init(fa.allocator(), io, 16) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+                try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+                continue;
+            };
+            defer {
+                aio.deinit();
+                std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes) catch unreachable;
+            }
+            const sid = aio.startUnpackedScatter(tab, &sc_ids, &dst_w, &dst_s) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+                continue;
+            };
+            try aio.wait(sid);
+            succeeded = true;
+            break;
+        }
+        try std.testing.expect(succeeded);
+        // Must cover Aio struct (0), ring (1), dst (2), skew (3), bytes (4), batches.put (5), live.append (6).
+        try std.testing.expect(oom_count >= 7);
+    }
+
+    // 2. Heap cbs/ptrs path (reads = 2050 > 2048): additionally exercises cbs & ptrs heap alloc failure unwinds.
+    {
+        const n_ids = 1025;
+        const sc_ids = try base.alloc(i64, n_ids);
+        defer base.free(sc_ids);
+        const sw = try base.alloc(u8, n_ids * 64);
+        defer base.free(sw);
+        const ss = try base.alloc(u8, n_ids * 2);
+        defer base.free(ss);
+        const dst_w = try base.alloc([*]u8, n_ids);
+        defer base.free(dst_w);
+        const dst_s = try base.alloc([*]u8, n_ids);
+        defer base.free(dst_s);
+        for (0..n_ids) |i| {
+            sc_ids[i] = @intCast(i % rows);
+            dst_w[i] = sw[i * 64 ..].ptr;
+            dst_s[i] = ss[i * 2 ..].ptr;
+        }
+        var oom_count: usize = 0;
+        var succeeded = false;
+        var fail_idx: usize = 0;
+        while (fail_idx < 32) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_idx });
+            const aio = Aio.init(fa.allocator(), io, 2050) catch |err| {
+                if (err == error.AioUnavailable) break;
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+                try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+                continue;
+            };
+            defer {
+                aio.deinit();
+                std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes) catch unreachable;
+            }
+            const sid = aio.startUnpackedScatter(tab, sc_ids, dst_w, dst_s) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+                continue;
+            };
+            try aio.wait(sid);
+            succeeded = true;
+            break;
+        }
+        if (succeeded) {
+            // Includes Aio (0), ring (1), dst (2), skew (3), bytes (4), cbs (5), ptrs (6), batches.put (7), live.append (8).
+            try std.testing.expect(oom_count >= 9);
+        }
     }
 }

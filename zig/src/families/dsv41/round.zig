@@ -1334,6 +1334,67 @@ fn aheadRow(j: usize) usize {
     return j * max_rows;
 }
 
+const CudaDecodeEngramOps = struct {
+    e: *const Engine,
+
+    pub fn memcpyHtoDAsync(self: @This(), dst: u64, src: [*]const u8, bytes: usize) !void {
+        try self.e.d.check(self.e.d.api.cuMemcpyHtoDAsync_v2(dst, src, bytes, self.e.s.handle), "cuMemcpyHtoDAsync");
+    }
+
+    pub fn recordEvent(self: @This(), st: *prompt.DecodeEngram.Slot) !void {
+        try st.dma_done.record(self.e.s);
+    }
+
+    pub fn eventSynchronize(_: @This(), st: *prompt.DecodeEngram.Slot) !void {
+        try st.dma_done.synchronize();
+    }
+
+    pub fn streamSynchronize(self: @This()) !void {
+        try self.e.s.synchronize();
+    }
+};
+
+/// Fence pinned decode Engram slot reuse against any prior round's async HtoD DMA (or a quarantined slot
+/// whose earlier stream drain failed) before CPU/AIO writes into it.
+fn acquireDecodeEngramSlot(ops: anytype, st: anytype) !void {
+    if (st.quarantined) {
+        try ops.streamSynchronize();
+        st.quarantined = false;
+        st.in_use = false;
+    } else if (st.in_use) {
+        try ops.eventSynchronize(st);
+        st.in_use = false;
+    }
+}
+
+/// Async pinned HtoD of raw FP8 weights & scales -> record slot event.
+/// Ownership (`st.in_use = true`) is established immediately once the first HtoD DMA succeeds; if the second
+/// HtoD or `event.record` fails, `errdefer` synchronizes the stream to drain the in-flight DMA(s) before
+/// releasing the slot for reuse (or leaves `st.quarantined = true` if stream sync itself fails).
+fn uploadDecodeEngramSlot(
+    ops: anytype,
+    st: anytype,
+    dev_w: u64,
+    host_w: [*]const u8,
+    bytes_w: usize,
+    dev_s: u64,
+    host_s: [*]const u8,
+    bytes_s: usize,
+) !void {
+    try ops.memcpyHtoDAsync(dev_w, host_w, bytes_w);
+    st.in_use = true;
+    errdefer {
+        if (ops.streamSynchronize()) {
+            st.in_use = false;
+            st.quarantined = false;
+        } else |_| {
+            st.quarantined = true;
+        }
+    }
+    try ops.memcpyHtoDAsync(dev_s, host_s, bytes_s);
+    try ops.recordEvent(st);
+}
+
 fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows: Rows, ah: *Ahead) !void {
     const c = e.c;
     const R = rows.ids.len;
@@ -1366,10 +1427,7 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
             dec.active_buf[j] = b;
             const st = &dec.slots[j][b];
             // Fence pinned buffer reuse against prior round's async HtoD copy before CPU/AIO touches it.
-            if (st.in_use) {
-                try st.dma_done.synchronize();
-                st.in_use = false;
-            }
+            try acquireDecodeEngramSlot(CudaDecodeEngramOps{ .e = e }, st);
             const f0 = aheadRow(j) * k;
             var mn: usize = 0;
             for (0..R) |r| {
@@ -1452,10 +1510,16 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
         }
         const t2 = stamp(eh);
         // Async pinned HtoD of raw FP8 weights & scales -> record slot event -> GPU decode to BF16 (0-ULP vs CPU).
-        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_w[j], st.host_w.bytes.ptr, m * dec.row_w, e.s.handle), "cuMemcpyHtoDAsync");
-        try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(dec.dev_s[j], st.host_s.bytes.ptr, m * dec.row_s, e.s.handle), "cuMemcpyHtoDAsync");
-        try st.dma_done.record(e.s);
-        st.in_use = true;
+        try uploadDecodeEngramSlot(
+            CudaDecodeEngramOps{ .e = e },
+            st,
+            dec.dev_w[j],
+            st.host_w.bytes.ptr,
+            m * dec.row_w,
+            dec.dev_s[j],
+            st.host_s.bytes.ptr,
+            m * dec.row_s,
+        );
         const t3 = stamp(eh);
         try dec.gpu.decodeSplit(e.s, dec.dev_w[j], dec.dev_s[j], rd.e_in, m, dec.dim);
         if (eh.io != null) {
@@ -1501,6 +1565,152 @@ test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(4096, 1 << 20));
     try std.testing.expectEqual(@as(usize, 8192), bucketFor(4097, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
+}
+
+test "R2 Blocker #1: decode Engram slot establishes ownership on 1st HtoD and drains stream on 2nd HtoD or event.record failure" {
+    const FakeSlot = struct {
+        in_use: bool = false,
+        quarantined: bool = false,
+        event_recorded: bool = false,
+    };
+    const FakeOps = struct {
+        fail_htod_call: usize = 0, // 1 = fail 1st HtoD, 2 = fail 2nd HtoD
+        fail_record: bool = false,
+        fail_stream_sync: bool = false,
+        htod_calls: usize = 0,
+        in_flight_dmas: usize = 0,
+        stream_syncs: usize = 0,
+        event_syncs: usize = 0,
+        saw_in_use_at_second_htod: bool = false,
+        saw_in_use_at_record: bool = false,
+        slot_ref: *FakeSlot,
+
+        pub fn memcpyHtoDAsync(self: *@This(), _: u64, _: [*]const u8, _: usize) !void {
+            self.htod_calls += 1;
+            if (self.htod_calls == 2) self.saw_in_use_at_second_htod = self.slot_ref.in_use;
+            if (self.htod_calls == self.fail_htod_call) return error.HtoDFailed;
+            self.in_flight_dmas += 1;
+        }
+
+        pub fn recordEvent(self: *@This(), st: *FakeSlot) !void {
+            self.saw_in_use_at_record = st.in_use;
+            if (self.fail_record) return error.EventRecordFailed;
+            st.event_recorded = true;
+        }
+
+        pub fn eventSynchronize(self: *@This(), st: *FakeSlot) !void {
+            // Event sync can only drain DMAs if an event was actually recorded after them.
+            try std.testing.expect(st.event_recorded);
+            self.event_syncs += 1;
+            self.in_flight_dmas = 0;
+            st.event_recorded = false;
+        }
+
+        pub fn streamSynchronize(self: *@This()) !void {
+            if (self.fail_stream_sync) return error.StreamSyncFailed;
+            self.stream_syncs += 1;
+            self.in_flight_dmas = 0;
+        }
+    };
+
+    var dummy_w: [64]u8 = @splat(0xaa);
+    var dummy_s: [2]u8 = @splat(0xbb);
+
+    // Case 0: Normal path -> both HtoD + event record succeed -> reuse drains via eventSynchronize.
+    {
+        var st: FakeSlot = .{};
+        var ops: FakeOps = .{ .slot_ref = &st };
+        try acquireDecodeEngramSlot(&ops, &st);
+        try uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len);
+        try std.testing.expect(st.in_use);
+        try std.testing.expect(!st.quarantined);
+        try std.testing.expect(st.event_recorded);
+        try std.testing.expectEqual(@as(usize, 2), ops.in_flight_dmas);
+        try std.testing.expectEqual(@as(usize, 0), ops.stream_syncs);
+        // Next round reuses slot: must wait on event and clear in_use before CPU writes.
+        try acquireDecodeEngramSlot(&ops, &st);
+        try std.testing.expect(!st.in_use);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expectEqual(@as(usize, 1), ops.event_syncs);
+    }
+
+    // Case 1: Failure point 0 (1st HtoD fails) -> no DMA enqueued, in_use stays false, no stream sync needed.
+    {
+        var st: FakeSlot = .{};
+        var ops: FakeOps = .{ .fail_htod_call = 1, .slot_ref = &st };
+        try std.testing.expectError(
+            error.HtoDFailed,
+            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
+        );
+        try std.testing.expect(!st.in_use);
+        try std.testing.expect(!st.quarantined);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expectEqual(@as(usize, 0), ops.stream_syncs);
+    }
+
+    // Case 2: Failure point 1 (1st HtoD succeeds, 2nd HtoD fails) -> ownership was established on 1st HtoD,
+    // errdefer drains stream BEFORE releasing slot, and subsequent reuse observes 0 undrained DMAs.
+    {
+        var st: FakeSlot = .{};
+        var ops: FakeOps = .{ .fail_htod_call = 2, .slot_ref = &st };
+        try std.testing.expectError(
+            error.HtoDFailed,
+            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
+        );
+        try std.testing.expect(ops.saw_in_use_at_second_htod);
+        try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expect(!st.in_use);
+        try std.testing.expect(!st.quarantined);
+        // Immediate reuse is safe and sees zero undrained DMA.
+        try acquireDecodeEngramSlot(&ops, &st);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expect(!st.in_use);
+    }
+
+    // Case 3: Failure point 2 (both HtoDs succeed, event.record fails) -> errdefer drains both in-flight DMAs
+    // before clearing in_use, and subsequent reuse observes 0 undrained DMAs.
+    {
+        var st: FakeSlot = .{};
+        var ops: FakeOps = .{ .fail_record = true, .slot_ref = &st };
+        try std.testing.expectError(
+            error.EventRecordFailed,
+            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
+        );
+        try std.testing.expect(ops.saw_in_use_at_second_htod);
+        try std.testing.expect(ops.saw_in_use_at_record);
+        try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expect(!st.in_use);
+        try std.testing.expect(!st.quarantined);
+        try acquireDecodeEngramSlot(&ops, &st);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expect(!st.in_use);
+    }
+
+    // Case 4: Compound failure (event.record fails AND streamSynchronize fails) -> slot stays quarantined & in_use
+    // so reuse cannot overwrite pinned memory until streamSynchronize succeeds (never trusts unrecorded event).
+    {
+        var st: FakeSlot = .{};
+        var ops: FakeOps = .{ .fail_record = true, .fail_stream_sync = true, .slot_ref = &st };
+        try std.testing.expectError(
+            error.EventRecordFailed,
+            uploadDecodeEngramSlot(&ops, &st, 0x1000, &dummy_w, dummy_w.len, 0x2000, &dummy_s, dummy_s.len),
+        );
+        try std.testing.expect(st.in_use);
+        try std.testing.expect(st.quarantined);
+        try std.testing.expectEqual(@as(usize, 2), ops.in_flight_dmas);
+        // Reuse refuses while stream still fails.
+        try std.testing.expectError(error.StreamSyncFailed, acquireDecodeEngramSlot(&ops, &st));
+        try std.testing.expect(st.in_use and st.quarantined);
+        // Once stream recovers, acquire drains via streamSynchronize (not stale eventSynchronize).
+        ops.fail_stream_sync = false;
+        try acquireDecodeEngramSlot(&ops, &st);
+        try std.testing.expect(!st.in_use and !st.quarantined);
+        try std.testing.expectEqual(@as(usize, 0), ops.in_flight_dmas);
+        try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
+        try std.testing.expectEqual(@as(usize, 0), ops.event_syncs);
+    }
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

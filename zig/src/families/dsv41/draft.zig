@@ -33,6 +33,8 @@ const Chunk = prompt.Chunk;
 /// L2: fixed even shard-local top-K width for Keyed Gumbel-Coupled DSpark drafting (K_max * 8 B = 512 B = 32 float4s/stream,
 /// 16-byte aligned for all4 RDMA and fixed-shape inside PassGraphs).
 pub const gumbel_k_max: usize = 64;
+/// Maximum coupled `top_k` aligned with target `sampling.zig` (`top_k + sampling.margin <= max_candidates`, i.e. 56 + 8 = 64).
+pub const gumbel_top_k_max: usize = @min(gumbel_k_max, sampling.max_candidates) - sampling.margin;
 
 /// TF_DS_GUMBEL_DRAFT (default 1; 0 cleanly reverts to stock greedy DSpark for instant A/B).
 pub var gumbel_draft: bool = true;
@@ -50,7 +52,7 @@ pub const PassSampling = extern struct {
     top_p: f64 = 1.0,
     min_p: f64 = 0.0,
     q0: u64 = 0, // position of pending token; Markov step j (0..steps-1) predicts pos = q0 + 1 + j
-    top_k: u32 = 0, // requested top_k in [1, gumbel_k_max] when eligible
+    top_k: u32 = 0, // requested top_k in [1, gumbel_top_k_max] (top_k + sampling.margin <= gumbel_k_max) when eligible
     flags: u32 = 0, // bit 0: 1 = keyed Gumbel-coupled sampled, 0 = greedy argmax
 
     pub const flag_sampled: u32 = 1;
@@ -69,7 +71,8 @@ pub const PassSampling = extern struct {
         seed: u64,
         has_grammar: bool,
     ) PassSampling {
-        const eligible = gumbel_on and !has_grammar and temperature > 0.0 and top_k >= 1 and top_k <= gumbel_k_max;
+        const cand_count: u64 = @as(u64, top_k) + sampling.margin;
+        const eligible = gumbel_on and !has_grammar and temperature > 0.0 and top_k >= 1 and cand_count <= gumbel_k_max and cand_count <= sampling.max_candidates;
         if (!eligible) return .{ .q0 = q0 };
         return .{
             .seed = seed,
@@ -95,6 +98,9 @@ comptime {
     std.debug.assert(@sizeOf(PassSampling) == 48);
     std.debug.assert(@sizeOf(MarkovCand) == 8);
     std.debug.assert(gumbel_k_max % 2 == 0 and gumbel_k_max <= 64);
+    std.debug.assert(gumbel_top_k_max == 56);
+    std.debug.assert(gumbel_top_k_max + sampling.margin <= gumbel_k_max);
+    std.debug.assert(gumbel_top_k_max + sampling.margin <= sampling.max_candidates);
 }
 
 /// MultiDecoder's stream slots in the served lane (--parallel 4): the pool's streams.
@@ -1411,6 +1417,56 @@ test "L2 2D 0,1,3,2 vocab-quarter shard top-K and keyed Gumbel pick match full-v
         }));
         try std.testing.expectEqual(want, got);
         try std.testing.expect(std.mem.indexOfScalar(usize, &bnd, got) != null);
+    }
+}
+
+test "R2 Blocker #7: PassSampling.forStream enforces target top_k + 8 <= 64 eligibility (K=56 coupled, K=57 and K=64 uncoupled greedy)" {
+    const ps_56 = PassSampling.forStream(true, 100, 0.7, 56, 0.95, 0.0, 42, false);
+    try std.testing.expect(ps_56.isSampled());
+    try std.testing.expectEqual(@as(u32, 56), ps_56.top_k);
+    try std.testing.expectEqual(@as(u64, 100), ps_56.q0);
+
+    const ps_57 = PassSampling.forStream(true, 100, 0.7, 57, 0.95, 0.0, 42, false);
+    try std.testing.expect(!ps_57.isSampled());
+    try std.testing.expectEqual(@as(u32, 0), ps_57.top_k);
+    try std.testing.expectEqual(@as(u32, 0), ps_57.flags);
+    try std.testing.expectEqual(@as(u64, 100), ps_57.q0);
+
+    const ps_64 = PassSampling.forStream(true, 100, 0.7, 64, 0.95, 0.0, 42, false);
+    try std.testing.expect(!ps_64.isSampled());
+    try std.testing.expectEqual(@as(u32, 0), ps_64.top_k);
+    try std.testing.expectEqual(@as(u32, 0), ps_64.flags);
+    try std.testing.expectEqual(@as(u64, 100), ps_64.q0);
+
+    // Overflow guard on extreme u32 top_k.
+    const ps_max = PassSampling.forStream(true, 100, 0.7, std.math.maxInt(u32), 0.95, 0.0, 42, false);
+    try std.testing.expect(!ps_max.isSampled());
+
+    // Verify end-to-end draft pick behavior matches target sampling at K=56 and falls back to uncoupled greedy argmax at K=57 and K=64.
+    var scores: [128]f32 = undefined;
+    for (&scores, 0..) |*x, i| x.* = -5.0 + @as(f32, @floatFromInt(i % 19)) * 0.1;
+    scores[91] = 10.0; // unique greedy peak
+    scores[12] = 9.95; // close runner-up that Gumbel noise can lift at K=56
+
+    var shards_56: [1][gumbel_k_max]MarkovCand = undefined;
+    hostShardTopK(&scores, 0, ps_56, &shards_56[0]);
+    const got_56 = try hostPickKeyed(&shards_56, ps_56, 0);
+    const want_56: u32 = @intCast(try sampling.sampleRow(&scores, ps_56.q0 + 1, .{
+        .seed = ps_56.seed,
+        .temperature = ps_56.temperature,
+        .top_k = ps_56.top_k,
+        .top_p = ps_56.top_p,
+        .min_p = ps_56.min_p,
+    }));
+    try std.testing.expectEqual(want_56, got_56);
+
+    for ([_]PassSampling{ ps_57, ps_64 }) |ps_uncoupled| {
+        var shards: [1][gumbel_k_max]MarkovCand = undefined;
+        hostShardTopK(&scores, 0, ps_uncoupled, &shards[0]);
+        for (0..5) |step| {
+            const got = try hostPickKeyed(&shards, ps_uncoupled, step);
+            try std.testing.expectEqual(@as(u32, 91), got);
+        }
     }
 }
 

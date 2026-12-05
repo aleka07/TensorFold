@@ -1524,135 +1524,196 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
     }
 }
 
+/// Backend hooks for `DecodeEngramImpl` so production runs directly on CUDA with zero overhead
+/// while host unit tests can verify allocation-failure and resource-cleanup invariants without a GPU.
+pub const CudaDecodeEngramBackend = struct {
+    pub const Kernels = engram_gpu.Kernels;
+    pub const HostBuffer = cuda.HostBuffer;
+    pub const Event = cuda.Event;
+    pub const Driver = *const cuda.Driver;
+    pub const ArenaPtr = *Arena;
+
+    pub fn available() bool {
+        return cuda.kernels.available;
+    }
+
+    pub fn loadKernels(d: Driver) !Kernels {
+        return engram_gpu.Kernels.load(d, cuda.kernels.dsv41_engram);
+    }
+
+    pub fn unloadKernels(k: *Kernels) void {
+        k.unload();
+    }
+
+    pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
+        return arena.take(bytes);
+    }
+
+    pub fn allocHost(d: Driver, bytes: usize) !HostBuffer {
+        return cuda.HostBuffer.alloc(d, bytes);
+    }
+
+    pub fn freeHost(b: *HostBuffer) void {
+        b.free();
+    }
+
+    pub fn initEvent(d: Driver) !Event {
+        return cuda.Event.init(d, false);
+    }
+
+    pub fn deinitEvent(ev: *Event) void {
+        ev.deinit();
+    }
+
+    pub fn syncEvent(ev: Event) void {
+        ev.synchronize() catch {};
+    }
+
+    pub fn syncContext(ev: Event) void {
+        _ = ev.d.api.cuCtxSynchronize();
+    }
+};
+
 /// L4c: Decode-only double-buffered pinned host staging + per-slot CUDA event fencing + GPU FP8->BF16 decode +
 /// fixed-cap thread-safe RAM LRU cache (0 B disk). Keeps prefill's pageable `eh.rows` / `eh.wk_rows` / `eh.ahead_rows`
 /// completely untouched and leaves MXFP4 tables on the existing CPU `engram.decodeRow` path.
-pub const DecodeEngram = struct {
-    pub const Slot = struct {
-        host_w: cuda.HostBuffer,
-        host_s: cuda.HostBuffer,
-        dma_done: cuda.Event,
-        in_use: bool = false,
-    };
+pub fn DecodeEngramImpl(comptime B: type) type {
+    return struct {
+        const Self = @This();
 
-    gpa: std.mem.Allocator,
-    gpu: engram_gpu.Kernels,
-    n_layers: usize,
-    k: usize,
-    row_w: usize,
-    row_s: usize,
-    dim: usize,
-    max_m: usize,
-    slots: [2][2]Slot = undefined,
-    cur_buf: [2]u1 = .{ 0, 0 },
-    active_buf: [2]u1 = .{ 0, 0 },
-    dev_w: [2]u64 = .{ 0, 0 },
-    dev_s: [2]u64 = .{ 0, 0 },
-    caches: [2]?engram_cache.LruCache = .{ null, null },
-    miss_ids: [2][]i64 = .{ &.{}, &.{} },
-    miss_dst_w: [2][][*]u8 = .{ &.{}, &.{} },
-    miss_dst_s: [2][][*]u8 = .{ &.{}, &.{} },
-    miss_n: [2]usize = .{ 0, 0 },
-
-    /// Initialize decode-only GPU Engram staging & LRU cache for unpacked FP8 tables (returns null for MXFP4 or no kernels).
-    pub fn init(
-        gpa: std.mem.Allocator,
-        d: *const cuda.Driver,
-        arena: *Arena,
-        c: *const Config,
-        tables: *const engram_io.Tables,
-        k: usize,
-        max_rows: usize,
-        cache_bytes: usize,
-    ) !?*DecodeEngram {
-        const layers = c.engram_layers.slice();
-        const n_layers = @min(2, layers.len);
-        if (n_layers == 0 or k == 0 or max_rows == 0 or !cuda.kernels.available) return null;
-        // Verify all Engram tables are uniform FP8 (MXFP4 stays strictly on CPU decodeRow).
-        var row_w: usize = 0;
-        var row_s: usize = 0;
-        var dim: usize = 0;
-        for (0..n_layers) |j| {
-            const tbl = tables.layers.get(@intCast(layers[j])) orelse return null;
-            if (tbl.dim() == 0 or tbl.dim() % 32 != 0 or tbl.row_w != tbl.dim() or tbl.row_s != tbl.dim() / 32) return null;
-            if (j == 0) {
-                row_w = tbl.row_w;
-                row_s = tbl.row_s;
-                dim = tbl.dim();
-            } else if (tbl.row_w != row_w or tbl.row_s != row_s or tbl.dim() != dim) {
-                return null;
-            }
-        }
-        const dec = try gpa.create(DecodeEngram);
-        errdefer gpa.destroy(dec);
-        dec.* = .{
-            .gpa = gpa,
-            .gpu = try engram_gpu.Kernels.load(d, cuda.kernels.dsv41_engram),
-            .n_layers = n_layers,
-            .k = k,
-            .row_w = row_w,
-            .row_s = row_s,
-            .dim = dim,
-            .max_m = max_rows * k,
+        pub const Slot = struct {
+            host_w: B.HostBuffer,
+            host_s: B.HostBuffer,
+            dma_done: B.Event,
+            in_use: bool = false,
+            quarantined: bool = false,
         };
-        errdefer dec.gpu.unload();
-        var init_slots: usize = 0;
-        errdefer {
-            for (0..init_slots) |idx| {
-                const lj = idx / 2;
-                const b = idx % 2;
-                dec.slots[lj][b].dma_done.deinit();
-                dec.slots[lj][b].host_s.free();
-                dec.slots[lj][b].host_w.free();
-            }
-            for (0..n_layers) |lj| {
-                if (dec.caches[lj]) |*ca| ca.deinit(gpa);
-                if (dec.miss_ids[lj].len > 0) gpa.free(dec.miss_ids[lj]);
-                if (dec.miss_dst_w[lj].len > 0) gpa.free(dec.miss_dst_w[lj]);
-                if (dec.miss_dst_s[lj].len > 0) gpa.free(dec.miss_dst_s[lj]);
-            }
-        }
-        const per_layer_cache = cache_bytes / n_layers;
-        for (0..n_layers) |j| {
-            dec.dev_w[j] = try arena.take(dec.max_m * row_w);
-            dec.dev_s[j] = try arena.take(dec.max_m * row_s);
-            dec.miss_ids[j] = try gpa.alloc(i64, dec.max_m);
-            dec.miss_dst_w[j] = try gpa.alloc([*]u8, dec.max_m);
-            dec.miss_dst_s[j] = try gpa.alloc([*]u8, dec.max_m);
-            for (0..2) |b| {
-                var hw = try cuda.HostBuffer.alloc(d, dec.max_m * row_w);
-                errdefer hw.free();
-                var hs = try cuda.HostBuffer.alloc(d, dec.max_m * row_s);
-                errdefer hs.free();
-                const ev = try cuda.Event.init(d, false);
-                dec.slots[j][b] = .{ .host_w = hw, .host_s = hs, .dma_done = ev, .in_use = false };
-                init_slots += 1;
-            }
-            if (per_layer_cache > 0) {
-                dec.caches[j] = engram_cache.LruCache.init(gpa, per_layer_cache, row_w, row_s) catch null;
-            }
-        }
-        return dec;
-    }
 
-    pub fn deinit(dec: *DecodeEngram) void {
-        const gpa = dec.gpa;
-        for (0..dec.n_layers) |j| {
-            for (0..2) |b| {
-                if (dec.slots[j][b].in_use) dec.slots[j][b].dma_done.synchronize() catch {};
-                dec.slots[j][b].dma_done.deinit();
-                dec.slots[j][b].host_s.free();
-                dec.slots[j][b].host_w.free();
+        gpa: std.mem.Allocator,
+        gpu: B.Kernels,
+        n_layers: usize,
+        k: usize,
+        row_w: usize,
+        row_s: usize,
+        dim: usize,
+        max_m: usize,
+        slots: [2][2]Slot = undefined,
+        cur_buf: [2]u1 = .{ 0, 0 },
+        active_buf: [2]u1 = .{ 0, 0 },
+        dev_w: [2]u64 = .{ 0, 0 },
+        dev_s: [2]u64 = .{ 0, 0 },
+        caches: [2]?engram_cache.LruCache = .{ null, null },
+        miss_ids: [2][]i64 = .{ &.{}, &.{} },
+        miss_dst_w: [2][][*]u8 = .{ &.{}, &.{} },
+        miss_dst_s: [2][][*]u8 = .{ &.{}, &.{} },
+        miss_n: [2]usize = .{ 0, 0 },
+
+        /// Initialize decode-only GPU Engram staging & LRU cache for unpacked FP8 tables (returns null for MXFP4 or no kernels).
+        pub fn init(
+            gpa: std.mem.Allocator,
+            d: B.Driver,
+            arena: B.ArenaPtr,
+            c: *const Config,
+            tables: *const engram_io.Tables,
+            k: usize,
+            max_rows: usize,
+            cache_bytes: usize,
+        ) !?*Self {
+            const layers = c.engram_layers.slice();
+            const n_layers = @min(2, layers.len);
+            if (n_layers == 0 or k == 0 or max_rows == 0 or !B.available()) return null;
+            // Verify all Engram tables are uniform FP8 (MXFP4 stays strictly on CPU decodeRow).
+            var row_w: usize = 0;
+            var row_s: usize = 0;
+            var dim: usize = 0;
+            for (0..n_layers) |j| {
+                const tbl = tables.layers.get(@intCast(layers[j])) orelse return null;
+                if (tbl.dim() == 0 or tbl.dim() % 32 != 0 or tbl.row_w != tbl.dim() or tbl.row_s != tbl.dim() / 32) return null;
+                if (j == 0) {
+                    row_w = tbl.row_w;
+                    row_s = tbl.row_s;
+                    dim = tbl.dim();
+                } else if (tbl.row_w != row_w or tbl.row_s != row_s or tbl.dim() != dim) {
+                    return null;
+                }
             }
-            if (dec.caches[j]) |*ca| ca.deinit(gpa);
-            gpa.free(dec.miss_ids[j]);
-            gpa.free(dec.miss_dst_w[j]);
-            gpa.free(dec.miss_dst_s[j]);
+            const dec = try gpa.create(Self);
+            errdefer gpa.destroy(dec);
+            dec.* = .{
+                .gpa = gpa,
+                .gpu = try B.loadKernels(d),
+                .n_layers = n_layers,
+                .k = k,
+                .row_w = row_w,
+                .row_s = row_s,
+                .dim = dim,
+                .max_m = max_rows * k,
+            };
+            errdefer B.unloadKernels(&dec.gpu);
+            var init_slots: usize = 0;
+            errdefer {
+                for (0..init_slots) |idx| {
+                    const lj = idx / 2;
+                    const b = idx % 2;
+                    B.deinitEvent(&dec.slots[lj][b].dma_done);
+                    B.freeHost(&dec.slots[lj][b].host_s);
+                    B.freeHost(&dec.slots[lj][b].host_w);
+                }
+                for (0..n_layers) |lj| {
+                    if (dec.caches[lj]) |*ca| ca.deinit(gpa);
+                    if (dec.miss_ids[lj].len > 0) gpa.free(dec.miss_ids[lj]);
+                    if (dec.miss_dst_w[lj].len > 0) gpa.free(dec.miss_dst_w[lj]);
+                    if (dec.miss_dst_s[lj].len > 0) gpa.free(dec.miss_dst_s[lj]);
+                }
+            }
+            const per_layer_cache = cache_bytes / n_layers;
+            for (0..n_layers) |j| {
+                dec.dev_w[j] = try B.takeArena(arena, dec.max_m * row_w);
+                dec.dev_s[j] = try B.takeArena(arena, dec.max_m * row_s);
+                dec.miss_ids[j] = try gpa.alloc(i64, dec.max_m);
+                dec.miss_dst_w[j] = try gpa.alloc([*]u8, dec.max_m);
+                dec.miss_dst_s[j] = try gpa.alloc([*]u8, dec.max_m);
+                for (0..2) |b| {
+                    var hw = try B.allocHost(d, dec.max_m * row_w);
+                    errdefer B.freeHost(&hw);
+                    var hs = try B.allocHost(d, dec.max_m * row_s);
+                    errdefer B.freeHost(&hs);
+                    const ev = try B.initEvent(d);
+                    dec.slots[j][b] = .{ .host_w = hw, .host_s = hs, .dma_done = ev, .in_use = false, .quarantined = false };
+                    init_slots += 1;
+                }
+                if (per_layer_cache > 0) {
+                    dec.caches[j] = engram_cache.LruCache.init(gpa, per_layer_cache, row_w, row_s) catch null;
+                }
+            }
+            return dec;
         }
-        dec.gpu.unload();
-        gpa.destroy(dec);
-    }
-};
+
+        pub fn deinit(dec: *Self) void {
+            const gpa = dec.gpa;
+            for (0..dec.n_layers) |j| {
+                for (0..2) |b| {
+                    if (dec.slots[j][b].quarantined) {
+                        B.syncContext(dec.slots[j][b].dma_done);
+                    } else if (dec.slots[j][b].in_use) {
+                        B.syncEvent(dec.slots[j][b].dma_done);
+                    }
+                    B.deinitEvent(&dec.slots[j][b].dma_done);
+                    B.freeHost(&dec.slots[j][b].host_s);
+                    B.freeHost(&dec.slots[j][b].host_w);
+                }
+                if (dec.caches[j]) |*ca| ca.deinit(gpa);
+                gpa.free(dec.miss_ids[j]);
+                gpa.free(dec.miss_dst_w[j]);
+                gpa.free(dec.miss_dst_s[j]);
+            }
+            B.unloadKernels(&dec.gpu);
+            gpa.destroy(dec);
+        }
+    };
+}
+
+pub const DecodeEngram = DecodeEngramImpl(CudaDecodeEngramBackend);
 
 /// Engram on the host: the hasher (the compressed token map, the multipliers), this rank's hash columns [lo, hi) of
 /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
@@ -2222,6 +2283,159 @@ test "L1a-8192 Engram worker ring depth avoids 4x2048 interleaved deadlock" {
     try std.testing.expect(engramWorkerCanStream(2, 2)); // 4096 fits 2-slot ring
     try std.testing.expect(!engramWorkerCanStream(4, 2)); // 8192 deadlocks on 2-slot ring!
     try std.testing.expect(engramWorkerCanStream(4, 4)); // 8192 deadlock-free on 4-slot ring
+}
+
+test "R2 Blocker #2: DecodeEngram.init cleans up all pinned buffers, events, kernels, and caches under FailingAllocator and resource failures" {
+    const FakeState = struct {
+        live_kernels: usize = 0,
+        live_hosts: usize = 0,
+        live_events: usize = 0,
+        event_syncs: usize = 0,
+        ctx_syncs: usize = 0,
+        arena_cursor: u64 = 0x1000,
+        op_index: usize = 0,
+        fail_op: usize = std.math.maxInt(usize),
+
+        fn tick(self: *@This()) !void {
+            if (self.op_index == self.fail_op) return error.SimulatedCudaFailure;
+            self.op_index += 1;
+        }
+    };
+    const FakeBackend = struct {
+        pub const Kernels = struct { state: *FakeState };
+        pub const HostBuffer = struct { state: *FakeState, bytes_len: usize };
+        pub const Event = struct { state: *FakeState };
+        pub const Driver = *FakeState;
+        pub const ArenaPtr = *FakeState;
+
+        pub fn available() bool {
+            return true;
+        }
+        pub fn loadKernels(d: Driver) !Kernels {
+            try d.tick();
+            d.live_kernels += 1;
+            return .{ .state = d };
+        }
+        pub fn unloadKernels(k: *Kernels) void {
+            std.debug.assert(k.state.live_kernels > 0);
+            k.state.live_kernels -= 1;
+        }
+        pub fn takeArena(arena: ArenaPtr, bytes: usize) !u64 {
+            try arena.tick();
+            const ptr = arena.arena_cursor;
+            arena.arena_cursor += bytes;
+            return ptr;
+        }
+        pub fn allocHost(d: Driver, bytes: usize) !HostBuffer {
+            try d.tick();
+            d.live_hosts += 1;
+            return .{ .state = d, .bytes_len = bytes };
+        }
+        pub fn freeHost(b: *HostBuffer) void {
+            std.debug.assert(b.state.live_hosts > 0);
+            b.state.live_hosts -= 1;
+        }
+        pub fn initEvent(d: Driver) !Event {
+            try d.tick();
+            d.live_events += 1;
+            return .{ .state = d };
+        }
+        pub fn deinitEvent(ev: *Event) void {
+            std.debug.assert(ev.state.live_events > 0);
+            ev.state.live_events -= 1;
+        }
+        pub fn syncEvent(ev: Event) void {
+            ev.state.event_syncs += 1;
+        }
+        pub fn syncContext(ev: Event) void {
+            ev.state.ctx_syncs += 1;
+        }
+    };
+    const FakeDecodeEngram = DecodeEngramImpl(FakeBackend);
+
+    var cfg: Config = undefined;
+    cfg.engram_layers = .{};
+    cfg.engram_layers.items[0] = 1;
+    cfg.engram_layers.items[1] = 15;
+    cfg.engram_layers.len = 2;
+
+    var tables: engram_io.Tables = .{ .gpa = std.testing.allocator };
+    defer tables.layers.deinit(std.testing.allocator);
+    const tbl: engram_io.Table = .{
+        .fd_w = -1,
+        .fd_s = -1,
+        .fd_wd = -1,
+        .fd_sd = -1,
+        .base_w = 0,
+        .base_s = 0,
+        .rows = 64,
+        .row_w = 64,
+        .row_s = 2,
+    };
+    try tables.layers.put(std.testing.allocator, 1, tbl);
+    try tables.layers.put(std.testing.allocator, 15, tbl);
+
+    // 1. Exhaustive heap allocation failure injection across DecodeEngram.init (including LruCache allocations).
+    var alloc_failures: usize = 0;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        var state: FakeState = .{};
+        const res = FakeDecodeEngram.init(fa.allocator(), &state, &state, &cfg, &tables, 4, 8, 16384);
+        if (res) |opt_dec| {
+            const dec = opt_dec.?;
+            try std.testing.expectEqual(@as(usize, 1), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 8), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 4), state.live_events);
+            dec.deinit();
+            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 0), state.live_events);
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            if (!fa.has_induced_failure) break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            alloc_failures += 1;
+            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 0), state.live_events);
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+    }
+    // Must have exercised at least: dec struct + 2 layers * 3 miss slices = 7 OOM unwinds.
+    try std.testing.expect(alloc_failures >= 7);
+
+    // 2. Exhaustive CUDA resource failure injection (loadKernels, arena take, host_w, host_s, event across both layers).
+    var cuda_failures: usize = 0;
+    var op_idx: usize = 0;
+    while (op_idx < 32) : (op_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var state: FakeState = .{ .fail_op = op_idx };
+        const res = FakeDecodeEngram.init(fa.allocator(), &state, &state, &cfg, &tables, 4, 8, 16384);
+        if (res) |opt_dec| {
+            const dec = opt_dec.?;
+            dec.slots[0][0].in_use = true;
+            dec.slots[1][1].in_use = true;
+            dec.slots[1][1].quarantined = true;
+            dec.deinit();
+            try std.testing.expectEqual(@as(usize, 1), state.event_syncs);
+            try std.testing.expectEqual(@as(usize, 1), state.ctx_syncs);
+            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 0), state.live_events);
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.SimulatedCudaFailure, err);
+            cuda_failures += 1;
+            try std.testing.expectEqual(@as(usize, 0), state.live_kernels);
+            try std.testing.expectEqual(@as(usize, 0), state.live_hosts);
+            try std.testing.expectEqual(@as(usize, 0), state.live_events);
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        }
+    }
+    // 1 kernel load + 2 layers * (2 arena takes + 2 slots * (host_w + host_s + event)) = 17 CUDA ops.
+    try std.testing.expectEqual(@as(usize, 17), cuda_failures);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
