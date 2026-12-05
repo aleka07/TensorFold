@@ -302,11 +302,12 @@ pub const Chunk = struct {
     xsd: exl3_experts.DecodeScratch,
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
-    // Engram (zero when no layer has it)
-    eb: u64 = 0, // bf16 [cap, cols * engram_head_dim]: the rows read
-    ek: u64 = 0, // fp32 [cap, hc * D + D]: their projection, this rank's columns
-    ekg: u64 = 0, // fp32 [world, cap, hc * D + D]: its gather
-    kv: u64 = 0, // bf16 [cap, hc * D + D]: the ranks' sum
+    // Engram (zero when no layer has it; capped at <= 2048 rows because super-chunks apply Engram in 2048-row sub-ranges)
+    engram_cap: usize = 0,
+    eb: u64 = 0, // bf16 [engram_cap, cols * engram_head_dim]: the rows read
+    ek: u64 = 0, // fp32 [engram_cap, hc * D + D]: their projection, this rank's columns
+    ekg: u64 = 0, // fp32 [world, engram_cap, hc * D + D]: its gather
+    kv: u64 = 0, // bf16 [engram_cap, hc * D + D]: the ranks' sum
     ws: exl3_prefill.Workspace,
     blas_ws: u64, // cuBLAS workspace
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
@@ -440,13 +441,15 @@ pub const Chunk = struct {
                 ch.pbufs = .{ .tpos = try a.take(pruned_rows * c.index_topk * 8), .cand = try a.take(pruned_rows * c.index_topk * tri_index.tile * 8), .every = ch.every };
             }
         }
+        ch.engram_cap = @min(cap, 2048);
         for (e.w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
             const en = if (e.two) |t| t.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
-            ch.eb = try a.take(cap * ew.k * 2);
-            ch.ek = try a.take(cap * ew.n * 4);
-            ch.ekg = try a.take(e.world * cap * en * 4);
-            ch.kv = try a.take(cap * en * 2);
+            const ecap = ch.engram_cap;
+            ch.eb = try a.take(ecap * ew.k * 2);
+            ch.ek = try a.take(ecap * ew.n * 4);
+            ch.ekg = try a.take(e.world * ecap * en * 4);
+            ch.kv = try a.take(ecap * en * 2);
             break;
         }
         const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width + if (ex.rest) |r| r.width else 0, ex.count); // parity: the pack
@@ -597,6 +600,9 @@ fn mxScratch(e: *const Engine, ch: *Chunk, a: *Arena, cap: usize) !void {
     // the prefill tiles' list (mx.gateUp / down of a prompt chunk)
     x.tiles = try a.take(mx.ExpertScratch.tileBytes(cap, sl, e_max));
     x.ntiles = try a.take(4);
+    x.group_gen = 0;
+    x.tiles_gen = 0;
+    x.tiles_ptr = 0;
     x.nq = 0;
     x.ns = 0;
     x.hnq = 0;
@@ -865,23 +871,35 @@ fn swapStreams(ch: *Chunk, src: u64) void {
 /// transport off the identical range, so it is named once here rather than as two matching anonymous structs.
 pub const QRows = struct { start: usize, n: usize };
 
-/// WP4 (quarter-HC, docs/prefill-plan.md): this layer's owned row range on this node, when quarter-HC applies --
-/// a full-cap 2D chunk, strictly before the replay-cut boundary layer (c.layers / 2, which needs every row's h /
-/// pre / x globally and is never sharded: replayCut truncates ch.n there for the decoder's own, unchanged path).
-/// node g of `world` owns rows [g * q, (g + 1) * q), q = cap / world. A short chunk, a resumed chunk under cap
-/// rows, a non-2D engine or the flag off (agreeQuarterHc) all fall through to today's unsharded path (null).
-fn qhcRange(e: *const Engine, ch: *const Chunk, li: usize) ?QRows {
-    const t = e.two orelse return null;
-    if (!t.qhc) return null;
-    if (li >= e.c.layers / 2) return null;
-    if (ch.n != ch.cap) return null;
-    const world = e.comm.world;
-    if (world == 0 or ch.cap % world != 0) return null;
-    const q = ch.cap / world;
-    return .{ .start = e.comm.rank * q, .n = q };
+/// Pure helper for WP4 + L1a Guardrail 3: quarter-HC engages on any 2048-aligned encoder-half chunk (`n >= 2048`,
+/// `n % 2048 == 0`, `n <= cap`, `n % (world * 16) == 0`) so both 2048-row and 4096-row chunks inside a 4096-row arena
+/// stay row-sharded while preserving Triton div16 invariants.
+pub fn qhcRangeFor(qhc_on: bool, li: usize, layers: usize, n: usize, cap: usize, rank: usize, world: usize, has_bufs: bool) ?QRows {
+    if (!qhc_on or !has_bufs) return null;
+    if (li >= layers / 2) return null;
+    if (n < 2048 or n > cap or n % 2048 != 0) return null;
+    if (world == 0 or n % (world * 16) != 0) return null;
+    const q = n / world;
+    return .{ .start = rank * q, .n = q };
 }
 
-/// WP4: `full` (fp32 [e.world, ch.cap, D], i.e. ch.ga or ch.gm) repacked at rows [r.start, r.start + r.n) of every
+/// WP4 (quarter-HC, docs/prefill-plan.md): this layer's owned row range on this node, when quarter-HC applies --
+/// a 2048-aligned 2D chunk (2048 or 4096 rows), strictly before the replay-cut boundary layer (c.layers / 2, which
+/// needs every row's h / pre / x globally and is never sharded: replayCut truncates ch.n there for the decoder's own,
+/// unchanged path). node g of `world` owns rows [g * q, (g + 1) * q), q = ch.n / world.
+fn qhcRange(e: *const Engine, ch: *const Chunk, li: usize) ?QRows {
+    const t = e.two orelse return null;
+    return qhcRangeFor(t.qhc, li, e.c.layers, ch.n, ch.cap, e.comm.rank, e.comm.world, ch.qhc_g != 0 and ch.qhc_part != 0);
+}
+
+/// Byte offset of owned rows [start, start + r.n) in plane `plane` of a gathered buffer `[e.world, ch.n, D]` fp32.
+/// Gather producers (`pairSum`, `pairSumOwned`, `quarters`, `allGather`) stride planes by `ch.n`, NOT `ch.cap`
+/// (L1a Guardrail 3: prevents plane-1 corruption on 2048-row chunks inside a 4096-row arena).
+pub fn qhcPlaneOffset(plane: usize, n: usize, start: usize, row_bytes: usize) usize {
+    return (plane * n + start) * row_bytes;
+}
+
+/// WP4: `full` (fp32 [e.world, ch.n, D], i.e. ch.ga or ch.gm) repacked at rows [r.start, r.start + r.n) of every
 /// plane into ch.qhc_g, tightly strided [e.world, r.n, D] -- see ch.qhc_g's own comment for why. A local
 /// device-to-device copy (no NCCL), one per plane.
 fn qhcRepackG(e: *const Engine, ch: *Chunk, full: u64, r: anytype) !void {
@@ -889,7 +907,7 @@ fn qhcRepackG(e: *const Engine, ch: *Chunk, full: u64, r: anytype) !void {
     for (0..e.world) |w| {
         try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(
             ch.qhc_g + w * r.n * row_bytes,
-            full + w * ch.cap * row_bytes + r.start * row_bytes,
+            full + qhcPlaneOffset(w, ch.n, r.start, row_bytes),
             r.n * row_bytes,
             e.s.handle,
         ), "cuMemcpyDtoDAsync");
@@ -1220,24 +1238,25 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     try tri_attn.fp4Store(e.t, ch.lat2, hd, cs.comp_codes[li], cs.comp_scales[li], ch.groups, full, hd, 16, true);
 }
 
+/// Pure helper for WP6(b) + L1a Guardrail 3: indexer row-sharding engages on any 2048-aligned chunk (`n >= 2048`,
+/// `n % 2048 == 0`, `n <= cap`) before `candidate_source` whose per-rank quarter satisfies div64 (covering both div16
+/// and div64 Triton AOT alignment constraints: q = 512 at n = 2048, q = 1024 at n = 4096).
+pub fn idxShardRangeFor(idx_on: bool, li: usize, candidate_source: usize, n: usize, cap: usize, rank: usize, world: usize) ?QRows {
+    if (!idx_on) return null;
+    if (li >= candidate_source) return null;
+    if (n < 2048 or n > cap or n % 2048 != 0) return null;
+    if (world == 0 or n % world != 0) return null;
+    const q = n / world;
+    if (q % 64 != 0) return null;
+    return .{ .start = rank * q, .n = q };
+}
+
 /// WP6(b) (docs/prefill-plan.md, indexer row-sharding): this layer's owned row range on this node, when
-/// TF_DS_IDX_SHARD applies -- a full-cap 2D chunk, strictly before the candidate-source layer (li <
-/// c.candidate_source). That bound is not coincidental: it is the indexer's own switch point, after which the
-/// per-row "keyed" scoring this shards stops and a cross-layer pool (ch.pool, written once at li ==
-/// candidate_source over every row, read by every later layer) takes over -- excluded here by construction, so
-/// no boundary resync like WP4's is needed. A short chunk, a resumed chunk under cap rows, a non-2D engine, an
-/// unaligned quarter (the kit's index kernels need every block's rows to start on a 16-row boundary) or the
-/// flag off (agreeIdxShard) all fall through to today's unsharded path (null).
+/// TF_DS_IDX_SHARD applies -- a 2048-aligned 2D chunk (2048 or 4096 rows), strictly before the candidate-source layer
+/// (li < c.candidate_source).
 fn idxShardRange(e: *const Engine, ch: *const Chunk, li: usize) ?QRows {
     const t = e.two orelse return null;
-    if (!t.idx_shard) return null;
-    if (li >= e.c.candidate_source) return null;
-    if (ch.n != ch.cap) return null;
-    const world = e.comm.world;
-    if (world == 0 or ch.cap % world != 0) return null;
-    const q = ch.cap / world;
-    if (q % 16 != 0) return null;
-    return .{ .start = e.comm.rank * q, .n = q };
+    return idxShardRangeFor(t.idx_shard, li, e.c.candidate_source, ch.n, ch.cap, e.comm.rank, e.comm.world);
 }
 
 /// The indexer of a layer with index queries (switch "prompt_keys", layers before the candidate source): the
@@ -1416,8 +1435,8 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
             dump(e, li, "pm", ch.pm, n * lay.experts.down_n * 4);
             return;
         }
-        try mx.gateUp(k, e.s, e.d, lay.experts, ch.mxe, ch.x, d, ch.pick, ch.wts, n, c.swiglu_limit, ch.xs.xd, lay.experts.width, false);
-        return mx.down(k, e.s, lay.experts, ch.mxe, ch.xs.xd, lay.experts.width, ch.pick, n, ch.pm, d, false, false);
+        try mx.gateUpCached(k, e.s, e.d, lay.experts, &ch.mxe, ch.x, d, ch.pick, ch.wts, n, c.swiglu_limit, ch.xs.xd, lay.experts.width, false);
+        return mx.downCached(k, e.s, lay.experts, &ch.mxe, ch.xs.xd, lay.experts.width, ch.pick, n, ch.pm, d, false, false);
     }
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
@@ -1606,7 +1625,7 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     }
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
+    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], null) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
     engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.dim()], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
 }
@@ -1629,6 +1648,7 @@ pub fn engramWorker(eh: *EngramHost, c: *const Config, seq: []const i32, start: 
             }
             if (eh.wk_stop.load(.acquire)) return;
             workerRows(eh, c, seq, at, n, j, cols, k, eh.wk_rows[ci % 2][j], ci % 2) catch |err| {
+                if (err == error.Cancelled and eh.wk_stop.load(.acquire)) return;
                 eh.wk_err = err;
                 eh.wk_failed.store(true, .release);
                 return;
@@ -1641,16 +1661,18 @@ pub fn engramWorker(eh: *EngramHost, c: *const Config, seq: []const i32, start: 
 }
 
 fn workerRows(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, cols: usize, k: usize, out: []u16, slot: usize) !void {
+    if (eh.wk_stop.load(.acquire)) return error.Cancelled;
     const li = c.engram_layers.slice()[j];
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     if (j == 0) eh.hasher.hashes(seq, start, n, eh.wk_hashes[0 .. n * eh.hasher.layers * cols]);
     // packed shards: the chunk's records staged in the worker's slot, decoded on the GPU when applied
-    if (eh.pk) |pr| return pr.chunkRead(&pr.wk[slot][j], j, eh.wk_hashes[0 .. n * eh.hasher.layers * cols], n, eh.hasher.layers);
+    if (eh.pk) |pr| return pr.chunkReadStop(&pr.wk[slot][j], j, eh.wk_hashes[0 .. n * eh.hasher.layers * cols], n, eh.hasher.layers, &eh.wk_stop);
     for (0..n) |r| {
         for (0..k) |q| eh.wk_flat[r * k + q] = eh.wk_hashes[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
     const m = n * k;
-    if (eh.paio) |aio| try aioGather(aio, t, eh.wk_flat[0..m], eh.wk_w[0 .. m * t.row_w], eh.wk_s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.wk_flat[0..m], eh.wk_w[0 .. m * t.row_w], eh.wk_s[0 .. m * t.row_s]);
+    if (eh.paio) |aio| try aioGather(aio, t, eh.wk_flat[0..m], eh.wk_w[0 .. m * t.row_w], eh.wk_s[0 .. m * t.row_s], &eh.wk_stop) else try eh.pool.gather(t, eh.wk_flat[0..m], eh.wk_w[0 .. m * t.row_w], eh.wk_s[0 .. m * t.row_s]);
+    if (eh.wk_stop.load(.acquire)) return error.Cancelled;
     engram.decodeRows(eh.wk_w[0 .. m * t.row_w], eh.wk_s[0 .. m * t.row_s], out[0 .. m * t.dim()], m, t.row_w, t.row_s, 8);
 }
 
@@ -1705,99 +1727,128 @@ pub fn engramWorkerStage(eh: *EngramHost, j: usize, start: usize, chunk: usize) 
     return &pr.wk[((start - eh.wk_start) / chunk) % 2][j];
 }
 
-/// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
-/// pending MoE post into the streams first (hc_post), then the rows of each position's n-grams (hashed on the host from
-/// `seq`, the whole sequence's ids so far; read from the tables; decoded to bf16 as Engram._decode does), their
-/// projection summed over the ranks in rank order, rounded to bf16, and the gate into the streams.
-pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq: []const i32) !void {
+/// Flush a pending MoE post into `ch.h` once before applying Engram across one or more `<= 2048`-row sub-ranges
+/// (L1a Guardrail 4: avoids prematurely swapping streams between sub-ranges of a 4096-row super-chunk).
+pub fn engramPendingFlush(e: *const Engine, ch: *Chunk, li: usize) !void {
+    if (!ch.pending) return;
+    const c = e.c;
+    if (qhcRange(e, ch, li)) |r| {
+        // WP4: the same row-sharded flush as attnMixes's pending branch (hcPost alone is _hc_mix_pf's "posted"
+        // finisher without the RMSNorm finish; same G-buffer stride fix, same repack).
+        const row_h = c.hc * c.hidden * 2;
+        const row_p = c.hc * 4;
+        const row_c = c.hc * c.hc * 4;
+        try qhcRepackG(e, ch, ch.gm, r);
+        try tri_basic.hcPost(e.t, ch.qhc_g, ch.h + r.start * row_h, ch.post + r.start * row_p, ch.comb + r.start * row_c, ch.h + r.start * row_h, e.world, r.n, c.hidden);
+    } else {
+        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+    }
+    ch.pending = false;
+}
+
+/// Apply Engram layer `li` on sub-range `[sub_off, sub_off + sub_n)` of `ch` (`sub_n <= ch.engram_cap <= 2048`),
+/// reading from `ch.h + sub_off*rowb` and writing to `ch.h_alt + sub_off*rowb`. Call `engramPendingFlush` once
+/// before the sub-range loop and `engramFinish` once after all sub-ranges complete.
+pub fn engramApplySub(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq: []const i32, sub_off: usize, sub_n: usize) !void {
     const lay = e.w.layers[li];
     const ew = lay.engram_wkv orelse return;
+    if (sub_n == 0) return;
+    if (sub_off + sub_n > ch.n or (ch.engram_cap != 0 and sub_n > ch.engram_cap)) return error.ChunkTooLong;
     const c = e.c;
-    const n = ch.n;
-    if (ch.pending) {
-        if (qhcRange(e, ch, li)) |r| {
-            // WP4: the same row-sharded flush as attnMixes's pending branch (hcPost alone is _hc_mix_pf's "posted"
-            // finisher without the RMSNorm finish; same G-buffer stride gotcha, same repack).
-            const row_h = c.hc * c.hidden * 2;
-            const row_p = c.hc * 4;
-            const row_c = c.hc * c.hc * 4;
-            try qhcRepackG(e, ch, ch.gm, r);
-            try tri_basic.hcPost(e.t, ch.qhc_g, ch.h + r.start * row_h, ch.post + r.start * row_p, ch.comb + r.start * row_c, ch.h + r.start * row_h, e.world, r.n, c.hidden);
-        } else {
-            try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
-        }
-        ch.pending = false;
-    }
+    const sub_start = ch.start + sub_off;
     const li32: u16 = @intCast(li);
     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
     const cols = eh.hasher.cols();
     const k = eh.hi - eh.lo;
-    const m = n * k;
+    const m = sub_n * k;
     const prof = eh.io != null;
     var tq = if (prof) pstamp(e, eh) else 0;
-    if (m * t.dim() != n * ew.k) return error.EngramShape;
+    if (m * t.dim() != sub_n * ew.k) return error.EngramShape;
     if (eh.pk) |pr| {
-        // packed shards: the chunk's records (the fill's worker's, else read ahead when they are this chunk's, else read
-        // here), decoded on the GPU
-        const st = if (eh.use_stage) |us| us else if (l < 2 and eh.ahead_ready[l] and eh.ahead_start == ch.start and eh.ahead_n == n) blk: {
+        // packed shards: the sub-chunk's records (the fill's worker's, else read ahead when they match, else read here)
+        const st = if (eh.use_stage) |us| us else if (l < 2 and eh.ahead_ready[l] and eh.ahead_start == sub_start and eh.ahead_n == sub_n) blk: {
             eh.ahead_ready[l] = false;
             break :blk &pr.ahead[l];
         } else blk: {
-            eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
-            try pr.chunkRead(&pr.chunk, l, eh.hashes[0 .. n * eh.hasher.layers * cols], n, eh.hasher.layers);
+            eh.hasher.hashes(seq, sub_start, sub_n, eh.hashes[0 .. sub_n * eh.hasher.layers * cols]);
+            try pr.chunkRead(&pr.chunk, l, eh.hashes[0 .. sub_n * eh.hasher.layers * cols], sub_n, eh.hasher.layers);
             break :blk &pr.chunk;
         };
         if (prof) eh.p_rows += lap(e, eh, &tq);
-        try pr.chunkApply(st, n, e.comm, e.s, ch.eb);
+        try pr.chunkApply(st, sub_n, e.comm, e.s, ch.eb);
         if (prof) eh.p_upload += lap(e, eh, &tq);
     } else {
-        // the rows read ahead (fillChunk's thread) when they are this chunk's, else read here
+        // the rows read ahead (fillChunk's thread) when they match this sub-range, else read here
         var rows: []u16 = eh.rows;
         if (eh.use_rows) |ur| {
             rows = ur;
-        } else if (l < 2 and eh.ahead_ready[l] and eh.ahead_start == ch.start and eh.ahead_n == n) {
+        } else if (l < 2 and eh.ahead_ready[l] and eh.ahead_start == sub_start and eh.ahead_n == sub_n) {
             rows = eh.ahead_rows[l];
             eh.ahead_ready[l] = false;
         } else {
-            eh.hasher.hashes(seq, ch.start, n, eh.hashes[0 .. n * eh.hasher.layers * cols]);
-            for (0..n) |r| {
+            eh.hasher.hashes(seq, sub_start, sub_n, eh.hashes[0 .. sub_n * eh.hasher.layers * cols]);
+            for (0..sub_n) |r| {
                 for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
             }
-            if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+            if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], null) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
             engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.dim()], m, t.row_w, t.row_s, 8); // the rows on 8 threads
         }
         if (prof) eh.p_rows += lap(e, eh, &tq);
         try upload(e, ch.eb, rows.ptr, m * t.dim() * 2);
         if (prof) eh.p_upload += lap(e, eh, &tq);
     }
-    try mm(e, ch, ew, ch.eb, ew.k, ch.ek, .fp32, ew.n);
+    try mmRows(e, ch, sub_n, ew, ch.eb, ew.k, ch.ek, .fp32, ew.n);
     if (prof) eh.p_mm += lap(e, eh, &tq);
     // 2D (model.py esum): this node's columns of its rank's projection; the quarters give both ranks' whole ones
     const en = if (e.two) |two| two.engramWidth() else ew.n;
     // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
-    const psum = if (e.two) |two| two.rings == null or n >= 64 else false;
+    const psum = if (e.two) |two| two.rings == null or sub_n >= 64 else false;
     if (psum) {
-        try e.two.?.engramSum(e, ch.ek, ch.ekg, ch.kv, n);
+        try e.two.?.engramSum(e, ch.ek, ch.ekg, ch.kv, sub_n);
         if (prof) eh.p_x += lap(e, eh, &tq);
     } else {
-        if (e.two) |two| try two.quarters(e, ch.ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, .f32, e.s);
+        if (e.two) |two| try two.quarters(e, ch.ek, ch.ekg, sub_n, two.ew, 4) else try e.comm.allGather(ch.ek, ch.ekg, sub_n * ew.n, .f32, e.s);
         if (prof) eh.p_x += lap(e, eh, &tq);
         if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
-        try e.ops.add2Bf16(e.s, ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en);
+        try e.ops.add2Bf16(e.s, ch.ekg, ch.ekg + sub_n * en * 4, ch.kv, sub_n * en);
     }
-    try tri_basic.engramGate(e.t, ch.h, ch.kv, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden);
-    swapStreams(ch, ch.h_alt);
-    // image spans take no Engram contribution: their rows keep the streams they came with (engram_mask)
     const rowb = c.hc * c.hidden * 2;
-    for (ch.spans) |sp| {
-        const o = overlap(sp, ch.start, n) orelse continue;
-        try e.ops.copyRows(e.s, ch.h_alt + o[0] * rowb, rowb, ch.h + o[0] * rowb, rowb, rowb, o[1] - o[0]);
-    }
+    try tri_basic.engramGate(e.t, ch.h + sub_off * rowb, ch.kv, lay.engram_qk, ch.h_alt + sub_off * rowb, c.eps, sub_n, c.hidden);
     if (prof) {
         eh.p_gate += lap(e, eh, &tq);
         eh.p_calls += 1;
     }
+}
+
+/// Finalize Engram across the whole chunk after all `engramApplySub` calls: swap `ch.h` / `ch.h_alt` once and
+/// restore image-span rows (which take no Engram contribution).
+pub fn engramFinish(e: *const Engine, ch: *Chunk) !void {
+    const c = e.c;
+    swapStreams(ch, ch.h_alt);
+    // image spans take no Engram contribution: their rows keep the streams they came with (engram_mask)
+    const rowb = c.hc * c.hidden * 2;
+    for (ch.spans) |sp| {
+        const o = overlap(sp, ch.start, ch.n) orelse continue;
+        try e.ops.copyRows(e.s, ch.h_alt + o[0] * rowb, rowb, ch.h + o[0] * rowb, rowb, rowb, o[1] - o[0]);
+    }
+}
+
+/// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
+/// pending MoE post into the streams first (hc_post), then the rows of each position's n-grams (hashed on the host from
+/// `seq`, the whole sequence's ids so far; read from the tables; decoded to bf16 as Engram._decode does), their
+/// projection summed over the ranks in rank order, rounded to bf16, and the gate into the streams.
+pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq: []const i32) !void {
+    if (e.w.layers[li].engram_wkv == null) return;
+    try engramPendingFlush(e, ch, li);
+    const step = if (ch.engram_cap != 0) ch.engram_cap else ch.n;
+    var sub_off: usize = 0;
+    while (sub_off < ch.n) {
+        const sub_n = @min(step, ch.n - sub_off);
+        try engramApplySub(e, ch, eh, li, seq, sub_off, sub_n);
+        sub_off += sub_n;
+    }
+    try engramFinish(e, ch);
 }
 
 /// A profile's clock after the stream drains (prompt Engram split).
@@ -1815,13 +1866,14 @@ fn lap(e: *const Engine, eh: *const EngramHost, t: *u64) u64 {
 /// A chunk's rows `ids` of table `t` by AIO (the pool's bytes, at ~0.07 s for 24,576 rows where the pool's preads take
 /// ~0.5 s on one GB10 node): batches of a quarter of the ring's slots (two reads a row), all submitted (a submit reaps while the
 /// ring is full), then waited for in order.
-fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8, stop: ?*const std.atomic.Value(bool)) !void {
     const per = @max(aio.slots / 4, 1);
     var batch: [64]u64 = undefined;
     var nb: usize = 0;
     var at: usize = 0;
     errdefer for (batch[0..nb]) |id| aio.wait(id) catch {};
     while (at < ids.len) : (at += per) {
+        if (stop) |st| if (st.load(.acquire)) return error.Cancelled;
         const n = @min(per, ids.len - at);
         if (nb == batch.len) return error.TooManyRows;
         batch[nb] = try aio.start(t, ids[at..][0..n], out_w[at * t.row_w ..][0 .. n * t.row_w], out_s[at * t.row_s ..][0 .. n * t.row_s]);
@@ -1832,6 +1884,11 @@ fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: 
             for (batch[i + 1 .. nb]) |rest| aio.wait(rest) catch {};
             nb = 0;
             return err;
+        };
+        if (stop) |st| if (st.load(.acquire)) {
+            for (batch[i + 1 .. nb]) |rest| aio.wait(rest) catch {};
+            nb = 0;
+            return error.Cancelled;
         };
     }
     nb = 0;
@@ -1932,6 +1989,31 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+test "L1a Guardrail 3: qhcRange, idxShardRange, and qhcPlaneOffset at 2048 and 4096 inside a 4096-row arena" {
+    // 2048-row chunk inside a 4096-row arena MUST stay sharded (q = 512, div16 & div64 safe)
+    try std.testing.expectEqual(QRows{ .start = 1024, .n = 512 }, qhcRangeFor(true, 0, 40, 2048, 4096, 2, 4, true).?);
+    try std.testing.expectEqual(QRows{ .start = 2048, .n = 1024 }, qhcRangeFor(true, 19, 40, 4096, 4096, 2, 4, true).?);
+    // Boundary layer (li = 20) and short / unaligned chunks must fall back to null
+    try std.testing.expectEqual(@as(?QRows, null), qhcRangeFor(true, 20, 40, 4096, 4096, 0, 4, true));
+    try std.testing.expectEqual(@as(?QRows, null), qhcRangeFor(true, 0, 40, 1024, 4096, 0, 4, true));
+    try std.testing.expectEqual(@as(?QRows, null), qhcRangeFor(true, 0, 40, 3072, 4096, 0, 4, true));
+    try std.testing.expectEqual(@as(?QRows, null), qhcRangeFor(true, 0, 40, 4096, 2048, 0, 4, true));
+    try std.testing.expectEqual(@as(?QRows, null), qhcRangeFor(true, 0, 40, 2048, 4096, 0, 4, false));
+
+    // qhcPlaneOffset uses ch.n (NOT ch.cap) so plane 1 of a 2048-row chunk inside a 4096-row arena reads the right rows
+    const row_bytes: usize = 5120 * 4;
+    try std.testing.expectEqual(@as(usize, 512 * row_bytes), qhcPlaneOffset(0, 2048, 512, row_bytes));
+    try std.testing.expectEqual(@as(usize, (2048 + 512) * row_bytes), qhcPlaneOffset(1, 2048, 512, row_bytes));
+    try std.testing.expectEqual(@as(usize, (4096 + 1024) * row_bytes), qhcPlaneOffset(1, 4096, 1024, row_bytes));
+
+    // idxShardRange engages for both 2048 (q=512, %64==0) and 4096 (q=1024, %64==0) before candidate_source
+    try std.testing.expectEqual(QRows{ .start = 1536, .n = 512 }, idxShardRangeFor(true, 3, 20, 2048, 4096, 3, 4).?);
+    try std.testing.expectEqual(QRows{ .start = 3072, .n = 1024 }, idxShardRangeFor(true, 19, 20, 4096, 4096, 3, 4).?);
+    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(true, 20, 20, 4096, 4096, 0, 4));
+    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(true, 3, 20, 1024, 4096, 0, 4));
+    try std.testing.expectEqual(@as(?QRows, null), idxShardRangeFor(false, 3, 20, 4096, 4096, 0, 4));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

@@ -36,6 +36,26 @@ const tri_index = @import("tri_index.zig");
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 
+/// L1a Guardrail 1: hard cap on adaptive prefill super-chunk multiplier (`TF_DS_PF_SUPER=1|2`, max 4096 rows).
+/// Higher multipliers would exceed `[4096]` host/AIO buffers and arena budget.
+pub const max_super_mult: usize = 2;
+
+/// Parse `TF_DS_PF_SUPER` value ("1" or "2"); anything else returns `error.BadPfSuper`.
+pub fn parseSuperMult(text: []const u8) !usize {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    const v = std.fmt.parseInt(usize, t, 10) catch return error.BadPfSuper;
+    if (v < 1 or v > max_super_mult) return error.BadPfSuper;
+    return v;
+}
+
+/// Read `TF_DS_PF_SUPER` from the environment (default 1 = 2048 rows; 2 = 4096 rows).
+pub fn pfSuperMult() !usize {
+    const v = std.c.getenv("TF_DS_PF_SUPER") orelse return 1;
+    const s = std.mem.span(v);
+    if (std.mem.trim(u8, s, " \t\r\n").len == 0) return 1;
+    return parseSuperMult(s);
+}
+
 /// TF_DS_ENGRAM_WORKER=0: a fill's Engram rows read by a thread a chunk (the chunk before's end to this one's first
 /// Engram layer) instead of the fill's worker.
 var wk_on: bool = true;
@@ -105,6 +125,7 @@ pub const Model = struct {
     round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else draft.round_ms)
     pool_cap: usize,
     ctx_cap: usize, // a stream's extent at most (Options.context, else the pool)
+    super_rows: usize = chunk_rows, // L1a: agreed prompt super-chunk cap across all ranks (2048 or 4096)
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
     ix: rank_cache.Index,
@@ -214,6 +235,7 @@ pub const Model = struct {
         if (m.round_ms.len == 0) return error.BadRoundMs;
         m.pool_cap = o.pool;
         m.ctx_cap = if (o.context != 0) @min(o.context, o.pool) else o.pool;
+        m.super_rows = chunk_rows;
         m.fill_slot = 0;
         m.prof = false;
         m.timer = null;
@@ -301,6 +323,9 @@ pub const Model = struct {
         // world 4 on a ring without a switch (TF_DS_LINK_GRAPHS: this node's NCCL graph files of its links to the previous
         // and the next rank): the partners' exchanges over two-rank links, each pinned to its cable
         if (o.world == 4) if (std.c.getenv("TF_DS_LINK_GRAPHS")) |lg| try openLinks(gpa, d, &m.comm, m.stream, std.mem.span(lg));
+        // L1a Guardrail 1 & 2: parse TF_DS_PF_SUPER=1|2 and agree super-chunk row cap across all ranks before arena alloc
+        const want_super = (try pfSuperMult()) * chunk_rows;
+        m.super_rows = try prompt2d.agreeSuperRows(d, &m.comm, m.stream, want_super);
         // TP2: the decode gathers' RDMA ring (both ranks connect before either returns)
         if (sp.pair == null and o.rdma_devices != null) {
             const list = o.rdma_devices.?;
@@ -358,10 +383,10 @@ pub const Model = struct {
         // round over NCCL world 4)
         errdefer if (m.rdma_rings) |*x| x.close(gpa);
         if (sp.pair != null) {
-            m.two = try prompt2d.Two.init(c, &m.w, &m.arena, sp, chunk_rows);
+            m.two = try prompt2d.Two.init(c, &m.w, &m.arena, sp, m.super_rows);
             m.two.?.nccl = prompt2d.ncclOf(ord);
-            try m.two.?.agreePairSum(d, &m.comm, m.stream, o.rdma_devices != null);
-            try m.two.?.agreeQuarterHc(d, &m.comm, m.stream, c.hidden, chunk_rows);
+            try m.two.?.agreePairSum(d, &m.comm, m.stream, o.rdma_devices != null, m.super_rows);
+            try m.two.?.agreeQuarterHc(d, &m.comm, m.stream, c.hidden, m.super_rows);
             try m.two.?.agreeOwnerGather(d, &m.comm, m.stream);
             try m.two.?.agreeIdxShard(d, &m.comm, m.stream);
             if (o.rdma_devices) |devs| {
@@ -381,7 +406,7 @@ pub const Model = struct {
         m.eng.round_rows = o.round_rows;
         if (m.par) |*x| m.eng.par = x;
         if (m.mxk) |*x| m.eng.mx = x;
-        m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.ctx_cap); // a stream's keys at most
+        m.ch = try prompt.Chunk.init(&m.eng, &m.arena, m.super_rows, m.ctx_cap); // a stream's keys at most
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
         errdefer m.blas.close();
@@ -475,8 +500,8 @@ pub const Model = struct {
             m.loadVisionBias(path) catch |err| if (o.vision_bias != null or err != error.FileNotFound) return err;
         }
 
-        m.host_pos = try a.alloc(i64, chunk_rows);
-        m.ids64 = try a.alloc(i64, chunk_rows);
+        m.host_pos = try a.alloc(i64, m.super_rows);
+        m.ids64 = try a.alloc(i64, m.super_rows);
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         return m;
@@ -770,7 +795,7 @@ pub const Model = struct {
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
-        if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        if (n == 0 or n > m.super_rows or seq.len != start + n) return error.BadChunk;
         const e = &m.eng;
         const c = e.c;
         const ch = &m.ch;
@@ -801,22 +826,30 @@ pub const Model = struct {
             if (use_wk) {
                 if (ahead) |th| th.join();
                 ahead = null;
-                const same = eh.wk_thread != null and eh.wk_seq.ptr == m.fill_seq.ptr and eh.wk_seq.len == m.fill_seq.len and
-                    start >= eh.wk_start and (start - eh.wk_start) % chunk_rows == 0 and
-                    (start - eh.wk_start) / chunk_rows <= eh.wk_used[0].load(.acquire);
+                const nl = @min(2, c.engram_layers.slice().len);
+                var same = eh.wk_thread != null and eh.wk_seq.ptr == m.fill_seq.ptr and eh.wk_seq.len == m.fill_seq.len and
+                    start >= eh.wk_start and (start - eh.wk_start) % chunk_rows == 0;
+                if (same) {
+                    const ci0 = (start - eh.wk_start) / chunk_rows;
+                    for (0..nl) |ej| if (ci0 != eh.wk_used[ej].load(.acquire)) {
+                        same = false;
+                        break;
+                    };
+                }
                 if (!same) try prompt.engramWorkerStart(eh, c, m.fill_seq, start, chunk_rows);
             } else {
                 prompt.engramWorkerStop(eh);
-                if (ahead != null and (eh.ahead_start != start or eh.ahead_n != n)) {
+                const first_sub_n = @min(chunk_rows, n);
+                if (ahead != null and (eh.ahead_start != start or eh.ahead_n != first_sub_n)) {
                     ahead.?.join();
                     ahead = null;
                 }
                 if (ahead == null) {
                     eh.ahead_start = start;
-                    eh.ahead_n = n;
+                    eh.ahead_n = first_sub_n;
                     eh.ahead_ready = .{ false, false };
                     eh.ahead_err = null;
-                    ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
+                    ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, first_sub_n, @as(usize, 0) }) catch null;
                 }
             }
         }
@@ -838,29 +871,44 @@ pub const Model = struct {
             if (e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
+                try prompt.engramPendingFlush(e, ch, li);
                 if (use_wk and j < 2) {
-                    // the worker's rows, or its records with packed shards (engram_rows.zig)
-                    if (eh.pk != null) {
-                        eh.use_stage = try prompt.engramWorkerStage(eh, j, start, chunk_rows);
-                    } else eh.use_rows = try prompt.engramWorkerRows(eh, j, start, chunk_rows);
-                    defer {
-                        eh.use_rows = null;
-                        eh.use_stage = null;
+                    // L1a Guardrail 4: preserve the 2-slot 2048-row Engram worker ring by applying Engram in
+                    // <= 2048-row sub-ranges (4096 / 2048 == 2 <= ring depth -> deadlock-free even on cold start).
+                    var sub_off: usize = 0;
+                    while (sub_off < n) {
+                        const sub_n = @min(chunk_rows, n - sub_off);
+                        const sub_start = start + sub_off;
+                        if (eh.pk != null) {
+                            eh.use_stage = try prompt.engramWorkerStage(eh, j, sub_start, chunk_rows);
+                        } else eh.use_rows = try prompt.engramWorkerRows(eh, j, sub_start, chunk_rows);
+                        defer {
+                            eh.use_rows = null;
+                            eh.use_stage = null;
+                        }
+                        try prompt.engramApplySub(e, ch, eh, li, seq, sub_off, sub_n);
+                        // the rows are uploaded (a pageable copy is staged before it returns): the slot is the worker's
+                        eh.wk_used[j].store((sub_start - eh.wk_start) / chunk_rows + 1, .release);
+                        sub_off += sub_n;
                     }
-                    try prompt.engramApply(e, ch, eh, li, seq);
-                    // the rows are uploaded (a pageable copy is staged before it returns): the slot is the worker's
-                    eh.wk_used[j].store((start - eh.wk_start) / chunk_rows + 1, .release);
+                    try prompt.engramFinish(e, ch);
                 } else {
                     if (ahead) |th| {
                         th.join();
                         ahead = null;
                     }
                     if (eh.ahead_err) |err| return err;
-                    try prompt.engramApply(e, ch, eh, li, seq);
+                    var sub_off: usize = 0;
+                    while (sub_off < n) {
+                        const sub_n = @min(chunk_rows, n - sub_off);
+                        try prompt.engramApplySub(e, ch, eh, li, seq, sub_off, sub_n);
+                        sub_off += sub_n;
+                    }
+                    try prompt.engramFinish(e, ch);
                     const ne = @min(2, c.engram_layers.slice().len);
                     if (j + 1 < ne) {
                         if (!eh.ahead_ready[j + 1])
-                            ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
+                            ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, @min(chunk_rows, n), j + 1 }) catch null;
                     }
                 }
                 if (pt) |t| try t.mark(m.stream, .engram);
@@ -1038,3 +1086,16 @@ pub const Model = struct {
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
     }
 };
+
+test "L1a Guardrail 1: TF_DS_PF_SUPER parser caps multiplier at 1 or 2" {
+    try std.testing.expectEqual(@as(usize, 1), try parseSuperMult("1"));
+    try std.testing.expectEqual(@as(usize, 2), try parseSuperMult("2"));
+    try std.testing.expectEqual(@as(usize, 2), try parseSuperMult(" 2 \n"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("0"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("3"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("4"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("8"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("-1"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult("abc"));
+    try std.testing.expectError(error.BadPfSuper, parseSuperMult(""));
+}

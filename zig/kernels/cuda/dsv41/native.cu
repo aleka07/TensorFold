@@ -1448,11 +1448,18 @@ using GuCfg4 = Cfg<PF_GU4>;            // gate / up MXFP4: warps 32 x 32 of both
 using GuCfg8 = Cfg<PF_GU8>;            // gate / up of the FP8 shared expert: column sub-tiles of the MXFP4 tile
 using DnCfg4 = Cfg<PF_DN4>;            // down MXFP4
 using DnCfg8 = Cfg<PF_DN8>;            // down of the FP8 shared expert
+// L1c remainder tile templates (routed MXFP4 tails <= 32 rows):
+// all 8 warps active across BN=128 (WGM=1, WGN=8, STAGES=3), preserving exact K-step-32 MMA accumulation order
+// and keeping every expert's tiles contiguous in one launch for GB10 24 MiB L2 weight reuse.
+using GuCfg4_32 = Cfg<32, 128, 1, 8, 2, 1, 4, 3>;
+using DnCfg4_32 = Cfg<32, 128, 1, 8, 1, 1, 4, 3>;
 static_assert(GuCfg4::BM == 64 && GuCfg8::BM == 64 && DnCfg4::BM == 64 && DnCfg8::BM == 64, "the tile list's rows");
 static_assert(GuCfg4::BN % GuCfg8::BN == 0 && DnCfg4::BN == DnCfg8::BN, "the FP8 expert's sub-tiles");
+static_assert(GuCfg4_32::BN == GuCfg4::BN && DnCfg4_32::BN == DnCfg4::BN, "remainder column width");
 constexpr int kGemmSmem = GemmCfg::SMEM > GemmFoldCfg::SMEM ? GemmCfg::SMEM : GemmFoldCfg::SMEM;
 constexpr int kGuSmem = GuCfg4::SMEM > GuCfg8::SMEM ? GuCfg4::SMEM : GuCfg8::SMEM;
 constexpr int kDnSmem = DnCfg4::SMEM > DnCfg8::SMEM ? DnCfg4::SMEM : DnCfg8::SMEM;
+static_assert(GuCfg4_32::SMEM <= kGuSmem && DnCfg4_32::SMEM <= kDnSmem, "remainder fits dynamic smem");
 constexpr int kBm = 64;  // the grouped tiles' rows
 
 extern __shared__ __align__(128) char smem[];  // the stages (dynamic)
@@ -1638,6 +1645,110 @@ extern "C" __global__ void __launch_bounds__(256, PF_MINB) tf_dsn_pf_dn_kernel(D
         __syncthreads();
         float acc[1][C::MT][C::NT][4];
         pf::run_tile<C, false>(pf::smem, srow, wss, o, a.I / kBlk, 0, cnt - m0, acc);
+        pf::dn_tile_store<C>(a, acc, o.n0, base, m0, cnt);
+    }
+}
+
+// Single-launch unified remainder-tile kernels (L1c, gated by TF_DS_PF_REM_TILE=1):
+// Keeps all tiles of each expert contiguous in one launch for GB10 24 MiB L2 weight reuse and zero wave-tail bubbles,
+// while dispatching <= 32-row routed MXFP4 tail tiles to the 8-warp-active BM=32 template (WGM=1, WGN=8, exact
+// K-step-32 accumulation order). Traps if ntiles exceeds gridDim.y.
+extern "C" __global__ void __launch_bounds__(256, PF_MINB) tf_dsn_pf_gu_rem_kernel(GuArgs a,
+                                                                                    const int2* __restrict__ tiles,
+                                                                                    const int* __restrict__ ntiles) {
+    const int nt = ntiles[0];
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && nt > int(gridDim.y)) __trap();
+    if (int(blockIdx.y) >= nt) return;
+    const int2 tl = tiles[blockIdx.y];
+    const int e = tl.x, m0 = tl.y;
+    const int c0 = blockIdx.x * pf::GuCfg4::BN;
+    const int main = (a.n_tiles - a.rest_tiles) * 32;
+    if (a.owner && c0 >= main && a.owner[e] == 0) return;
+    __shared__ int srow[pf::kBm];
+    __shared__ uint8_t wss[pf::kWss];
+    const int base = a.off[e], cnt = a.off[e + 1] - base;
+    const int rem = cnt - m0;
+    const bool fp8 = e == a.shared;
+    const int srows = (!fp8 && rem <= 32) ? 32 : pf::kBm;
+    for (int r = threadIdx.x; r < srows; r += pf::kThreads) srow[r] = m0 + r < cnt ? a.erow[base + m0 + r] : -1;
+    pf::Ops o{};
+    o.q = a.q; o.s = a.s; o.ldq = a.ldq; o.lds = a.lds;
+    o.w0 = reinterpret_cast<const uint8_t*>(a.w1[e]);
+    o.w1 = reinterpret_cast<const uint8_t*>(a.w3[e]);
+    o.ws0 = reinterpret_cast<const uint8_t*>(a.s1[e]);
+    o.ws1 = reinterpret_cast<const uint8_t*>(a.s3[e]);
+    o.ldw = fp8 ? a.sldw : a.ldw;
+    o.ldws = fp8 ? a.sldws : a.ldws;
+    o.stream = PF_HINT;
+    if (fp8) {
+        using C = pf::GuCfg8;
+        for (int half = 0; half < pf::GuCfg4::BN / C::BN; half++) {
+            o.n0 = c0 + half * C::BN;
+            if (half) __syncthreads();
+            pf::fp8_scales<C>(wss, o, a.D / kBlk);
+            __syncthreads();
+            float acc[2][C::MT][C::NT][4];
+            pf::run_tile<C, false>(pf::smem, srow, wss, o, a.D / kBlk, 0, rem, acc);
+            pf::gu_tile_store<C>(a, acc, o.n0, base, m0, cnt);
+        }
+    } else if (rem <= 32) {
+        using C = pf::GuCfg4_32;
+        o.n0 = c0;
+        __syncthreads();
+        float acc[2][C::MT][C::NT][4];
+        pf::run_tile<C, false>(pf::smem, srow, nullptr, o, a.D / kBlk, 0, rem, acc);
+        pf::gu_tile_store<C>(a, acc, o.n0, base, m0, cnt);
+    } else {
+        using C = pf::GuCfg4;
+        o.n0 = c0;
+        __syncthreads();
+        float acc[2][C::MT][C::NT][4];
+        pf::run_tile<C, false>(pf::smem, srow, nullptr, o, a.D / kBlk, 0, rem, acc);
+        pf::gu_tile_store<C>(a, acc, o.n0, base, m0, cnt);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, PF_MINB) tf_dsn_pf_dn_rem_kernel(DnArgs a,
+                                                                                    const int2* __restrict__ tiles,
+                                                                                    const int* __restrict__ ntiles) {
+    const int nt = ntiles[0];
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && nt > int(gridDim.y)) __trap();
+    if (int(blockIdx.y) >= nt) return;
+    const int2 tl = tiles[blockIdx.y];
+    const int e = tl.x, m0 = tl.y;
+    __shared__ int srow[pf::kBm];
+    __shared__ uint8_t wss[pf::kWss];
+    const int base = a.off[e], cnt = a.off[e + 1] - base;
+    const int rem = cnt - m0;
+    const bool fp8 = e == a.shared;
+    const int srows = (!fp8 && rem <= 32) ? 32 : pf::kBm;
+    for (int r = threadIdx.x; r < srows; r += pf::kThreads) srow[r] = m0 + r < cnt ? a.ent[base + m0 + r] : -1;
+    pf::Ops o{};
+    o.q = a.q; o.s = a.s; o.ldq = a.ldq; o.lds = a.lds;
+    o.w0 = o.w1 = reinterpret_cast<const uint8_t*>(a.w2[e]);
+    o.ws0 = o.ws1 = reinterpret_cast<const uint8_t*>(a.s2[e]);
+    o.ldw = fp8 ? a.sldw : a.ldw;
+    o.ldws = fp8 ? a.sldws : a.ldws;
+    o.stream = PF_HINT;
+    o.n0 = blockIdx.x * pf::DnCfg4::BN;
+    if (fp8) {
+        using C = pf::DnCfg8;
+        pf::fp8_scales<C>(wss, o, a.I / kBlk);
+        __syncthreads();
+        float acc[1][C::MT][C::NT][4];
+        pf::run_tile<C, false>(pf::smem, srow, wss, o, a.I / kBlk, 0, rem, acc);
+        pf::dn_tile_store<C>(a, acc, o.n0, base, m0, cnt);
+    } else if (rem <= 32) {
+        using C = pf::DnCfg4_32;
+        __syncthreads();
+        float acc[1][C::MT][C::NT][4];
+        pf::run_tile<C, false>(pf::smem, srow, nullptr, o, a.I / kBlk, 0, rem, acc);
+        pf::dn_tile_store<C>(a, acc, o.n0, base, m0, cnt);
+    } else {
+        using C = pf::DnCfg4;
+        __syncthreads();
+        float acc[1][C::MT][C::NT][4];
+        pf::run_tile<C, false>(pf::smem, srow, nullptr, o, a.I / kBlk, 0, rem, acc);
         pf::dn_tile_store<C>(a, acc, o.n0, base, m0, cnt);
     }
 }

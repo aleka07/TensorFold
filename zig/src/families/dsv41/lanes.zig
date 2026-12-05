@@ -155,6 +155,44 @@ fn markEnds(marks: []const u32, at: usize) bool {
     return false;
 }
 
+/// L1a Guardrail 5: adaptive prefill chunk size (`2048` or `4096`).
+/// Emits a `> 2048` super-chunk (up to `super_rows`, 2048-aligned) ONLY on strictly encoder-only prefix spans
+/// (`start > first_start`, `start < last_end`, 2048-aligned) when zero other streams/decoders are live (`alone`),
+/// stopping cleanly at `last_end`, any prompt-cache mark rounded to `2048`, and any image-span boundary (chunks
+/// entering or overlapping an image span stay at `2048`).
+pub fn chunkStepSize(
+    start: usize,
+    first_start: usize,
+    len: usize,
+    last_end: usize,
+    marks: []const u32,
+    spans: []const @import("prompt.zig").Span,
+    super_rows: usize,
+    alone: bool,
+) usize {
+    const base = model.chunk_rows;
+    const std_n = @min(base, len - start);
+    if (super_rows <= base or !alone) return std_n;
+    if (start <= first_start or start >= last_end) return std_n;
+    if (start % base != 0) return std_n;
+
+    var end = @min(start + super_rows, last_end);
+    for (marks) |w| {
+        const m_end = @as(usize, w) / base * base;
+        if (m_end > start and m_end < end) end = m_end;
+    }
+    for (spans) |sp| {
+        const sp_start = sp.at;
+        const sp_end = sp.at + sp.len;
+        if (sp_end <= start or sp_start >= end) continue;
+        const sp_floor = sp_start / base * base;
+        if (sp_floor <= start) return std_n;
+        if (sp_floor < end) end = sp_floor;
+    }
+    const aligned = (end - start) / base * base;
+    return if (aligned > base) aligned else std_n;
+}
+
 /// The first extent of `size` in [0, cap) clear of `live` and of the kept states ([base, at, end] each): clear of their
 /// whole extents (rows and tail) where one fits so, else of their rows only.
 pub fn placeSoft(gpa: std.mem.Allocator, live: []const [2]usize, kept: []const [3]usize, size: usize, cap: usize) !?usize {
@@ -310,6 +348,7 @@ const Lane = struct {
 /// Host-owned prompt progress; the KV rows and rings already live in its slot between chunks.
 const Fill = struct {
     start: usize,
+    first_start: usize,
     replay: usize,
     last_end: usize,
     spans: std.ArrayList(@import("prompt.zig").Span),
@@ -692,6 +731,7 @@ pub const Lanes = struct {
         }
         self.fills[slot] = .{
             .start = start,
+            .first_start = start,
             .replay = replay,
             .last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows,
             .spans = spans,
@@ -720,7 +760,8 @@ pub const Lanes = struct {
         m.fill_seq = self.seqs[slot].items;
     }
 
-    /// One unchanged 2048-row chunk. Other prompts and decode rounds can run before its next chunk.
+    /// One prefill chunk: 2048 rows normally, or up to `m.super_rows` (4096 with TF_DS_PF_SUPER=2) on encoder-only
+    /// prefix spans when zero other live streams or ready decode rounds exist (L1a Guardrail 5).
     fn prefillStep(ptr: *anyopaque, s: *lanes.Stream) anyerror!bool {
         const self = of(ptr);
         const m = self.m;
@@ -740,7 +781,8 @@ pub const Lanes = struct {
         const f = &self.fills[lane.slot].?;
         const seq = &self.seqs[lane.slot];
         const len = s.prompt_len;
-        const n = @min(model.chunk_rows, len - f.start);
+        const alone = self.streams.count() == 1 and (s.between == null or !s.between.?.ready(s.between.?.ptr));
+        const n = chunkStepSize(f.start, f.first_start, len, f.last_end, s.reuse.marks, f.spans.items, m.super_rows, alone);
         if (try self.begin(.fill_chunk)) {
             try self.wire.int(gpa, u64, f.start);
             try self.wire.int(gpa, u32, @intCast(n));
@@ -1519,4 +1561,40 @@ test "a window's masks are none or every row's bits" {
     try std.testing.expect(masksFit(with, words));
     with.masks = bits[0 .. 2 * words];
     try std.testing.expect(!masksFit(with, words));
+}
+
+test "L1a Guardrail 5: chunkStepSize respects alone, first chunk, marks, image spans, and last_end" {
+    const Span = @import("prompt.zig").Span;
+    const len: usize = 38000;
+    const last_end: usize = 32768; // replay = 33904 -> 32768
+    const no_marks: []const u32 = &.{};
+    const no_spans: []const Span = &.{};
+
+    // 1. super_rows=2048 or live decoder (!alone): always <= 2048
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(2048, 0, len, last_end, no_marks, no_spans, 2048, true));
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(2048, 0, len, last_end, no_marks, no_spans, 4096, false));
+
+    // 2. Cold 38k solo run: chunk 0 = 2048, interior encoder chunks = 4096, stops cleanly at last_end, decoder half = 2048
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(0, 0, len, last_end, no_marks, no_spans, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(2048, 0, len, last_end, no_marks, no_spans, 4096, true));
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(30720, 0, len, last_end, no_marks, no_spans, 4096, true));
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(32768, 0, len, last_end, no_marks, no_spans, 4096, true));
+    try std.testing.expectEqual(@as(usize, 1136), chunkStepSize(36864, 0, len, last_end, no_marks, no_spans, 4096, true));
+
+    // 3. Resumed prompt from snapshot at first_start=4096: first resumed chunk stays 2048 so Engram worker gets ahead
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(4096, 4096, len, last_end, no_marks, no_spans, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(6144, 4096, len, last_end, no_marks, no_spans, 4096, true));
+
+    // 4. Prompt-cache marks rounded down to 2048: stops at mark=4500->4096, lands cleanly on mark=6500->6144
+    const marks = [_]u32{ 4500, 12500 };
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(2048, 0, len, last_end, &marks, no_spans, 4096, true)); // stops at 4096
+    try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(4096, 0, len, last_end, &marks, no_spans, 4096, true)); // 4096..8192
+    try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(8192, 0, len, last_end, &marks, no_spans, 4096, true)); // lands exactly on 12288
+
+    // 5. Image span [5000, 6200): stops before span at 4096, stays 2048 on every chunk touching span, resumes 4096 after
+    const spans = [_]Span{.{ .at = 5000, .len = 1200, .row = 0 }};
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(2048, 0, len, last_end, no_marks, &spans, 4096, true)); // 2048..4096
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(4096, 0, len, last_end, no_marks, &spans, 4096, true)); // 4096..6144
+    try std.testing.expectEqual(@as(usize, 2048), chunkStepSize(6144, 0, len, last_end, no_marks, &spans, 4096, true)); // 6144..8192
+    try std.testing.expectEqual(@as(usize, 4096), chunkStepSize(8192, 0, len, last_end, no_marks, &spans, 4096, true)); // 8192..12288
 }

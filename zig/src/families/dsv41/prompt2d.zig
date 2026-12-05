@@ -241,14 +241,17 @@ pub const Two = struct {
         // prompt.gather assembles either sublayer's partials: both splits must give the same widths
         if (t.ow[0] != t.dw[0] or t.ow[1] != t.dw[1]) return error.UnequalPartialSplits;
         const slots = c.top_k + 1;
-        const biggest = @max(@max(@max(cap * @max(t.ow[0], t.ow[1]) * 4, cap * @max(t.ew[0], t.ew[1]) * 4), @max(cap * @max(t.uw[0], t.uw[1]) * 2, cap * slots * @max(t.gu[0], t.gu[1]) * 2)), @max(t.hw[0], t.hw[1]) * 4);
+        // parity: the rest block after both pairs' main blocks in the assembled intermediate
+        const ex0 = l0.experts;
+        t.ir = if (ex0.rest) |r| r.width else 0;
+        // Engram applies in <=2048-row sub-ranges (keeping the 2-slot 2048-row worker ring & host RAM unchanged),
+        // so t.parts/t.pad only need engram_cap rows for t.ew while still sizing ow/uw/gu+ir for full cap (4096).
+        const engram_cap = @min(cap, 2048);
+        const biggest = @max(@max(@max(cap * @max(t.ow[0], t.ow[1]) * 4, engram_cap * @max(t.ew[0], t.ew[1]) * 4), @max(cap * @max(t.uw[0], t.uw[1]) * 2, cap * slots * (@max(t.gu[0], t.gu[1]) + t.ir) * 2)), @max(t.hw[0], t.hw[1]) * 4);
         t.part_bytes = biggest;
         t.parts = try a.take(4 * biggest);
         t.pad = try a.take(biggest);
         t.u_full = try a.take(cap * (t.uw[0] + t.uw[1]) * 2);
-        // parity: the rest block after both pairs' main blocks in the assembled intermediate
-        const ex0 = l0.experts;
-        t.ir = if (ex0.rest) |r| r.width else 0;
         t.rest_rows = cap;
         t.rest_dec = null;
         t.rest_chunk = null;
@@ -378,7 +381,7 @@ pub const Two = struct {
     /// *setting* still refuse to start, as before (a rank alone on the other path would leave the rest in collectives
     /// it never joins); with the setting on everywhere, pair_sum engages only when every rank has both links, so all
     /// ranks take the same path for every chunk. Before any prompt; the world all-gather is its barrier.
-    pub fn agreePairSum(t: *Two, d: *const cuda.Driver, comm: *const Comm, stream: cuda.Stream, rdma_on: bool) !void {
+    pub fn agreePairSum(t: *Two, d: *const cuda.Driver, comm: *const Comm, stream: cuda.Stream, rdma_on: bool, cap: usize) !void {
         const want = if (std.c.getenv("TF_DS_PAIR_SUM")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const me: u32 = @intCast(t.r + 2 * t.p);
         const links = comm.linkTo(t.nccl[me ^ 1]) != null and comm.linkTo(t.nccl[me ^ 2]) != null;
@@ -417,7 +420,27 @@ pub const Two = struct {
         }
         t.pair_sum = on == w and linked == w;
         if (on == w and !t.pair_sum) std.log.info("TF_DS_PAIR_SUM=1: {d} of {d} ranks have both partners as ring neighbours; every rank keeps the four-quarter gather", .{ linked, w });
-        if (t.pair_sum) std.log.info("TF_DS_PAIR_SUM=1: prompt gathers of 64+ rows as pair sums on all {d} ranks", .{w});
+        if (t.pair_sum) {
+            std.log.info("TF_DS_PAIR_SUM=1: prompt gathers of 64+ rows as pair sums on all {d} ranks", .{w});
+            // Warm two-rank ring links at both 2048-row and super-chunk message sizes (L1a Guardrail 3) so NCCL
+            // connects channels for every prompt collective size before the first live request.
+            const wmax = @max(t.ow[0], t.ow[1]);
+            try d.check(d.api.cuMemsetD8Async(t.pad, 0, t.part_bytes, stream.handle), "cuMemsetD8Async");
+            const warm_sizes = [_]usize{ @min(cap, 2048), cap };
+            const link_ord: [2]usize = if (comm.rank % 2 == 0) .{ 1, 0 } else .{ 0, 1 };
+            for (warm_sizes, 0..) |nw, si| {
+                if (si > 0 and nw == warm_sizes[0]) continue;
+                if (nw == 0 or nw * wmax * 4 > t.part_bytes) continue;
+                for (link_ord) |which| if (comm.links[which]) |l| {
+                    try comm.linkSum(l, t.pad, nw * wmax, stream);
+                    try comm.linkGather(l, t.pad, t.parts, nw * wmax, .f32, stream);
+                    if (w != 0 and nw % w == 0) {
+                        try comm.linkGather(l, t.pad, t.parts, (nw / w) * wmax, .f32, stream);
+                    }
+                    try stream.synchronize();
+                };
+            }
+        }
     }
 
     /// TF_DS_PAIR_SUM=1 (pair_sum, agreed at startup): a prompt chunk's quarters as the readers use them. Every
@@ -516,20 +539,27 @@ pub const Two = struct {
         t.qhc = on == w;
         if (t.qhc) std.log.info("TF_DS_QUARTER_HC=1: row-sharded hc-mix (encoder-half full chunks) on all {d} ranks", .{w});
         if (t.qhc) {
-            // WP1's own precedent (initLinks' link warm-up; patch 0010's "an all-reduce is its own first collective,
-            // distinct from the all-gather above" fix): NCCL connects a communicator's channels at a given
-            // message size/protocol on first use, not just at communicator creation -- the tiny config exchange
-            // just above does not warm the much larger per-layer x-gather this flag adds. Warm one real-sized
-            // world-4 all-gather here (q * D bf16 elements, q = cap / world: exactly qhcGatherRows' own shape),
-            // so the first row-sharded chunk's gather does not pay that connection cost live.
+            // WP1's own precedent (initLinks' link warm-up): NCCL connects a communicator's channels at a given
+            // message size/protocol on first use. Warm world-4 all-gather at BOTH 2048-row and super-chunk sizes
+            // (L1a Guardrail 3: q * D bf16 for per-layer x-gather and, when it fits t.pad/t.parts, q * 4 * D bf16
+            // for qhcResyncBoundary).
             if (w != 0 and cap % w == 0) {
-                const q = cap / w;
-                var wsend = try cuda.DeviceBuffer.alloc(d, q * d2 * 2);
+                const warm_sizes = [_]usize{ @min(cap, 2048), cap };
+                const q_max = cap / w;
+                var wsend = try cuda.DeviceBuffer.alloc(d, q_max * d2 * 2);
                 defer wsend.free();
-                var wrecv = try cuda.DeviceBuffer.alloc(d, w * q * d2 * 2);
+                var wrecv = try cuda.DeviceBuffer.alloc(d, w * q_max * d2 * 2);
                 defer wrecv.free();
-                try comm.allGather(wsend.ptr, wrecv.ptr, q * d2, .bf16, stream);
-                try stream.synchronize();
+                for (warm_sizes, 0..) |nw, si| {
+                    if (si > 0 and nw == warm_sizes[0]) continue;
+                    if (nw == 0 or nw % w != 0) continue;
+                    const q = nw / w;
+                    try comm.allGather(wsend.ptr, wrecv.ptr, q * d2, .bf16, stream);
+                    if (q * 4 * d2 * 2 <= t.part_bytes) {
+                        try comm.allGather(t.pad, t.parts, q * 4 * d2, .bf16, stream);
+                    }
+                    try stream.synchronize();
+                }
             }
         }
     }
@@ -661,13 +691,13 @@ pub const Two = struct {
     /// blocks, its rest block for the experts whose rest is this pair's) into xd [rows * slots, pack] bf16, the rank's
     /// whole intermediate assembled from the two pairs' packs (the same bytes moved as the EXL3 path's fp16 rows), down
     /// for this node's output columns: out [rows, dw[p]] fp32. split_k: a decode round's (mx.gateUp).
-    pub fn expertsNative(t: *const Two, e: *const prompt.Engine, ch: *const prompt.Chunk, ex: weights.Experts, x: u64, ldx: usize, pick: u64, wts: u64, xd: u64, out: u64, rows: usize, split_k: bool) !void {
+    pub fn expertsNative(t: *const Two, e: *const prompt.Engine, ch: *prompt.Chunk, ex: weights.Experts, x: u64, ldx: usize, pick: u64, wts: u64, xd: u64, out: u64, rows: usize, split_k: bool) !void {
         const k = e.mx.?;
-        try mx.gateUp(k, e.s, e.d, ex, ch.mxe, x, ldx, pick, wts, rows, e.c.swiglu_limit, xd, ex.width, split_k);
+        try mx.gateUpCached(k, e.s, e.d, ex, &ch.mxe, x, ldx, pick, wts, rows, e.c.swiglu_limit, xd, ex.width, split_k);
         if (!split_k) if (prompt.ptimer) |pt| pt.mark(e.s, .m_gu) catch {};
         if (t.ir != 0) try t.assembleParity(e, ex, xd, pick, rows * ch.mxe.slots) else try t.catRank(e, xd, t.xd_full, rows * ch.mxe.slots, t.gu, 2);
         if (!split_k) if (prompt.ptimer) |pt| pt.mark(e.s, .m_x) catch {};
-        try mx.down(k, e.s, ex, ch.mxe, t.xd_full, ex.down_k, pick, rows, out, t.dw[t.p], false, split_k);
+        try mx.downCached(k, e.s, ex, &ch.mxe, t.xd_full, ex.down_k, pick, rows, out, t.dw[t.p], false, split_k);
     }
 
     /// Engram's projection summed over the TP2 ranks and cast, kv [n, ew0 + ew1] bf16 = bf16(g0 + g1) (model.py esum
@@ -696,6 +726,32 @@ pub const Two = struct {
         return t.ew[0] + t.ew[1];
     }
 };
+
+/// TF_DS_PF_SUPER agreement at startup across every rank (L1a Guardrail 2): refuses to start if any rank disagrees
+/// on super-chunk capacity (`2048` or `4096`), preventing arena size or collective mismatches between rank 0 and followers.
+pub fn agreeSuperRows(d: *const cuda.Driver, comm: *const Comm, stream: cuda.Stream, want_rows: usize) !usize {
+    const w = comm.world;
+    if (w <= 1) return want_rows;
+    var dev = try cuda.DeviceBuffer.alloc(d, (1 + w) * 4);
+    defer dev.free();
+    const mine: u32 = @intCast(want_rows);
+    try dev.upload(0, std.mem.asBytes(&mine));
+    try comm.allGather(dev.ptr, dev.ptr + 4, 1, .u32, stream);
+    try stream.synchronize();
+    var all: [8]u32 = undefined;
+    if (w > all.len) return error.WorldTooLarge;
+    try dev.download(4, std.mem.sliceAsBytes(all[0..w]));
+    for (all[0..w], 0..) |x, i| {
+        if (x != mine) {
+            std.log.err("TF_DS_PF_SUPER: rank {d} wants {d} rows while this rank wants {d}; start every rank with the same TF_DS_PF_SUPER", .{ i, x, mine });
+            return error.PfSuperMismatch;
+        }
+    }
+    if (want_rows > 2048) {
+        std.log.info("TF_DS_PF_SUPER={d}: adaptive encoder-only prefill super-chunks up to {d} rows on all {d} ranks", .{ want_rows / 2048, want_rows, w });
+    }
+    return want_rows;
+}
 
 test "a node's split: TP over two, the 2D split over four" {
     try std.testing.expectEqual(plan.Split{ .rank = 1, .world = 2 }, try split(1, 2));

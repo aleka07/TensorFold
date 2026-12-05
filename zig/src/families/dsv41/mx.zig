@@ -250,12 +250,15 @@ pub const Kernels = struct {
     pf_gemm_fold: cuda.Function,
     pf_gu: cuda.Function,
     pf_dn: cuda.Function,
+    pf_gu_rem: cuda.Function, // L1c: unified BM=32 remainder-tile gate/up (exact K-step-32 order)
+    pf_dn_rem: cuda.Function, // L1c: unified BM=32 remainder-tile down (exact K-step-32 order)
     pf_gu_nv: cuda.Function, // the same with NVFP4 routed experts
     pf_dn_nv: cuda.Function,
     nv_quant: cuda.Function, // NVFP4's activations, an entry's own (a programmatic dependent launch's predecessor)
     pf_tiles: cuda.Function,
     pf_bf16: cuda.Function,
     pf_off: bool, // TF_DS_PF_TILES=0: prompt chunks on the tile kernels (the same bits)
+    pf_rem_tile: bool, // TF_DS_PF_REM_TILE=0: baseline 64-row-only pf_gu/pf_dn; default 1 (unified BM=32 remainder)
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
         var m = try cuda.Module.load(d, image);
@@ -306,13 +309,22 @@ pub const Kernels = struct {
             .pf_gemm_fold = try pfFunction(m, "tf_dsn_pf_gemm_fold_kernel", pf_gemm_smem),
             .pf_gu = try pfFunction(m, "tf_dsn_pf_gu_kernel", pf_gu_smem),
             .pf_dn = try pfFunction(m, "tf_dsn_pf_dn_kernel", pf_dn_smem),
+            .pf_gu_rem = try pfFunction(m, "tf_dsn_pf_gu_rem_kernel", pf_gu_smem),
+            .pf_dn_rem = try pfFunction(m, "tf_dsn_pf_dn_rem_kernel", pf_dn_smem),
             .pf_gu_nv = try pfFunction(m, "tf_dsn_pf_gu_nv_kernel", pf_gu_smem),
             .pf_dn_nv = try pfFunction(m, "tf_dsn_pf_dn_nv_kernel", pf_dn_smem),
             .nv_quant = try m.function("tf_dsn_nv_quant_kernel"),
             .pf_tiles = try m.function("tf_dsn_pf_tiles_kernel"),
             .pf_bf16 = try pfFunction(m, "tf_dsn_pf_bf16_kernel", pf_bf16_smem),
             .pf_off = if (std.c.getenv("TF_DS_PF_TILES")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false,
+            .pf_rem_tile = parseRemTile(if (std.c.getenv("TF_DS_PF_REM_TILE")) |v| std.mem.span(v) else null),
         };
+    }
+
+    /// TF_DS_PF_REM_TILE: default enabled (true); explicit "0" selects baseline 64-row-only pf_gu/pf_dn for A/B.
+    pub fn parseRemTile(v: ?[]const u8) bool {
+        const s = v orelse return true;
+        return !std.mem.eql(u8, std.mem.trim(u8, s, " \t\r\n"), "0");
     }
 
     fn pfFunction(m: cuda.Module, name: [:0]const u8, smem: u32) !cuda.Function {
@@ -979,11 +991,32 @@ pub const ExpertScratch = struct {
     // tile kernels
     tiles: u64 = 0,
     ntiles: u64 = 0,
+    // L1c tile-list dedup state: incremented by group(), stamped by tileList() so downCached reuses gateUpCached's
+    // tile list without a redundant tf_dsn_pf_tiles_kernel launch (and rebuilds if gateUp took a non-tile fallback).
+    group_gen: u64 = 0,
+    tiles_gen: u64 = 0,
+    tiles_ptr: u64 = 0,
     // NVFP4 routed experts (none otherwise): each entry's codes and E4M3 scales, gate / up's and down's
     nq: u64 = 0, // u8 [rows * slots, D / 2]
     ns: u64 = 0, // u8 [rows * slots, D / 16]
     hnq: u64 = 0, // u8 [rows * slots, I / 2]
     hns: u64 = 0, // u8 [rows * slots, I / 16]
+
+    pub fn markGrouped(sc: *ExpertScratch) void {
+        sc.group_gen +%= 1;
+        if (sc.group_gen == 0) sc.group_gen = 1;
+        sc.tiles_gen = 0;
+    }
+
+    pub fn markTilesBuilt(sc: *ExpertScratch) void {
+        if (sc.group_gen == 0) sc.group_gen = 1;
+        sc.tiles_gen = sc.group_gen;
+        sc.tiles_ptr = sc.tiles;
+    }
+
+    pub fn tilesReusable(sc: *const ExpertScratch) bool {
+        return sc.tiles != 0 and sc.tiles_gen != 0 and sc.tiles_gen == sc.group_gen and sc.tiles_ptr == sc.tiles;
+    }
 
     /// Bytes of NVFP4's entry codes and scales: nq, ns, hnq, hns.
     pub fn nvSizes(rows: usize, slots: usize, d: usize, i: usize) [4]usize {
@@ -1103,8 +1136,18 @@ pub const dec_dn_ks = 2;
 /// split: a decode launch, the GEMV kernels (a warp a column, each row its own arithmetic: its bits at any row count);
 /// prompt chunks: false, the MMA tiles.
 pub fn gateUp(k: *const Kernels, s: cuda.Stream, d: *const cuda.Driver, ex: weights.Experts, sc: ExpertScratch, x: u64, ldx: usize, pick: u64, wts: u64, r: usize, limit: f32, h: u64, ldh: usize, split: bool) !void {
+    return gateUpImpl(k, s, d, ex, null, sc, x, ldx, pick, wts, r, limit, h, ldh, split);
+}
+
+/// gateUp with L1c tile-list cache tracking on `sc` so the paired downCached call skips rebuilding tf_dsn_pf_tiles.
+pub fn gateUpCached(k: *const Kernels, s: cuda.Stream, d: *const cuda.Driver, ex: weights.Experts, sc: *ExpertScratch, x: u64, ldx: usize, pick: u64, wts: u64, r: usize, limit: f32, h: u64, ldh: usize, split: bool) !void {
+    return gateUpImpl(k, s, d, ex, sc, sc.*, x, ldx, pick, wts, r, limit, h, ldh, split);
+}
+
+fn gateUpImpl(k: *const Kernels, s: cuda.Stream, d: *const cuda.Driver, ex: weights.Experts, sc_mut: ?*ExpertScratch, sc: ExpertScratch, x: u64, ldx: usize, pick: u64, wts: u64, r: usize, limit: f32, h: u64, ldh: usize, split: bool) !void {
     const nx = ex.native orelse return error.NotNativeExperts;
     if (r > sc.rows) return error.ScratchTooSmall;
+    if (sc_mut) |sm| sm.markGrouped();
     try group(k, s, d, ex, sc, x, ldx, pick, r, split and k.dec_on, nx.nv);
     const dd: usize = ex.dims;
     if (nx.nv) {
@@ -1171,9 +1214,11 @@ pub fn gateUp(k: *const Kernels, s: cuda.Stream, d: *const cuda.Driver, ex: weig
     const main = (nx.tiles - nx.rest_tiles) * 32;
     if (pfExperts(k, sc, dd, nx.tiles * 32, main) and dd % 128 == 0) {
         try tileList(k, s, sc);
+        if (sc_mut) |sm| sm.markTilesBuilt();
         args.add(sc.tiles);
         args.add(sc.ntiles);
-        return launchShared(if (nx.nv) k.pf_gu_nv else k.pf_gu, s, .{ nx.tiles * 32 / 128, p / pf_bm + ex.count, 1 }, pf_gu_smem, &args);
+        const gu_fn = if (nx.nv) k.pf_gu_nv else if (k.pf_rem_tile) k.pf_gu_rem else k.pf_gu;
+        return launchShared(gu_fn, s, .{ nx.tiles * 32 / 128, p / pf_bm + ex.count, 1 }, pf_gu_smem, &args);
     }
     const t = @min(tiles(r), 2);
     try launch(k.gu[t], s, .{ cdiv(nx.tiles, 4), ny, 1 }, 128, &args);
@@ -1202,6 +1247,15 @@ fn tileList(k: *const Kernels, s: cuda.Stream, sc: ExpertScratch) !void {
 /// id order into out [r, down_n] fp32 (row stride ldo; accumulate: added to it).
 /// split: a decode launch, the GEMV kernel (as gateUp).
 pub fn down(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
+    return downImpl(k, s, ex, null, sc, h, ldh, pick, r, out, ldo, accumulate, split);
+}
+
+/// down reusing gateUpCached's tile list when it was built for the same grouping generation (L1c).
+pub fn downCached(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: *ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
+    return downImpl(k, s, ex, sc, sc.*, h, ldh, pick, r, out, ldo, accumulate, split);
+}
+
+fn downImpl(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc_mut: ?*ExpertScratch, sc: ExpertScratch, h: u64, ldh: usize, pick: u64, r: usize, out: u64, ldo: usize, accumulate: bool, split: bool) !void {
     const nx = ex.native orelse return error.NotNativeExperts;
     const i: usize = ex.down_k;
     const n: usize = ex.down_n;
@@ -1256,10 +1310,14 @@ pub fn down(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: ExpertSc
     } else if (split) {
         if (k.sab) try launch(k.dn_sab, s, .{ cdiv(n, 16), ny, 1 }, 256, &args) else try launch(k.dn_gemv, s, .{ cdiv(n, 8), ny, 1 }, 256, &args);
     } else if (pfExperts(k, sc, i, n, 0)) {
-        try tileList(k, s, sc);
+        if (sc_mut == null or !sc_mut.?.tilesReusable()) {
+            try tileList(k, s, sc);
+            if (sc_mut) |sm| sm.markTilesBuilt();
+        }
         args.add(sc.tiles);
         args.add(sc.ntiles);
-        try launchShared(if (nx.nv) k.pf_dn_nv else k.pf_dn, s, .{ n / 128, p / pf_bm + ex.count, 1 }, pf_dn_smem, &args);
+        const dn_fn = if (nx.nv) k.pf_dn_nv else if (k.pf_rem_tile) k.pf_dn_rem else k.pf_dn;
+        try launchShared(dn_fn, s, .{ n / 128, p / pf_bm + ex.count, 1 }, pf_dn_smem, &args);
     } else {
         const t = @min(tiles(r), 2);
         try launch(k.dn[t], s, .{ cdiv(n / 32, 4), ny, 1 }, 128, &args);
@@ -1276,6 +1334,28 @@ pub fn down(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: ExpertSc
     ca.add(@as(i64, @intCast(ldo)));
     ca.add(@as(c_int, @intFromBool(accumulate)));
     try launch(k.combine, s, .{ cdiv(r * n, 256), 1, 1 }, 256, &ca);
+}
+
+test "L1c tile-list cache reuse and invalidation" {
+    var sc = std.mem.zeroes(ExpertScratch);
+    sc.tiles = 0x1000;
+    try std.testing.expect(!sc.tilesReusable());
+    sc.markGrouped();
+    try std.testing.expect(!sc.tilesReusable());
+    sc.markTilesBuilt();
+    try std.testing.expect(sc.tilesReusable());
+    // Next layer re-groups: invalidates cached tiles until gateUp rebuilds them
+    sc.markGrouped();
+    try std.testing.expect(!sc.tilesReusable());
+    // Different tiles pointer also invalidates
+    sc.markTilesBuilt();
+    sc.tiles = 0x2000;
+    try std.testing.expect(!sc.tilesReusable());
+    // Env parser: default true, only explicit "0" disables
+    try std.testing.expect(Kernels.parseRemTile(null));
+    try std.testing.expect(Kernels.parseRemTile("1"));
+    try std.testing.expect(!Kernels.parseRemTile("0"));
+    try std.testing.expect(!Kernels.parseRemTile(" 0\n"));
 }
 
 test "splits depend on the shape alone and fill the GPU" {

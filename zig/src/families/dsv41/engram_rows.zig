@@ -229,11 +229,11 @@ pub const Rows = struct {
     }
 
     /// The staged misses read now (an AIO ring when given, else the reader pool) and kept.
-    fn readMisses(r: *Rows, st: *Stage, aio: ?*engram_aio.Aio) !void {
+    fn readMisses(r: *Rows, st: *Stage, aio: ?*engram_aio.Aio, stop: ?*const std.atomic.Value(bool)) !void {
         const m = st.misses;
         if (m == 0) return;
         const pk = r.pk[st.j];
-        if (aio) |x| try aioRecords(x, pk, st.ids[0..m], st.dsts[0..m]) else try r.pool.gatherRecords(pk, st.ids[0..m], st.dsts[0..m]);
+        if (aio) |x| try aioRecords(x, pk, st.ids[0..m], st.dsts[0..m], stop) else try r.pool.gatherRecords(pk, st.ids[0..m], st.dsts[0..m]);
         r.keep(st);
     }
 
@@ -264,7 +264,7 @@ pub const Rows = struct {
             st.batch = 0;
             try r.aio.?.wait(id);
             r.keep(st);
-        } else try r.readMisses(st, r.aio);
+        } else try r.readMisses(st, r.aio, null);
         try upload(s, r.round_dev, st.bytes[0..bytes]);
         if (r.owned and r.nodes > 1) try c.maxBytes(r.round_dev, bytes, s);
         try r.kernels.decodeRows(s, r.round_dev, out, rows, sl, if (r.owned) r.lo else 0, r.k, r.dim);
@@ -289,8 +289,14 @@ pub const Rows = struct {
 
     /// A prompt chunk's rows of Engram layer slot `j` staged in `st` (the chunk's own, or a read-ahead's) and read.
     pub fn chunkRead(r: *Rows, st: *Stage, j: usize, hashes: []const i64, n: usize, layers: usize) !void {
+        return r.chunkReadStop(st, j, hashes, n, layers, null);
+    }
+
+    /// chunkRead with cooperative `stop` polling between AIO batches (for engramWorker under PREFILL_YIELD).
+    pub fn chunkReadStop(r: *Rows, st: *Stage, j: usize, hashes: []const i64, n: usize, layers: usize, stop: ?*const std.atomic.Value(bool)) !void {
+        if (stop) |s| if (s.load(.acquire)) return error.Cancelled;
         try r.plan(st, j, hashes, n, layers);
-        try r.readMisses(st, r.paio);
+        try r.readMisses(st, r.paio, stop);
     }
 
     /// A staged chunk's records uploaded, combined over the nodes (owned) and decoded into `out` (bf16 [n][k][dim]).
@@ -323,13 +329,14 @@ fn upload(s: cuda.Stream, dst: u64, src: []const u8) !void {
 }
 
 /// Records of `ids` from `pk` into `dsts` through `aio`: batches of half its ring, all submitted, waited for in order.
-fn aioRecords(aio: *engram_aio.Aio, pk: engram_io.Packed, ids: []const i64, dsts: []const [*]u8) !void {
+fn aioRecords(aio: *engram_aio.Aio, pk: engram_io.Packed, ids: []const i64, dsts: []const [*]u8, stop: ?*const std.atomic.Value(bool)) !void {
     const per = @max(aio.slots / 2, 1);
     var batch: [64]u64 = undefined;
     var nb: usize = 0;
     var at: usize = 0;
     errdefer for (batch[0..nb]) |id| aio.wait(id) catch {};
     while (at < ids.len) : (at += per) {
+        if (stop) |s| if (s.load(.acquire)) return error.Cancelled;
         const n = @min(per, ids.len - at);
         if (nb == batch.len) return error.TooManyRows;
         batch[nb] = try aio.startRecords(pk, ids[at..][0..n], dsts[at..][0..n]);
@@ -340,6 +347,11 @@ fn aioRecords(aio: *engram_aio.Aio, pk: engram_io.Packed, ids: []const i64, dsts
             for (batch[i + 1 .. nb]) |rest| aio.wait(rest) catch {};
             nb = 0;
             return err;
+        };
+        if (stop) |s| if (s.load(.acquire)) {
+            for (batch[i + 1 .. nb]) |rest| aio.wait(rest) catch {};
+            nb = 0;
+            return error.Cancelled;
         };
     }
     nb = 0;
