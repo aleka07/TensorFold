@@ -45,6 +45,8 @@ pub const Ops = struct {
     rest_group: cuda.Function,
     remap_picks: cuda.Function,
     assemble_rest: cuda.Function,
+    markov_topk: cuda.Function,
+    markov_pick_keyed: cuda.Function,
 
     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
@@ -80,6 +82,8 @@ pub const Ops = struct {
             .rest_group = try fm.function("tf_ds_rest_group_kernel"),
             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
             .assemble_rest = try fm.function("tf_ds_assemble_rest_kernel"),
+            .markov_topk = try fm.function("tf_ds_markov_topk_kernel"),
+            .markov_pick_keyed = try fm.function("tf_ds_markov_pick_keyed_kernel"),
         };
     }
 
@@ -361,6 +365,72 @@ pub const Ops = struct {
         a.add(@as(u32, @intFromBool(reset)));
         a.add(cap);
         try go(o.gpu_clock, s, 1, 32, &a);
+    }
+
+    /// L2: shard-local exact top-K over Markov-biased draft logits (lg + bias_fp16) in (score desc, global_id asc) order.
+    pub fn markovTopK(
+        o: *const Ops,
+        s: cuda.Stream,
+        lg: u64,
+        l_row: usize,
+        tok: u64,
+        t_stride: usize,
+        slot_tbl: u64,
+        cache: u64,
+        stage: u64,
+        cols: usize,
+        vocab: usize,
+        vocab_lo: usize,
+        params: u64,
+        send: u64,
+        k_max: usize,
+        rows: usize,
+    ) !void {
+        if (rows == 0) return;
+        if (k_max == 0 or k_max > 64 or k_max % 2 != 0) return error.BadTopK;
+        var a: cuda.Args = .{};
+        a.add(lg);
+        a.add(@as(u64, l_row));
+        a.add(tok);
+        a.add(@as(c_int, @intCast(t_stride)));
+        a.add(slot_tbl);
+        a.add(cache);
+        a.add(stage);
+        a.add(@as(c_int, @intCast(cols)));
+        a.add(@as(c_int, @intCast(vocab)));
+        a.add(@as(c_int, @intCast(vocab_lo)));
+        a.add(params);
+        a.add(send);
+        a.add(@as(c_int, @intCast(k_max)));
+        try go(o.markov_topk, s, rows, 1024, &a);
+    }
+
+    /// L2: merge gathered [world, rows, k_max] candidates across ranks and pick next Markov token with f64 keyed Gumbel.
+    pub fn markovPickKeyed(
+        o: *const Ops,
+        s: cuda.Stream,
+        mg: u64,
+        world: usize,
+        rows: usize,
+        k_max: usize,
+        params: u64,
+        step: usize,
+        out: u64,
+        o_stride: usize,
+    ) !void {
+        if (rows == 0) return;
+        if (world == 0 or world > 4) return error.UnsupportedWorld;
+        if (k_max == 0 or k_max > 64 or k_max % 2 != 0) return error.BadTopK;
+        var a: cuda.Args = .{};
+        a.add(mg);
+        a.add(@as(c_int, @intCast(world)));
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(k_max)));
+        a.add(params);
+        a.add(@as(c_int, @intCast(step)));
+        a.add(out);
+        a.add(@as(c_int, @intCast(o_stride)));
+        try go(o.markov_pick_keyed, s, rows, 64, &a);
     }
 
     /// dst row i = src row idx[i] (int64 indices, rows of `bytes` bytes); an index outside [0, src_rows) sets the

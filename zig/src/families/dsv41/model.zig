@@ -376,6 +376,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
+        try agreeGumbelDraft(d, &m.comm, m.stream);
         logPdlControls(m.comm.rank);
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.round_rows = o.round_rows;
@@ -1030,11 +1031,41 @@ pub const Model = struct {
 
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
     /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
-    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
+    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, pass_sampling: ?[]const draft.PassSampling) !void {
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
-        try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
+        try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, pass_sampling, null);
     }
 };
+
+/// TF_DS_GUMBEL_DRAFT (default 1; 0 reverts to stock greedy DSpark): agreed across all ranks at startup so no rank
+/// captures a mismatched Markov collective or pass graph.
+fn agreeGumbelDraft(d: *const cuda.Driver, comm: *const comm_mod.Comm, stream: cuda.Stream) !void {
+    const want = draft.gumbelDraftEnv();
+    if (comm.world <= 1) {
+        draft.gumbel_draft = want;
+        return;
+    }
+    const w = comm.world;
+    var dev = try cuda.DeviceBuffer.alloc(d, (1 + w) * 4);
+    defer dev.free();
+    const mine: u32 = @intFromBool(want);
+    try dev.upload(0, std.mem.asBytes(&mine));
+    try comm.allGather(dev.ptr, dev.ptr + 4, 1, .u32, stream);
+    try stream.synchronize();
+    var all: [8]u32 = undefined;
+    if (w > all.len) return error.WorldTooLarge;
+    try dev.download(4, std.mem.sliceAsBytes(all[0..w]));
+    var on: usize = 0;
+    for (all[0..w]) |x| on += x;
+    if (on != 0 and on != w) {
+        std.log.err("TF_DS_GUMBEL_DRAFT: enabled on {d} of {d} ranks (this one: {s}); start every rank with the same value", .{ on, w, if (want) "1" else "0" });
+        return error.GumbelDraftMismatch;
+    }
+    draft.gumbel_draft = on == w;
+    if (comm.rank == 0) {
+        std.log.info("TF_DS_GUMBEL_DRAFT={d}: keyed Gumbel-coupled DSpark drafting {s} (K_max={d}) on all {d} ranks", .{ @intFromBool(draft.gumbel_draft), if (draft.gumbel_draft) "enabled" else "disabled (stock greedy)", draft.gumbel_k_max, w });
+    }
+}
