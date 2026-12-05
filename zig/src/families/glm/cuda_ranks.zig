@@ -269,6 +269,17 @@ pub fn ownRoce(s: Settings, world: usize) bool {
     return !(s.roce_multi and world >= 3);
 }
 
+/// Refuses opt-in W8A8 prompt GEMMs for distributed TP worlds: `checkW8a8` inspects each rank's
+/// local non-finite quantizer latch without cross-rank consensus, so `world > 1` could split collectives.
+pub fn refuseW8a8(s: Settings, world: usize) error{W8a8UnsupportedDistributed}!void {
+    if (s.w8a8 and world > 1) {
+        if (!@import("builtin").is_test) {
+            std.log.err("TF_GLM_W8A8=1 is unsupported for TP world > 1 (world={d}); set TF_GLM_W8A8=0", .{world});
+        }
+        return error.W8a8UnsupportedDistributed;
+    }
+}
+
 /// Whether TF_GLM_ROCE_MULTI's wire opens at TF_GLM_WORLD: three ranks or more (cuda_roce_multi); TP=2 stays on NCCL.
 fn wireOpens(get: *const fn ([:0]const u8) ?[]const u8) bool {
     const v = get("TF_GLM_WORLD") orelse return false;

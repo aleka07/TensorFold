@@ -2,6 +2,7 @@
 const std = @import("std");
 const fw = @import("cuda_forward.zig");
 const engine = @import("cuda_engine.zig");
+const kv_shard = @import("cuda_kv_shard.zig");
 const Engine = engine.Engine;
 
 /// Whether a stream besides `s` is past its prompt pass (a lane with no fill): a solo pass would hold up its rounds.
@@ -30,19 +31,32 @@ fn rowsAt(start: usize, len: usize) usize {
     return @min(len - start, fw.solo_rows);
 }
 
+/// Whether a KV-sharded stream's hold has room for a `rows`-row solo pass:
+/// unsharded (`hold == null`) or twinned (`h.twin`) prompts attend locally without `kv_room`;
+/// a non-twin sharded prompt exchanges `rows` through `kv_room` (`e.kv_ctx.rows`), so it must fit.
+pub fn kvRoomFits(hold: ?kv_shard.Hold, kv_shard_on: bool, kv_rows: usize, rows: usize) bool {
+    if (!kv_shard_on) return true;
+    const h = hold orelse return true;
+    if (h.twin) return true;
+    return rows <= kv_rows;
+}
+
 /// Rank 0's choice for the step at `start`; not beside what reads a chunk's rows, nor with request starts (cut there).
 pub fn at(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
     if (e.bp.rows < fw.solo_rows or e.prompt_logprobs != null or e.prompt_profs[3] != null or e.cur.cuts.items.len > 0) return false;
     if (e.images) |v| if (v.rowCount() > 0) return false;
     if (!takesTwo(start, len, if (marks) |m| m.at else &.{})) return false;
+    const rows = rowsAt(start, len);
+    if (!kvRoomFits(e.cur.st.hold, e.settings.kv_shard.on, if (e.kv_room != null) e.kv_ctx.rows else 0, rows)) return false;
     // a resumed step restores its kept state, and the rings' base, after this choice
     const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
-    return ringsAgree(base, e.cur.st.ring_rows, start, rowsAt(start, len));
+    return ringsAgree(base, e.cur.st.ring_rows, start, rows);
 }
 
 /// Whether a pass of `rows` past a chunk may run: `at`'s rule on every rank, its kept state restored.
 pub fn allowed(e: *const Engine, start: usize, rows: usize) bool {
     if (e.bp.rows < rows or e.prompt_logprobs != null or e.cur.cuts.items.len > 0) return false;
+    if (!kvRoomFits(e.cur.st.hold, e.settings.kv_shard.on, if (e.kv_room != null) e.kv_ctx.rows else 0, rows)) return false;
     return ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rows);
 }
 
@@ -84,4 +98,13 @@ test "a solo pass fits a whole ring once it rebases, and its buffers only when a
     try std.testing.expectEqual(@as(usize, fw.solo_rows), @import("cuda_state.zig").index_ring);
     try std.testing.expectEqual(@as(usize, fw.prefill_rows), bufferRows(false));
     try std.testing.expectEqual(@as(usize, fw.solo_rows), bufferRows(true));
+}
+
+test "a solo pass stays within kv_room when KV_SHARD lacks a prompt twin" {
+    try std.testing.expect(kvRoomFits(null, false, 0, fw.solo_rows));
+    try std.testing.expect(kvRoomFits(null, true, fw.prefill_rows, fw.solo_rows));
+    try std.testing.expect(kvRoomFits(.{ .owner = 0, .twin = true }, true, fw.prefill_rows, fw.solo_rows));
+    try std.testing.expect(!kvRoomFits(.{ .owner = 0, .twin = false }, true, fw.prefill_rows, fw.solo_rows));
+    try std.testing.expect(!kvRoomFits(.{ .owner = 1, .twin = false }, true, fw.prefill_rows, fw.prefill_rows + 1));
+    try std.testing.expect(kvRoomFits(.{ .owner = 1, .twin = false }, true, fw.prefill_rows, fw.prefill_rows));
 }

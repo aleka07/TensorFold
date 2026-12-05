@@ -155,6 +155,8 @@ pub const Engine = struct {
         try ranks.probeStart(d, lib, comm, stream, o.settings, rank, world);
         // TF_GLM_KV_SHARD's refusals, alike on every rank from the agreed fingerprint, before anything loads
         try kv_shard.refuse(o.settings.kv_shard, .{ .world = world, .kv8 = o.settings.kv8, .pages = o.settings.pages, .mtp_drafts = mtp_body });
+        // TF_GLM_W8A8=1 is single-rank only until non-finite quantizer latches are cross-rank synchronized
+        try ranks.refuseW8a8(o.settings, world);
         const place = mesh_mod.Mesh.init(.{ .tensor = std.math.cast(u32, world) orelse 0 }, std.math.cast(u32, rank) orelse std.math.maxInt(u32)) catch return error.BadRank;
         const tg = place.group(.tensor);
         const share = try shard.Share.of(&c, tg.rank, tg.world);

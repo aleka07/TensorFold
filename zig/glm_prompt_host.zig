@@ -295,3 +295,20 @@ test "GLM structured: prompt rows survive without an MTP head" {
     try t.expectEqual(@as(usize, 0), e2.seqs[4].st.mtp_len);
     try t.expectEqual(@as(u16, 33), held(&e2, 4));
 }
+
+test "GLM prompt workflow: W8A8 refused for TP world > 1 and solo passes guarded on non-twin KV shard room" {
+    try glm.ranks.refuseW8a8(.{ .w8a8 = false }, 2);
+    try glm.ranks.refuseW8a8(.{ .w8a8 = true }, 1);
+    try t.expectError(error.W8a8UnsupportedDistributed, glm.ranks.refuseW8a8(.{ .w8a8 = true }, 2));
+    try t.expectError(error.W8a8UnsupportedDistributed, glm.ranks.refuseW8a8(.{ .w8a8 = true }, 4));
+
+    const solo = glm.prompt_solo;
+    const Hold = glm.kv_shard.Hold;
+    try t.expect(solo.kvRoomFits(null, false, 0, 4096));
+    try t.expect(solo.kvRoomFits(null, true, 2048, 4096));
+    try t.expect(solo.kvRoomFits(Hold{ .owner = 0, .twin = true }, true, 2048, 4096));
+    try t.expect(!solo.kvRoomFits(Hold{ .owner = 0, .twin = false }, true, 2048, 4096));
+    try t.expect(!solo.kvRoomFits(Hold{ .owner = 1, .twin = false }, true, 2048, 2049));
+    try t.expect(solo.kvRoomFits(Hold{ .owner = 1, .twin = false }, true, 2048, 2048));
+    try t.expect(solo.kvRoomFits(Hold{ .owner = 0, .twin = false }, true, 4096, 4096));
+}

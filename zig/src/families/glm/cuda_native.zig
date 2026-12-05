@@ -215,6 +215,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         return err;
     };
     try @import("cuda_roce_multi.zig").validate(p.world, p.rank, set.roce_multi);
+    try ranks.refuseW8a8(set, p.world);
     set.kv8 = o.kv8;
     if (share_mod.moved((@import("sys").environment.Process{}).get("TF_GLM_KV_SHARE") orelse "")) return error.GlmKvShareMoved; // before any rank opens
     const share_snaps = try kp.sharing();

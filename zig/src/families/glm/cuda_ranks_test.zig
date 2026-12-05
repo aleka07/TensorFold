@@ -254,6 +254,10 @@ test "TF_GLM_W8A8: off by default, 0 or 1, requires TF_GLM_MM=1, bad value refus
     try std.testing.expectEqualStrings("TF_GLM_W8A8: 0 or 1", problem);
     try std.testing.expectError(error.BadSetting, Settings.read(&Env.no_mm, &problem));
     try std.testing.expectEqualStrings("TF_GLM_W8A8=1 requires TF_GLM_MM=1", problem);
+    try ranks.refuseW8a8(.{ .w8a8 = false }, 2);
+    try ranks.refuseW8a8(.{ .w8a8 = true }, 1);
+    try std.testing.expectError(error.W8a8UnsupportedDistributed, ranks.refuseW8a8(.{ .w8a8 = true }, 2));
+    try std.testing.expectError(error.W8a8UnsupportedDistributed, ranks.refuseW8a8(.{ .w8a8 = true }, 4));
 }
 
 test "TF_GLM_KDA_WY: off by default, 0 or 1, bad value refused" {
