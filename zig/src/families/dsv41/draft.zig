@@ -25,9 +25,77 @@ const mx = @import("mx.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const sampling = @import("sampling.zig");
 
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
+
+/// L2: fixed even shard-local top-K width for Keyed Gumbel-Coupled DSpark drafting (K_max * 8 B = 512 B = 32 float4s/stream,
+/// 16-byte aligned for all4 RDMA and fixed-shape inside PassGraphs).
+pub const gumbel_k_max: usize = 64;
+
+/// TF_DS_GUMBEL_DRAFT (default 1; 0 cleanly reverts to stock greedy DSpark for instant A/B).
+pub var gumbel_draft: bool = true;
+
+pub fn gumbelDraftEnv() bool {
+    const v = std.c.getenv("TF_DS_GUMBEL_DRAFT") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// Fixed-width per-stream sampling descriptor matching CUDA `TfDsPassSampling` (48 B, 8-byte aligned).
+/// Uploaded into the fixed-address `dr.samp` arena buffer before each pass so `PassGraphs` stays graph-safe.
+pub const PassSampling = extern struct {
+    seed: u64 = 0,
+    temperature: f64 = 0.0,
+    top_p: f64 = 1.0,
+    min_p: f64 = 0.0,
+    q0: u64 = 0, // position of pending token; Markov step j (0..steps-1) predicts pos = q0 + 1 + j
+    top_k: u32 = 0, // requested top_k in [1, gumbel_k_max] when eligible
+    flags: u32 = 0, // bit 0: 1 = keyed Gumbel-coupled sampled, 0 = greedy argmax
+
+    pub const flag_sampled: u32 = 1;
+
+    pub fn isSampled(p: PassSampling) bool {
+        return (p.flags & flag_sampled) != 0;
+    }
+
+    pub fn forStream(
+        gumbel_on: bool,
+        q0: u64,
+        temperature: f64,
+        top_k: u32,
+        top_p: f64,
+        min_p: f64,
+        seed: u64,
+        has_grammar: bool,
+    ) PassSampling {
+        const eligible = gumbel_on and !has_grammar and temperature > 0.0 and top_k >= 1 and top_k <= gumbel_k_max;
+        if (!eligible) return .{ .q0 = q0 };
+        return .{
+            .seed = seed,
+            .temperature = temperature,
+            .top_p = top_p,
+            .min_p = min_p,
+            .q0 = q0,
+            .top_k = top_k,
+            .flags = flag_sampled,
+        };
+    }
+};
+
+/// Candidate tuple gathered across ranks matching CUDA `TfDsMarkovCand` (8 B -> even K_max is 16-byte aligned).
+pub const MarkovCand = extern struct {
+    val: f32,
+    id: u32, // global vocabulary token ID (0..vocab-1); invalid_id for padding
+
+    pub const invalid_id: u32 = 0x7fffffff;
+};
+
+comptime {
+    std.debug.assert(@sizeOf(PassSampling) == 48);
+    std.debug.assert(@sizeOf(MarkovCand) == 8);
+    std.debug.assert(gumbel_k_max % 2 == 0 and gumbel_k_max <= 64);
+}
 
 /// MultiDecoder's stream slots in the served lane (--parallel 4): the pool's streams.
 pub const max_streams = 16; // the most streams any stream setting (Model.streams) gives the pool
@@ -258,34 +326,50 @@ fn pairGather(e: *const Engine, src: u64, dst: u64, R: usize, width: usize) !voi
     return tw.pairGather(e, src, dst, R, width, 4);
 }
 
-/// TF_DS_MARKOV_RDMA (default 1; 0: off): route 2D TP4 MarkovGather over the all4 RDMA ring (in NCCL rank order)
-/// instead of falling back to 5x 4-rank NCCL allGathers/pass when `e.ring == null`.
+/// TF_DS_MARKOV_RDMA (default 1; 0: off): route 2D TP4 Markov gathers (both stock greedy 16 B/row and L2 Gumbel
+/// top-K 512 B/row) over the `all4` RDMA ring in exact NCCL rank order (`0,1,3,2` `nccl[q]` layout) instead of
+/// 4-rank NCCL `allGather` when `e.ring == null`.
 pub var markov_rdma: bool = true;
 
-/// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst.
+/// Unified 4-rank Markov gather (`[rows, row_bytes]` -> `[world, rows, row_bytes]` in exact NCCL rank order):
+/// routes through `tw.allGather4` (`all4` RDMA ring via `allGatherOrdered`, with automatic NCCL fallback if
+/// `tw.rings == null` or packet exceeds `ring_bytes`) when `markov_rdma` is enabled on 2D TP4; otherwise falls back
+/// to `e.gatherF32` (NCCL on 2D TP4, TP2 RDMA/NCCL on TP2). Fixed arena addresses (`dr.msc.send` / `dr.mg`) stay
+/// `PassGraphs`-safe in both modes.
+fn gatherMarkov4(e: *const Engine, send: u64, dst: u64, rows: usize, row_bytes: usize) !u64 {
+    if (markov_rdma) if (e.two) |tw| {
+        try tw.allGather4(e, send, dst, rows, row_bytes);
+        return dst;
+    };
+    try e.gatherF32(send, dst, (rows * row_bytes) / 4);
+    return dst;
+}
+
+/// The per-step gather of the Markov loop's bests: [world, rows, 4] fp32 into dst (stock greedy path).
 const MarkovGather = struct {
     e: *const Engine,
     dst: u64,
 
     fn run(ctx: *anyopaque, send: u64, rows: usize) anyerror!u64 {
         const g: *MarkovGather = @ptrCast(@alignCast(ctx));
-        if (markov_rdma) if (g.e.two) |tw| {
-            try tw.allGather4(g.e, send, g.dst, rows, 16);
-            return g.dst;
-        };
-        try g.e.gatherF32(send, g.dst, rows * 4);
-        return g.dst;
+        return gatherMarkov4(g.e, send, g.dst, rows, 16);
     }
 };
 
-/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps): every pointer it reads is a fixed
-/// buffer and every per-pass value (ids, positions, slots, the pick lists) is uploaded ahead of the replay.
+/// L2: gather fixed-width [rows, k_max] MarkovCand tuples (8 B each -> 512 B/row at K_max=64, 8 KiB max send / 32 KiB
+/// max dst at N=16) across all ranks into dst [world, rows, k_max] in NCCL rank order via the unified `gatherMarkov4` path.
+fn gatherTopK(e: *const Engine, send: u64, dst: u64, rows: usize, k_max: usize) !u64 {
+    return gatherMarkov4(e, send, dst, rows, k_max * @sizeOf(MarkovCand));
+}
+
+/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, gumbel): every pointer it reads is a fixed
+/// buffer and every per-pass value (ids, positions, slots, sampling descriptors, pick lists) is uploaded ahead of replay.
 pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
     captures: u64 = 0, // captures attempted (TF_DS_GRAPH_FAIL_TEST=RANK:N:pass counts them)
 
-    pub const Key = struct { streams: u32, steps: u32 };
+    pub const Key = struct { streams: u32, steps: u32, gumbel: bool = false };
 
     pub fn init(gpa: std.mem.Allocator) PassGraphs {
         return .{ .gpa = gpa };
@@ -302,8 +386,8 @@ pub const PassGraphs = struct {
         return g.map.count();
     }
 
-    fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize) !void {
-        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps) };
+    fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, use_gumbel: bool) !void {
+        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .gumbel = use_gumbel };
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
         // G0.3, as round.Graphs.run: every rank captures and instantiates (the map's room reserved first), then all
         // agree before any launch; one failure fails the pass on every rank
@@ -321,7 +405,7 @@ pub const PassGraphs = struct {
                 failed = err;
                 break :capture;
             };
-            dr.body(e, ch, pool, N, steps, null) catch |err| {
+            dr.body(e, ch, pool, N, steps, use_gumbel, null) catch |err| {
                 if (cuda.graph.endCapture(e.s)) |got| {
                     var x = got;
                     x.deinit();
@@ -422,7 +506,8 @@ pub const Drafter = struct {
     // the Markov loop
     mk: tri_markov.Markov,
     msc: tri_markov.Scratch,
-    mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
+    mg: u64, // gathered candidates: [world, max_streams, gumbel_k_max] MarkovCand (covers stock [world, max_streams, 4] fp32)
+    samp: u64 = 0, // fixed-address arena buffer: PassSampling [max_streams] uploaded before each pass (PassGraphs-safe)
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
     embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
@@ -570,14 +655,17 @@ pub const Drafter = struct {
             try e.s.synchronize(); // (the host table is freed next)
         }
         try dr.mk.fill(e.t, tok, k, cache, slot);
+        const markov_send_bytes = max_streams * gumbel_k_max * @sizeOf(MarkovCand);
         dr.msc = .{
             .pv = try a.take(max_streams * dr.mk.n_part * 4),
             .pi = try a.take(max_streams * dr.mk.n_part * 4),
-            .send = try a.take(max_streams * 4 * 4),
+            .send = try a.take(markov_send_bytes),
             .stage = try a.take(max_streams * dr.mk.cols * 2),
         };
-        try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
-        dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
+        try prompt.fill(e, dr.msc.send, 0, markov_send_bytes);
+        dr.mg = try a.take(dr.mk.world * markov_send_bytes);
+        dr.samp = try a.take(max_streams * @sizeOf(PassSampling));
+        try prompt.fill(e, dr.samp, 0, max_streams * @sizeOf(PassSampling));
 
         dr.out = try a.take(max_streams * (max_block + 1) * 8);
         // the confidence head
@@ -708,12 +796,16 @@ pub const Drafter = struct {
 
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs. Each slot's rings hold its positions before q0 (absorbed).
-    pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, probe: ?Probe) !void {
+    /// When `gumbel_draft` is true and `pass_sampling` is supplied (and `probe == null`), runs L2 Keyed Gumbel-Coupled
+    /// Markov drafting via the fixed-address `dr.samp` buffer; otherwise runs stock greedy DSpark.
+    pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, pass_sampling: ?[]const PassSampling, probe: ?Probe) !void {
         const N = tokens.len;
         const n = dr.n;
         const R = N * n;
         if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
         if (steps == 0 or steps > n) return error.BadDraftPass;
+        const use_gumbel = gumbel_draft and pass_sampling != null and probe == null;
+        if (use_gumbel and pass_sampling.?.len != N) return error.BadDraftPass;
         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
         var hv: [6 * max_rows]i64 = @splat(0);
         var hb: [max_rows * pick_pad]i64 = @splat(-1);
@@ -738,6 +830,15 @@ pub const Drafter = struct {
         var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
+        if (use_gumbel) {
+            var hs: [max_streams]PassSampling = @splat(.{});
+            for (0..N) |i| {
+                hs[i] = pass_sampling.?[i];
+                if (q0[i] < 0) return error.BadDraftPass;
+                hs[i].q0 = @intCast(q0[i]);
+            }
+            try prompt.upload(e, dr.samp, &hs, N * @sizeOf(PassSampling));
+        }
         var dprobe: DumpProbe = .{ .e = e, .dr = dr, .pool = pool, .R = R, .N = N, .steps = steps };
         const dumping = ddump != null and ddump_count == ddump_pass and probe == null;
         if (ddump != null) ddump_count += 1;
@@ -745,7 +846,7 @@ pub const Drafter = struct {
             ddump_on = true;
             defer ddump_on = false;
             dd(e, "rows", 0, dr.rows, hv.len * 8);
-            try dr.body(e, ch, pool, N, steps, .{ .ctx = &dprobe, .at = DumpProbe.at });
+            try dr.body(e, ch, pool, N, steps, use_gumbel, .{ .ctx = &dprobe, .at = DumpProbe.at });
             dd(e, "out", 0, dr.out, N * ts * 8);
             if (ddump_node == 0) {
                 var mb: [512]u8 = undefined;
@@ -759,9 +860,9 @@ pub const Drafter = struct {
             }
         } else if (dprof and probe == null) {
             pmark(e, .start);
-            try dr.body(e, ch, pool, N, steps, null);
+            try dr.body(e, ch, pool, N, steps, use_gumbel, null);
             prof_passes += 1;
-        } else if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps) else try dr.body(e, ch, pool, N, steps, probe);
+        } else if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, use_gumbel) else try dr.body(e, ch, pool, N, steps, use_gumbel, probe);
         // one host read: the drafts and the confidences
         try e.s.synchronize();
         var hc: [max_streams * max_block]f32 = undefined;
@@ -813,8 +914,8 @@ pub const Drafter = struct {
     }
 
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
-    /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column): what a pass graph captures.
-    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, probe: ?Probe) !void {
+    /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column, and `dr.samp`): what a pass graph captures.
+    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, use_gumbel: bool, probe: ?Probe) !void {
         const c = e.c;
         const t = e.t;
         const n = dr.n;
@@ -872,8 +973,36 @@ pub const Drafter = struct {
         pmark(e, .head);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
-        var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        if (use_gumbel) {
+            if (N > tri_markov.np or head.n != dr.mk.cols) return error.BadDraftPass;
+            const vocab_lo = dr.mk.seg0 * dr.mk.n_cols;
+            for (0..steps) |i| {
+                const tok = dr.out + 8 * i;
+                try dr.mk.bias(t, tok, ts, dr.mk.slot, dr.msc.stage, dr.mk.cols, N);
+                try e.ops.markovTopK(
+                    e.s,
+                    dr.local + 4 * i * dr.mk.cols,
+                    n * dr.mk.cols,
+                    tok,
+                    ts,
+                    dr.mk.slot,
+                    dr.mk.cache,
+                    dr.msc.stage,
+                    dr.mk.cols,
+                    c.vocab,
+                    vocab_lo,
+                    dr.samp,
+                    dr.msc.send,
+                    gumbel_k_max,
+                    N,
+                );
+                const gathered = if (dr.mk.split) try gatherTopK(e, dr.msc.send, dr.mg, N, gumbel_k_max) else dr.msc.send;
+                try e.ops.markovPickKeyed(e.s, gathered, dr.mk.world, N, gumbel_k_max, dr.samp, i, dr.out + 8 * (i + 1), ts);
+            }
+        } else {
+            var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+            try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        }
         try Probe.check(probe, .markov, S, dr.out);
         pmark(e, .markov);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
@@ -1103,6 +1232,97 @@ pub fn chooseKWith(conf: []const f32, kmax: usize, live: usize, drafts: usize, r
     return best;
 }
 
+/// Exact host-side mirror of the L2 shard-local top-K + cross-rank merge + keyed f64 Gumbel pick
+/// (`tf_ds_markov_topk_kernel` + `tf_ds_markov_pick_keyed_kernel`), used by host unit tests to verify
+/// 2D quarter global-ID mapping (`0,1,3,2` order), `pos = q0 + 1 + step`, tied-logits clamping, and 100% acceptance.
+pub fn hostShardTopK(scores: []const f32, vocab_lo: usize, p: PassSampling, out: *[gumbel_k_max]MarkovCand) void {
+    const ninf = -std.math.inf(f32);
+    for (out) |*c| c.* = .{ .val = ninf, .id = MarkovCand.invalid_id };
+    if (scores.len == 0) return;
+    if (!p.isSampled()) {
+        var have = false;
+        var bv: f32 = ninf;
+        var bi: u32 = MarkovCand.invalid_id;
+        for (scores, 0..) |v, c| {
+            if (std.math.isNan(v)) continue;
+            const gid: u32 = @intCast(vocab_lo + c);
+            if (!have or v > bv or (v == bv and gid < bi)) {
+                bv = v;
+                bi = gid;
+                have = true;
+            }
+        }
+        if (have) out[0] = .{ .val = bv, .id = bi };
+        return;
+    }
+    const k = @max(@as(usize, 1), @min(@as(usize, p.top_k), @min(gumbel_k_max, scores.len)));
+    var n: usize = 0;
+    for (scores, 0..) |v, c| {
+        if (std.math.isNan(v)) continue;
+        const gid: u32 = @intCast(vocab_lo + c);
+        if (n == k and !(v > out[k - 1].val or (v == out[k - 1].val and gid < out[k - 1].id))) continue;
+        var j: usize = if (n < k) n else k - 1;
+        while (j > 0 and (v > out[j - 1].val or (v == out[j - 1].val and gid < out[j - 1].id))) : (j -= 1) {
+            out[j] = out[j - 1];
+        }
+        out[j] = .{ .val = v, .id = gid };
+        if (n < k) n += 1;
+    }
+}
+
+pub fn hostPickKeyed(shards: []const [gumbel_k_max]MarkovCand, p: PassSampling, step: usize) !u32 {
+    if (!p.isSampled()) {
+        var have = false;
+        var bv: f32 = -std.math.inf(f32);
+        var bi: u32 = MarkovCand.invalid_id;
+        for (shards) |sh| {
+            const c = sh[0];
+            if (c.id == MarkovCand.invalid_id or std.math.isNan(c.val)) continue;
+            if (!have or c.val > bv or (c.val == bv and c.id < bi)) {
+                bv = c.val;
+                bi = c.id;
+                have = true;
+            }
+        }
+        return if (have) bi else 0;
+    }
+    const want = @max(@as(usize, 1), @min(@as(usize, p.top_k), gumbel_k_max));
+    var ptrs: [4]usize = @splat(0);
+    var vals: [gumbel_k_max]f32 = undefined;
+    var ids: [gumbel_k_max]i64 = undefined;
+    var got: usize = 0;
+    while (got < want) {
+        var best_w: ?usize = null;
+        var bv: f32 = -std.math.inf(f32);
+        var bi: u32 = MarkovCand.invalid_id;
+        for (shards, 0..) |sh, w| {
+            if (ptrs[w] >= gumbel_k_max) continue;
+            const c = sh[ptrs[w]];
+            if (c.id == MarkovCand.invalid_id or std.math.isNan(c.val)) continue;
+            if (best_w == null or c.val > bv or (c.val == bv and c.id < bi)) {
+                best_w = w;
+                bv = c.val;
+                bi = c.id;
+            }
+        }
+        const bw = best_w orelse break;
+        vals[got] = bv;
+        ids[got] = @intCast(bi);
+        ptrs[bw] += 1;
+        got += 1;
+    }
+    if (got == 0) return 0;
+    const pos: u64 = p.q0 + 1 + @as(u64, step);
+    const chosen = try sampling.sampleCandidates(vals[0..got], ids[0..got], pos, .{
+        .seed = p.seed,
+        .temperature = p.temperature,
+        .top_k = @min(@as(usize, p.top_k), got),
+        .top_p = p.top_p,
+        .min_p = p.min_p,
+    });
+    return @intCast(chosen);
+}
+
 test "draft depths and pass steps as multi.py takes them" {
     // 16-row rounds, 5 drafts: 5 alone or beside one other stream, 3 at three or four
     try std.testing.expectEqual(@as(usize, 5), depth(1, 5, 16));
@@ -1113,6 +1333,85 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+}
+
+test "L2 2D 0,1,3,2 vocab-quarter shard top-K and keyed Gumbel pick match full-vocab target sampler" {
+    const gpa = std.testing.allocator;
+    const V: usize = 129280;
+    const scores = try gpa.alloc(f32, V);
+    defer gpa.free(scores);
+    for (scores, 0..) |*x, i| {
+        var z: u64 = (@as(u64, i) +% 17) *% 0x9E3779B97F4A7C15;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        x.* = @as(f32, @floatFromInt((z ^ (z >> 31)) >> 50)) / 1024.0 - 8.0;
+    }
+    // Put strong candidates right on all 4 2D quarter boundaries
+    const bnd = [_]usize{ 32383, 32384, 64639, 64640, 97023, 97024, 129279 };
+    for (bnd, 0..) |idx, k| scores[idx] = 15.0 + @as(f32, @floatFromInt(k)) * 0.05;
+
+    // Physical rank -> role g in TF_DS_2D_ORDER=0,1,3,2 using draft2d.quarter
+    var t: @import("prompt2d.zig").Two = undefined;
+    t.hw = .{ 253 * 128, 252 * 128 };
+    const ord = [4]usize{ 0, 1, 3, 2 };
+    var q_lo: [4]usize = undefined;
+    var q_w: [4]usize = undefined;
+    for (ord, 0..) |g, rank| {
+        t.r = g % 2;
+        t.p = g / 2;
+        const q = draft2d.quarter(&t);
+        q_lo[rank] = q[0];
+        q_w[rank] = q[1];
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 0, 64640, 97024, 32384 }, &q_lo);
+
+    const cases = [_]PassSampling{
+        PassSampling.forStream(true, 100, 0.7, 20, 0.95, 0.0, 101, false),
+        PassSampling.forStream(true, 2228, 0.7, 20, 0.95, 0.05, 404, false),
+        PassSampling.forStream(true, 58, 1.2, 56, 0.9, 0.0, 0x7fff_ffff_ffff_ffff, false),
+        PassSampling.forStream(true, 0, 0.0, 20, 0.95, 0.0, 7, false), // greedy fallback
+        PassSampling.forStream(true, 50, 0.7, 20, 0.95, 0.0, 7, true), // grammar-masked fallback
+    };
+    for (cases) |ps| {
+        var shards: [4][gumbel_k_max]MarkovCand = undefined;
+        for (0..4) |r| hostShardTopK(scores[q_lo[r]..][0..q_w[r]], q_lo[r], ps, &shards[r]);
+        // Also reversed rank order to verify permutation invariance
+        const rev = [4][gumbel_k_max]MarkovCand{ shards[3], shards[2], shards[1], shards[0] };
+        for (0..5) |step| {
+            const got = try hostPickKeyed(&shards, ps, step);
+            const got_rev = try hostPickKeyed(&rev, ps, step);
+            try std.testing.expectEqual(got, got_rev);
+            const want: u32 = if (ps.isSampled())
+                @intCast(try sampling.sampleRow(scores, ps.q0 + 1 + step, .{
+                    .seed = ps.seed,
+                    .temperature = ps.temperature,
+                    .top_k = ps.top_k,
+                    .top_p = ps.top_p,
+                    .min_p = ps.min_p,
+                }))
+            else
+                @intCast(sampling.argmax(scores));
+            try std.testing.expectEqual(want, got);
+        }
+    }
+
+    // Tied-logits stress across all 4 quarters: 7 equal peaks + top_p = 0.9999999999999999
+    @memset(scores, -10.0);
+    for (bnd) |idx| scores[idx] = 2.0;
+    const ps_tied = PassSampling.forStream(true, 10, 0.7, 7, 0.9999999999999999, 0.0, 777, false);
+    var tied_shards: [4][gumbel_k_max]MarkovCand = undefined;
+    for (0..4) |r| hostShardTopK(scores[q_lo[r]..][0..q_w[r]], q_lo[r], ps_tied, &tied_shards[r]);
+    for (0..5) |step| {
+        const got = try hostPickKeyed(&tied_shards, ps_tied, step);
+        const want: u32 = @intCast(try sampling.sampleRow(scores, ps_tied.q0 + 1 + step, .{
+            .seed = ps_tied.seed,
+            .temperature = ps_tied.temperature,
+            .top_k = ps_tied.top_k,
+            .top_p = ps_tied.top_p,
+        }));
+        try std.testing.expectEqual(want, got);
+        try std.testing.expect(std.mem.indexOfScalar(usize, &bnd, got) != null);
+    }
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).

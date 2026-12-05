@@ -945,3 +945,505 @@ extern "C" __global__ void tf_ds_assemble_rest_kernel(const uint4* part0, const 
     }
     for (int c = threadIdx.x; c < ir8; c += blockDim.x) o[2 * ig8 + c] = rest[c];
 }
+
+// ---- L2: Keyed Gumbel-Coupled DSpark Drafting (dsv41/draft.zig, dsv41/lanes.zig) ----
+// Fixed-width per-stream sampling parameters uploaded into a fixed-address arena buffer before each pass (PassGraphs-safe).
+struct TfDsPassSampling {
+    uint64_t seed;
+    double temperature;
+    double top_p;
+    double min_p;
+    uint64_t q0;       // position of pending token; Markov step j predicts pos = q0 + 1 + j
+    uint32_t top_k;    // requested top_k in [1, k_max] when eligible
+    uint32_t flags;    // bit 0: 1 = keyed Gumbel-coupled sampled, 0 = greedy argmax
+};
+
+// Candidate pair gathered across ranks (8 bytes -> even k_max is 16-byte float4-aligned for RDMA).
+struct TfDsMarkovCand {
+    float val;
+    uint32_t id;       // global vocabulary token ID (0..vocab-1); 0x7fffffffu = invalid/padding
+};
+
+__device__ __forceinline__ uint32_t tf_ds_float_ord(float v) {
+    if (v != v) return 0u;  // NaN maps to 0 (strictly below every non-NaN, including -inf = 0x007fffff)
+    const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);  // +0 and -0 equal
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float tf_ds_ord_to_float(uint32_t ord) {
+    const uint32_t u = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ uint64_t tf_ds_markov_key(float v, uint32_t gid) {
+    const uint32_t ord = tf_ds_float_ord(v);
+    if (ord == 0u) return 0ull;
+    return ((uint64_t)ord << 32) | (uint64_t)(0xFFFFFFFFu - gid);
+}
+
+// True shard-local top-K over Markov-biased draft logits (lg + bias_fp16) in exact (score desc, global_id asc) total order.
+// Greedy/masked/unsupported streams (flags & 1 == 0) run a 1-pass argmax into slot 0 and pad slots 1..k_max-1 so the
+// cross-rank gather stays fixed-shape for PassGraphs. Handles arbitrary ties (even all columns equal) with zero overflow.
+// Grid: (N, 1, 1), Block: (1024, 1, 1).
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_markov_topk_kernel(
+    const float* __restrict__ lg,
+    unsigned long long l_row,
+    const long long* __restrict__ tok,
+    int t_stride,
+    const int* __restrict__ slot_tbl,
+    const __half* __restrict__ cache,
+    const __half* __restrict__ stage,
+    int cols,
+    int vocab,
+    int vocab_lo,
+    const TfDsPassSampling* __restrict__ params,
+    TfDsMarkovCand* __restrict__ send,
+    int k_max) {
+    constexpr int kHistMax = 4096;
+    constexpr int kCandCap = 1024;
+    __shared__ unsigned int hist[kHistMax];
+    __shared__ uint64_t cand[kCandCap];
+    __shared__ uint64_t top_above[64];
+    __shared__ unsigned int wsum[32];
+    __shared__ unsigned int s_prefix, s_mask, s_left, s_bin_cnt, s_above_cnt, s_cand_cnt;
+    __shared__ int s_done;
+
+    const int r = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float ninf = -__int_as_float(0x7f800000);
+    const float* lg_row = lg + (unsigned long long)r * l_row;
+    const long long tk = tok[(size_t)r * (size_t)t_stride];
+    const int sl = (tk >= 0 && tk < (long long)vocab) ? slot_tbl[tk] : -1;
+    const __half* bias_row = (sl >= 0 && cache != nullptr)
+        ? (cache + (size_t)sl * (size_t)cols)
+        : (stage + (size_t)r * (size_t)cols);
+    const TfDsPassSampling p = params[r];
+    const bool sampled = (p.flags & 1u) != 0u;
+    TfDsMarkovCand* out_row = send + (size_t)r * (size_t)k_max;
+
+    int k = sampled ? (int)p.top_k : 1;
+    if (k < 1) k = 1;
+    if (k > k_max) k = k_max;
+    if (k > 64) k = 64;
+    if (k > cols) k = cols;
+
+    if (!sampled || k <= 1) {
+        uint64_t best_key = 0ull;
+        for (int c = tid; c < cols; c += 1024) {
+            const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
+            const uint64_t key = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
+            if (key > best_key) best_key = key;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t o = __shfl_down_sync(0xffffffffu, best_key, off);
+            if (o > best_key) best_key = o;
+        }
+        if (lane == 0) cand[warp] = best_key;
+        __syncthreads();
+        if (warp == 0) {
+            best_key = cand[lane];
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t o = __shfl_down_sync(0xffffffffu, best_key, off);
+                if (o > best_key) best_key = o;
+            }
+            if (lane == 0 && k_max > 0) {
+                if (best_key != 0ull && k > 0) {
+                    out_row[0].val = tf_ds_ord_to_float((uint32_t)(best_key >> 32));
+                    out_row[0].id = 0xFFFFFFFFu - (uint32_t)(best_key & 0xFFFFFFFFull);
+                } else {
+                    out_row[0].val = ninf;
+                    out_row[0].id = 0x7fffffffu;
+                }
+            }
+        }
+        for (int j = tid + 1; j < k_max; j += 1024) {
+            out_row[j].val = ninf;
+            out_row[j].id = 0x7fffffffu;
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_left = (unsigned int)k;
+        s_bin_cnt = 0u;
+        s_above_cnt = 0u;
+        s_cand_cnt = 0u;
+        s_done = 0;
+    }
+    __syncthreads();
+
+    const int trips = (cols + 1023) / 1024;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (s_done) break;
+        const int shift = (pass == 0) ? 20 : ((pass == 1) ? 10 : 0);
+        const int nbins = (pass == 0) ? 4096 : 1024;
+        const unsigned int bmask = (pass == 0) ? 4095u : 1023u;
+        for (int b = tid; b < nbins; b += 1024) hist[b] = 0u;
+        __syncthreads();
+
+        const unsigned int prefix = s_prefix;
+        const unsigned int mask = s_mask;
+        for (int t = 0; t < trips; ++t) {
+            const int c = t * 1024 + tid;
+            unsigned int bin = 0xFFFFFFFFu;
+            if (c < cols) {
+                const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
+                const unsigned int ord = tf_ds_float_ord(v);
+                if ((ord & mask) == prefix) bin = (ord >> shift) & bmask;
+            }
+            const unsigned int peers = __match_any_sync(0xffffffffu, bin);
+            if (bin != 0xFFFFFFFFu && lane == (__ffs((int)peers) - 1)) {
+                atomicAdd(&hist[bin], (unsigned int)__popc(peers));
+            }
+        }
+        __syncthreads();
+
+        const int per_warp = nbins >> 5;
+        unsigned int local_sum = 0u;
+        const int w_lo = warp * per_warp;
+        for (int j = lane; j < per_warp; j += 32) local_sum += hist[w_lo + j];
+        for (int off = 16; off > 0; off >>= 1) local_sum += __shfl_down_sync(0xffffffffu, local_sum, off);
+        if (lane == 0) wsum[warp] = local_sum;
+        __syncthreads();
+
+        if (tid == 0) {
+            unsigned int left = s_left;
+            int target_w = 0;
+            for (int w = 31; w >= 0; --w) {
+                if (wsum[w] >= left) {
+                    target_w = w;
+                    break;
+                }
+                left -= wsum[w];
+            }
+            int b = (target_w + 1) * per_warp - 1;
+            const int b_min = target_w * per_warp;
+            for (; b > b_min; --b) {
+                if (hist[b] >= left) break;
+                left -= hist[b];
+            }
+            s_left = left;
+            s_prefix = prefix | ((unsigned int)b << shift);
+            s_mask = mask | (bmask << shift);
+            s_bin_cnt = hist[b];
+            if (hist[b] <= (unsigned int)kCandCap) s_done = 1;
+        }
+        __syncthreads();
+    }
+
+    const unsigned int cut_prefix = s_prefix;
+    const unsigned int cut_mask = s_mask;
+    const unsigned int need = s_left;
+    const unsigned int bin_cnt = s_bin_cnt;
+
+    if (bin_cnt <= (unsigned int)kCandCap) {
+        for (int c = tid; c < cols; c += 1024) {
+            const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
+            const unsigned int ord = tf_ds_float_ord(v);
+            const unsigned int masked = ord & cut_mask;
+            if (masked > cut_prefix) {
+                const unsigned int at = atomicAdd(&s_above_cnt, 1u);
+                if (at < 64u) top_above[at] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
+            } else if (masked == cut_prefix) {
+                const unsigned int at = atomicAdd(&s_cand_cnt, 1u);
+                if (at < (unsigned int)kCandCap) cand[at] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
+            }
+        }
+        __syncthreads();
+
+        const int cnt = (int)(s_cand_cnt < (unsigned int)kCandCap ? s_cand_cnt : (unsigned int)kCandCap);
+        int pw = 1;
+        while (pw < cnt) pw <<= 1;
+        if (tid >= cnt && tid < pw) cand[tid] = 0ull;
+        for (int size = 2; size <= pw; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                __syncthreads();
+                if (tid < pw) {
+                    const int j = tid ^ stride;
+                    if (j > tid) {
+                        const bool desc = (tid & size) == 0;
+                        const uint64_t a = cand[tid];
+                        const uint64_t b = cand[j];
+                        if ((a < b) == desc) {
+                            cand[tid] = b;
+                            cand[j] = a;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const unsigned int above = s_above_cnt;
+        if ((unsigned int)tid < need && above + (unsigned int)tid < 64u) {
+            top_above[above + (unsigned int)tid] = cand[tid];
+        }
+    } else {
+        // Exact tie overflow (> kCandCap identical floats at cut_prefix, cut_mask == 0xffffffff):
+        // collect strictly greater items and select the lowest `need` indices via exact prefix sum.
+        const int chunk = (cols + 1023) / 1024;
+        const int c_lo = tid * chunk;
+        const int c_hi = (c_lo + chunk < cols) ? (c_lo + chunk) : cols;
+        unsigned int my_ties = 0u;
+        for (int c = c_lo; c < c_hi; ++c) {
+            const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
+            const unsigned int ord = tf_ds_float_ord(v);
+            if (ord > cut_prefix) {
+                const unsigned int at = atomicAdd(&s_above_cnt, 1u);
+                if (at < 64u) top_above[at] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
+            } else if (ord == cut_prefix) {
+                ++my_ties;
+            }
+        }
+        unsigned int w_incl = my_ties;
+        for (int off = 1; off < 32; off <<= 1) {
+            const unsigned int up = __shfl_up_sync(0xffffffffu, w_incl, off);
+            if (lane >= off) w_incl += up;
+        }
+        const unsigned int w_excl = w_incl - my_ties;
+        if (lane == 31) wsum[warp] = w_incl;
+        __syncthreads();
+        if (warp == 0) {
+            unsigned int wt = wsum[lane];
+            unsigned int wt_incl = wt;
+            for (int off = 1; off < 32; off <<= 1) {
+                const unsigned int up = __shfl_up_sync(0xffffffffu, wt_incl, off);
+                if (lane >= off) wt_incl += up;
+            }
+            wsum[lane] = wt_incl - wt;
+        }
+        __syncthreads();
+        const unsigned int above = s_above_cnt;
+        unsigned int base = wsum[warp] + w_excl;
+        if (base < need && my_ties > 0u) {
+            for (int c = c_lo; c < c_hi; ++c) {
+                const float v = __fadd_rn(lg_row[c], __half2float(bias_row[c]));
+                if (tf_ds_float_ord(v) == cut_prefix) {
+                    if (above + base < 64u) top_above[above + base] = tf_ds_markov_key(v, (uint32_t)(vocab_lo + c));
+                    ++base;
+                    if (base >= need) break;
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid >= k && tid < 64) top_above[tid] = 0ull;
+    // Final 64-element descending bitonic sort of top_above[0..63]
+    for (int size = 2; size <= 64; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            __syncthreads();
+            if (tid < 64) {
+                const int j = tid ^ stride;
+                if (j > tid) {
+                    const bool desc = (tid & size) == 0;
+                    const uint64_t a = top_above[tid];
+                    const uint64_t b = top_above[j];
+                    if ((a < b) == desc) {
+                        top_above[tid] = b;
+                        top_above[j] = a;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < k_max) {
+        const uint64_t key = (tid < k) ? top_above[tid] : 0ull;
+        if (key != 0ull) {
+            out_row[tid].val = tf_ds_ord_to_float((uint32_t)(key >> 32));
+            out_row[tid].id = 0xFFFFFFFFu - (uint32_t)(key & 0xFFFFFFFFull);
+        } else {
+            out_row[tid].val = ninf;
+            out_row[tid].id = 0x7fffffffu;
+        }
+    }
+}
+
+__device__ __forceinline__ uint64_t tf_ds_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ double tf_ds_uniform_f64(uint64_t seed, uint64_t position, uint64_t id) {
+    uint64_t x = tf_ds_mix64(seed + 0x9E3779B97F4A7C15ull);
+    x = tf_ds_mix64(x ^ (position * 0xD1B54A32D192ED03ull));
+    x = tf_ds_mix64(x ^ id);
+    return (double)(x >> 11) * 0x1p-53 + 0x1p-54;
+}
+
+__device__ __forceinline__ double tf_ds_pairwise_sum_f64(const double* a, int n) {
+    if (n < 8) {
+        double res = 0.0;
+        for (int i = 0; i < n; ++i) res += a[i];
+        return res;
+    }
+    double r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    double r4 = a[4], r5 = a[5], r6 = a[6], r7 = a[7];
+    int i = 8;
+    const int end = n - (n % 8);
+    for (; i < end; i += 8) {
+        r0 += a[i + 0]; r1 += a[i + 1]; r2 += a[i + 2]; r3 += a[i + 3];
+        r4 += a[i + 4]; r5 += a[i + 5]; r6 += a[i + 6]; r7 += a[i + 7];
+    }
+    double res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
+    for (; i < n; ++i) res += a[i];
+    return res;
+}
+
+// Merge gathered [world, N, k_max] sorted candidates across ranks (order-invariant for 0,1,3,2 ring layout),
+// apply f64 top_p (strictly clamped keep <= k) and min_p, add exact f64 keyed splitmix64 Gumbel noise at
+// pos = q0 + 1 + step, and write the picked global token ID to out[r * o_stride].
+// Grid: (N, 1, 1), Block: (64, 1, 1).
+extern "C" __global__ void __launch_bounds__(64) tf_ds_markov_pick_keyed_kernel(
+    const TfDsMarkovCand* __restrict__ mg,
+    int world,
+    int n_streams,
+    int k_max,
+    const TfDsPassSampling* __restrict__ params,
+    int step,
+    long long* __restrict__ out,
+    int o_stride) {
+    __shared__ TfDsMarkovCand s_in[256];
+    __shared__ float s_val[64];
+    __shared__ uint32_t s_id[64];
+    __shared__ double s_scaled[64];
+    __shared__ double s_probs[64];
+    __shared__ double s_score[64];
+    __shared__ int s_k;
+    __shared__ double s_mx;
+    __shared__ double s_sum;
+
+    const int r = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const TfDsPassSampling p = params[r];
+    const bool sampled = (p.flags & 1u) != 0u;
+
+    if (!sampled) {
+        if (tid == 0) {
+            float bv = -__int_as_float(0x7f800000);
+            uint32_t bi = 0x7fffffffu;
+            bool have = false;
+            for (int w = 0; w < world; ++w) {
+                const TfDsMarkovCand c = mg[((size_t)w * (size_t)n_streams + (size_t)r) * (size_t)k_max];
+                if (c.id == 0x7fffffffu || c.val != c.val) continue;
+                if (!have || c.val > bv || (c.val == bv && c.id < bi)) {
+                    bv = c.val;
+                    bi = c.id;
+                    have = true;
+                }
+            }
+            out[(size_t)r * (size_t)o_stride] = have ? (long long)bi : 0ll;
+        }
+        return;
+    }
+
+    int want = (int)p.top_k;
+    if (want < 1) want = 1;
+    if (want > k_max) want = k_max;
+    if (want > 64) want = 64;
+
+    // Coalesced parallel load of each rank's top `want` candidates into shared memory.
+    for (int w = 0; w < world; ++w) {
+        if (tid < want) {
+            s_in[w * 64 + tid] = mg[((size_t)w * (size_t)n_streams + (size_t)r) * (size_t)k_max + (size_t)tid];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+        int got = 0;
+        for (int j = 0; j < want; ++j) {
+            int best_w = -1;
+            float bv = -__int_as_float(0x7f800000);
+            uint32_t bi = 0x7fffffffu;
+            for (int w = 0; w < world; ++w) {
+                const int idx = (w == 0) ? p0 : ((w == 1) ? p1 : ((w == 2) ? p2 : p3));
+                if (idx >= want) continue;
+                const TfDsMarkovCand c = s_in[w * 64 + idx];
+                if (c.id == 0x7fffffffu || c.val != c.val) continue;
+                if (best_w < 0 || c.val > bv || (c.val == bv && c.id < bi)) {
+                    best_w = w;
+                    bv = c.val;
+                    bi = c.id;
+                }
+            }
+            if (best_w < 0) break;
+            s_val[got] = bv;
+            s_id[got] = bi;
+            ++got;
+            if (best_w == 0) ++p0;
+            else if (best_w == 1) ++p1;
+            else if (best_w == 2) ++p2;
+            else ++p3;
+        }
+        s_k = got;
+    }
+    __syncthreads();
+
+    const int k = s_k;
+    if (k == 0) {
+        if (tid == 0) out[(size_t)r * (size_t)o_stride] = 0ll;
+        return;
+    }
+
+    const double t = p.temperature > 1e-6 ? p.temperature : 1e-6;
+    const uint64_t pos = p.q0 + 1ull + (uint64_t)step;
+    if (tid < k) {
+        const double sc = (double)s_val[tid] / t;
+        s_scaled[tid] = sc;
+        const double u = tf_ds_uniform_f64(p.seed, pos, (uint64_t)s_id[tid]);
+        s_score[tid] = sc - log(-log(u));
+    }
+    __syncthreads();
+
+    if (0.0 < p.top_p && p.top_p < 1.0) {
+        if (tid == 0) {
+            double mx = s_scaled[0];
+            for (int j = 1; j < k; ++j) if (s_scaled[j] > mx) mx = s_scaled[j];
+            s_mx = mx;
+        }
+        __syncthreads();
+        if (tid < k) s_probs[tid] = exp(s_scaled[tid] - s_mx);
+        __syncthreads();
+        if (tid == 0) s_sum = tf_ds_pairwise_sum_f64(s_probs, k);
+        __syncthreads();
+        if (tid < k) s_probs[tid] /= s_sum;
+        __syncthreads();
+        if (tid == 0) {
+            double acc = 0.0;
+            int below = 0;
+            for (int j = 0; j < k; ++j) {
+                acc += s_probs[j];
+                if (acc < p.top_p) ++below;
+            }
+            int keep = below + 1;
+            if (keep > k) keep = k;
+            const double ninf_d = -__longlong_as_double(0x7ff0000000000000ll);
+            for (int j = keep; j < k; ++j) s_score[j] = ninf_d;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (p.min_p > 0.0) {
+            const double floor_v = s_scaled[0] + log(p.min_p);
+            const double ninf_d = -__longlong_as_double(0x7ff0000000000000ll);
+            for (int j = 0; j < k; ++j) {
+                if (s_scaled[j] < floor_v) s_score[j] = ninf_d;
+            }
+        }
+        int best = 0;
+        for (int j = 1; j < k; ++j) {
+            if (s_score[j] > s_score[best]) best = j;
+        }
+        out[(size_t)r * (size_t)o_stride] = (long long)s_id[best];
+    }
+}

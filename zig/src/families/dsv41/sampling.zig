@@ -143,7 +143,7 @@ pub fn sampleCandidates(values: []const f32, ids: []const i64, position: u64, s:
             acc += probs[j];
             if (acc < s.top_p) below += 1;
         }
-        const keep = below + 1;
+        const keep = @min(k, below + 1);
         for (keep..k) |j| score[j] = -std.math.inf(f64);
     }
     if (s.min_p > 0.0) {
@@ -181,4 +181,31 @@ test "top candidates by value, then id" {
     try std.testing.expectEqual(@as(usize, 4), topCandidates(&row, 4, &v, &ids));
     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 5, 2 }, &ids);
     try std.testing.expectEqualSlices(f32, &.{ 5, 5, 5, 3 }, &v);
+}
+
+test "tied logits (>= 7 equal) clamp nucleus prefix to k without overrun" {
+    // Red Gate 1 counterexample: 7 equal logits with top_p = 0.9999999999999999 give 7 * (1/7) = 0.9999999999999998 < top_p.
+    // Clamping keep = min(k, below + 1) prevents reversed range for (keep..k) and buffer overrun.
+    const top_p_edge: f64 = 0.9999999999999999;
+    var row7: [64]f32 = @splat(-10.0);
+    for (0..7) |i| row7[i] = 1.0;
+    for ([_]u64{ 0, 1, 7, 101, 404, 0x7fff_ffff_ffff_ffff }) |seed| {
+        for ([_]u64{ 0, 1, 17, 1000 }) |pos| {
+            const tok = try sampleRow(&row7, pos, .{ .seed = seed, .temperature = 0.7, .top_k = 7, .top_p = top_p_edge });
+            try std.testing.expect(tok >= 0 and tok < 7);
+        }
+    }
+    // Larger tied sets (16, 20, 56 tied logits out of 128)
+    for ([_]usize{ 7, 16, 20, 56 }) |k| {
+        var row: [128]f32 = @splat(-5.0);
+        for (0..k + 12) |i| row[i] = 2.5;
+        const tok = try sampleRow(&row, 99, .{ .seed = 12345, .temperature = 0.7, .top_k = k, .top_p = top_p_edge });
+        try std.testing.expect(tok >= 0 and tok < @as(i64, @intCast(k)));
+        // Exact agreement with topCandidates + sampleCandidates
+        var vals: [max_candidates]f32 = undefined;
+        var ids: [max_candidates]i64 = undefined;
+        const w = topCandidates(&row, k + margin, &vals, &ids);
+        const tok2 = try sampleCandidates(vals[0..w], ids[0..w], 99, .{ .seed = 12345, .temperature = 0.7, .top_k = k, .top_p = top_p_edge });
+        try std.testing.expectEqual(tok, tok2);
+    }
 }

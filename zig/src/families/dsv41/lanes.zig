@@ -44,6 +44,86 @@ pub var logits_sha = false;
 /// The primitives rank 0 sends rank 1 (each frame: kind u8, step u64, its fields little-endian).
 pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_resume = 10, rdma_idle = 11 };
 
+/// Wire version of `.pass` frames (v2 broadcasts per-stream sampling params for L2 Gumbel-coupled drafting).
+pub const pass_frame_version: u8 = 2;
+
+/// Build a stream's fixed-width `PassSampling` descriptor at pending position `q0 = r.position - 1 = cache_len`.
+pub fn passSamplingFor(gumbel_on: bool, q0: u64, sm: ?lanes.Sampling, has_grammar: bool) draft.PassSampling {
+    const s = sm orelse return .{ .q0 = q0 };
+    return draft.PassSampling.forStream(gumbel_on, q0, s.temperature, s.top_k, s.top_p, s.min_p, s.seed, has_grammar);
+}
+
+/// Encode the versioned `.pass` frame body (after `Wire.begin(..., .pass, ...)`).
+pub fn writePassPayload(
+    w: *Wire,
+    gpa: std.mem.Allocator,
+    tokens: []const i64,
+    q0: []const i64,
+    slots: []const i64,
+    steps: usize,
+    samp: []const draft.PassSampling,
+) !void {
+    const n = tokens.len;
+    if (n == 0 or n > max_streams or q0.len != n or slots.len != n or samp.len != n) return error.BadFrame;
+    try w.int(gpa, u8, pass_frame_version);
+    try w.int(gpa, u32, @intCast(n));
+    try w.int(gpa, u32, @intCast(steps));
+    for (0..n) |i| {
+        try w.int(gpa, i64, tokens[i]);
+        try w.int(gpa, i64, q0[i]);
+        try w.int(gpa, i64, slots[i]);
+        try w.int(gpa, u64, samp[i].seed);
+        try w.int(gpa, u64, @bitCast(samp[i].temperature));
+        try w.int(gpa, u64, @bitCast(samp[i].top_p));
+        try w.int(gpa, u64, @bitCast(samp[i].min_p));
+        try w.int(gpa, u32, samp[i].top_k);
+        try w.int(gpa, u32, samp[i].flags);
+    }
+}
+
+/// Decode and validate the versioned `.pass` frame body on followers.
+pub fn readPassPayload(
+    r: *Reader,
+    tokens: *[max_streams]i64,
+    q0: *[max_streams]i64,
+    slots: *[max_streams]i64,
+    samp: *[max_streams]draft.PassSampling,
+) !struct { n: usize, steps: usize } {
+    const ver = try r.int(u8);
+    if (ver != pass_frame_version) return error.PassFrameVersionMismatch;
+    const n = try r.int(u32);
+    const steps = try r.int(u32);
+    if (n == 0 or n > max_streams or steps == 0 or steps > draft.max_block) return error.BadFrame;
+    for (0..n) |i| {
+        tokens[i] = try r.int(i64);
+        q0[i] = try r.int(i64);
+        slots[i] = try r.int(i64);
+        const seed = try r.int(u64);
+        const temp: f64 = @bitCast(try r.int(u64));
+        const top_p: f64 = @bitCast(try r.int(u64));
+        const min_p: f64 = @bitCast(try r.int(u64));
+        const top_k = try r.int(u32);
+        const flags = try r.int(u32);
+        if (q0[i] < 0) return error.BadFrame;
+        if ((flags & draft.PassSampling.flag_sampled) != 0 and
+            (top_k == 0 or top_k > draft.gumbel_k_max or !(temp > 0.0)))
+        {
+            return error.BadFrame;
+        }
+        samp[i] = .{
+            .seed = seed,
+            .temperature = temp,
+            .top_p = top_p,
+            .min_p = min_p,
+            .q0 = @intCast(q0[i]),
+            .top_k = top_k,
+            .flags = flags,
+        };
+    }
+    if (r.at != r.b.len) return error.BadFrame;
+    return .{ .n = n, .steps = steps };
+}
+
 /// A frame being written.
 pub const Wire = struct {
     buf: std.ArrayList(u8) = .empty,
@@ -1034,6 +1114,7 @@ pub const Lanes = struct {
         var tokens: [max_streams]i64 = undefined;
         var q0: [max_streams]i64 = undefined;
         var slots: [max_streams]i64 = undefined;
+        var samp: [max_streams]draft.PassSampling = undefined;
         var depths: [max_streams]usize = undefined;
         var asked: [max_streams]*Lane = undefined;
         var n: usize = 0;
@@ -1049,6 +1130,7 @@ pub const Lanes = struct {
             tokens[n] = token;
             q0[n] = @intCast(r.position - 1);
             slots[n] = @intCast(l.slot);
+            samp[n] = passSamplingFor(draft.gumbel_draft, @intCast(q0[n]), r.stream.sampling, r.stream.grammar != null);
             depths[n] = @min(r.depth, block);
             asked[n] = l;
             steps = @max(steps, depths[n]);
@@ -1056,17 +1138,11 @@ pub const Lanes = struct {
         }
         if (n == 0) return;
         if (try self.begin(.pass)) {
-            try self.wire.int(gpa, u32, @intCast(n));
-            try self.wire.int(gpa, u32, @intCast(steps));
-            for (0..n) |i| {
-                try self.wire.int(gpa, i64, tokens[i]);
-                try self.wire.int(gpa, i64, q0[i]);
-                try self.wire.int(gpa, i64, slots[i]);
-            }
+            try writePassPayload(&self.wire, gpa, tokens[0..n], q0[0..n], slots[0..n], steps, samp[0..n]);
             try self.flush();
         }
         const t0 = m.now();
-        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
+        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, samp[0..n]);
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
@@ -1379,18 +1455,12 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 }
             },
             .pass => {
-                const n = try r.int(u32);
-                const steps = try r.int(u32);
-                if (n == 0 or n > max_streams) return error.BadFrame;
                 var tokens: [max_streams]i64 = undefined;
                 var q0: [max_streams]i64 = undefined;
                 var slots: [max_streams]i64 = undefined;
-                for (0..n) |i| {
-                    tokens[i] = try r.int(i64);
-                    q0[i] = try r.int(i64);
-                    slots[i] = try r.int(i64);
-                }
-                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| refused(err);
+                var samp: [max_streams]draft.PassSampling = undefined;
+                const pf = try readPassPayload(&r, &tokens, &q0, &slots, &samp);
+                m.pass(tokens[0..pf.n], q0[0..pf.n], slots[0..pf.n], pf.steps, samp[0..pf.n]) catch |err| refused(err);
             },
             .fill_images => {
                 const count = try r.int(u32);
@@ -1716,4 +1786,703 @@ test "L4b-exact verify wire frame carries head_mode and cand_count cleanly" {
     defer got.deinit(gpa);
     try r.ids(gpa, &got);
     try std.testing.expectEqualSlices(i32, &.{ 11, 22, 33 }, got.items);
+}
+
+test "versioned .pass frame round-trips mixed sampling params and rejects bad versions" {
+    const gpa = std.testing.allocator;
+    const tokens = [_]i64{ 10, 20, 30, 40 };
+    const q0 = [_]i64{ 15, 200, 1024, 9999 };
+    const slots = [_]i64{ 0, 1, 2, 3 };
+    const samp = [_]draft.PassSampling{
+        passSamplingFor(true, 15, null, false), // greedy
+        passSamplingFor(true, 200, .{ .seed = 101, .temperature = 0.7, .top_k = 20, .top_p = 0.95, .min_p = 0.05 }, false), // coupled
+        passSamplingFor(true, 1024, .{ .seed = 202, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, true), // grammar-masked -> greedy
+        passSamplingFor(true, 9999, .{ .seed = 303, .temperature = 0.7, .top_k = 65, .top_p = 0.95 }, false), // top_k > K_max -> greedy
+    };
+    try std.testing.expect(!samp[0].isSampled());
+    try std.testing.expect(samp[1].isSampled());
+    try std.testing.expect(!samp[2].isSampled());
+    try std.testing.expect(!samp[3].isSampled());
+    // TF_DS_GUMBEL_DRAFT=0 reverts cleanly to greedy
+    try std.testing.expect(!passSamplingFor(false, 200, .{ .seed = 101, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, false).isSampled());
+
+    var w: Wire = .{};
+    defer w.deinit(gpa);
+    try w.begin(gpa, .pass, 42);
+    try writePassPayload(&w, gpa, &tokens, &q0, &slots, 5, &samp);
+
+    var r: Reader = .{ .b = w.buf.items };
+    try std.testing.expectEqual(@as(u8, @backingInt(Kind.pass)), try r.int(u8));
+    try std.testing.expectEqual(@as(u64, 42), try r.int(u64));
+    var rt: [max_streams]i64 = undefined;
+    var rq: [max_streams]i64 = undefined;
+    var rs: [max_streams]i64 = undefined;
+    var rsm: [max_streams]draft.PassSampling = undefined;
+    const pf = try readPassPayload(&r, &rt, &rq, &rs, &rsm);
+    try std.testing.expectEqual(@as(usize, 4), pf.n);
+    try std.testing.expectEqual(@as(usize, 5), pf.steps);
+    try std.testing.expectEqualSlices(i64, &tokens, rt[0..pf.n]);
+    try std.testing.expectEqualSlices(i64, &q0, rq[0..pf.n]);
+    try std.testing.expectEqualSlices(i64, &slots, rs[0..pf.n]);
+    for (0..pf.n) |i| {
+        try std.testing.expectEqual(samp[i].seed, rsm[i].seed);
+        try std.testing.expectEqual(samp[i].temperature, rsm[i].temperature);
+        try std.testing.expectEqual(samp[i].top_p, rsm[i].top_p);
+        try std.testing.expectEqual(samp[i].min_p, rsm[i].min_p);
+        try std.testing.expectEqual(samp[i].q0, rsm[i].q0);
+        try std.testing.expectEqual(samp[i].top_k, rsm[i].top_k);
+        try std.testing.expectEqual(samp[i].flags, rsm[i].flags);
+    }
+
+    // Wrong version byte (e.g. legacy v1) fails with PassFrameVersionMismatch
+    w.buf.items[9] = 1;
+    var bad_ver: Reader = .{ .b = w.buf.items, .at = 9 };
+    try std.testing.expectError(error.PassFrameVersionMismatch, readPassPayload(&bad_ver, &rt, &rq, &rs, &rsm));
+}
+
+test "L2 fake-backend proof: identical draft/target logits at T=0.7 achieve 100.0% draft acceptance" {
+    const gpa = std.testing.allocator;
+    const V: usize = 1024;
+    // Asymmetric 4-quarter vocab layout in 2D all4 0,1,3,2 order: sum = 257+257+255+255 = 1024
+    const q_lo = [4]usize{ 0, 512, 769, 257 };
+    const q_w = [4]usize{ 257, 257, 255, 255 };
+
+    const CoupledFake = struct {
+        const Self = @This();
+        const FLane = struct {
+            history: std.ArrayList(u32) = .empty,
+            held: [draft.max_block]u32 = undefined,
+            nheld: usize = 0,
+            base: usize = 0,
+            rows: std.ArrayList(u32) = .empty,
+        };
+        gpa: std.mem.Allocator,
+        gumbel_on: bool = true,
+        q0_bias: i64 = 0, // 0 = exact production q0; -1 = negative-control off-by-1 test
+        lanes_map: std.AutoHashMapUnmanaged(*lanes.Stream, FLane) = .empty,
+        drawn: std.ArrayList(u32) = .empty,
+
+        fn deinit(self: *Self) void {
+            var it = self.lanes_map.valueIterator();
+            while (it.next()) |l| {
+                l.history.deinit(self.gpa);
+                l.rows.deinit(self.gpa);
+            }
+            self.lanes_map.deinit(self.gpa);
+            self.drawn.deinit(self.gpa);
+        }
+
+        /// Deterministic history-dependent logits with realistic top-20 spread (equal for target & drafter).
+        fn fillLogits(history: []const u32, out: *[V]f32) void {
+            var h: u64 = 0x243f6a8885a308d3 ^ (@as(u64, history.len) *% 0x9E3779B97F4A7C15);
+            for (history) |tok| {
+                h = (h ^ tok) *% 0xBF58476D1CE4E5B9;
+                h ^= h >> 29;
+            }
+            // Baseline low logits + 24 close competing candidates spread across all 4 vocab quarters
+            @memset(out, -6.0);
+            for (0..24) |k| {
+                var z = h +% (@as(u64, k + 1) *% 0x9E3779B97F4A7C15);
+                z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+                z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+                z ^= z >> 31;
+                // Place across all 4 quarters including exact boundaries
+                const q = k % 4;
+                const id = q_lo[q] + @as(usize, @intCast(z % q_w[q]));
+                const val: f32 = 3.0 - @as(f32, @floatFromInt(k)) * 0.08 + @as(f32, @floatFromInt(z & 15)) * 0.01;
+                if (val > out[id]) out[id] = val;
+            }
+        }
+
+        fn backend(self: *Self) be.Backend {
+            return .{ .ptr = self, .vtable = &.{
+                .prefill = prefill,
+                .first = first,
+                .queue = queue,
+                .read = read,
+                .verify = verify,
+                .keep = keep,
+                .draft = draftReq,
+                .release = release,
+            } };
+        }
+
+        fn of(ptr: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ptr));
+        }
+
+        fn prefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
+            const self = of(ptr);
+            const g = try self.lanes_map.getOrPut(self.gpa, s);
+            if (g.found_existing) {
+                g.value_ptr.history.clearRetainingCapacity();
+                g.value_ptr.rows.clearRetainingCapacity();
+                g.value_ptr.nheld = 0;
+            } else g.value_ptr.* = .{};
+            try g.value_ptr.history.appendSlice(self.gpa, s.prompt());
+        }
+
+        fn first(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+            const self = of(ptr);
+            const l = self.lanes_map.getPtr(s).?;
+            if (position != l.history.items.len) return error.PositionMismatch;
+            var lg: [V]f32 = undefined;
+            fillLogits(l.history.items, &lg);
+            const tok = try draw(&lg, position, s.sampling);
+            try self.drawn.append(self.gpa, tok);
+            return self.drawn.items.len - 1;
+        }
+
+        fn queue(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
+            const self = of(ptr);
+            const l = self.lanes_map.getPtr(s).?;
+            const tok: u32 = switch (feed) {
+                .handle => |h| self.drawn.items[h],
+                .value => |v| v,
+            };
+            try l.history.append(self.gpa, tok);
+            if (position != l.history.items.len) return error.PositionMismatch;
+            var lg: [V]f32 = undefined;
+            fillLogits(l.history.items, &lg);
+            const next = try draw(&lg, position, s.sampling);
+            try self.drawn.append(self.gpa, next);
+            return self.drawn.items.len - 1;
+        }
+
+        fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
+            return of(ptr).drawn.items[handle];
+        }
+
+        fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+            const self = of(ptr);
+            var lg: [V]f32 = undefined;
+            for (windows, out) |w, o| {
+                const l = self.lanes_map.getPtr(w.stream).?;
+                const start: usize = @intCast(w.stream.cache_len);
+                for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
+                l.base = l.history.items.len;
+                l.rows.clearRetainingCapacity();
+                try l.rows.append(self.gpa, w.pending);
+                try l.rows.appendSlice(self.gpa, l.held[0..w.held]);
+                try l.rows.appendSlice(self.gpa, w.tokens);
+                @memcpy(o.drafts, l.rows.items[1..]);
+                for (0..l.rows.items.len) |r| {
+                    l.history.shrinkRetainingCapacity(l.base);
+                    try l.history.appendSlice(self.gpa, l.rows.items[0 .. r + 1]);
+                    fillLogits(l.history.items, &lg);
+                    o.sampled[r] = try draw(&lg, w.positions[r], w.stream.sampling);
+                }
+                l.history.shrinkRetainingCapacity(l.base);
+                try l.history.appendSlice(self.gpa, l.rows.items);
+                l.nheld = 0;
+            }
+        }
+
+        fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+            const self = of(ptr);
+            for (windows, paths) |w, path| {
+                const l = self.lanes_map.getPtr(w.stream).?;
+                l.history.shrinkRetainingCapacity(l.base);
+                for (path) |r| try l.history.append(self.gpa, l.rows.items[r]);
+            }
+        }
+
+        fn draftReq(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+            const self = of(ptr);
+            var lg: [V]f32 = undefined;
+            for (requests) |r| {
+                const l = self.lanes_map.getPtr(r.stream).?;
+                l.nheld = 0;
+                if (r.depth == 0) continue;
+                var guess: std.ArrayList(u32) = .empty;
+                defer guess.deinit(self.gpa);
+                if (r.rows) |path| {
+                    try guess.appendSlice(self.gpa, l.history.items[0..l.base]);
+                    for (path) |row| try guess.append(self.gpa, l.rows.items[row]);
+                } else try guess.appendSlice(self.gpa, l.history.items);
+                if (r.position != guess.items.len + 1) return error.PositionMismatch;
+                const pending: u32 = if (r.rows == null)
+                    switch (r.first.?) {
+                        .handle => |h| self.drawn.items[h],
+                        .value => |v| v,
+                    }
+                else
+                    r.follow[r.follow.len - 1];
+                try guess.append(self.gpa, pending);
+
+                // Exact production q0 = r.position - 1 (= cache_len) and passSamplingFor()
+                const q0_val: u64 = @intCast(@as(i64, @intCast(r.position - 1)) + self.q0_bias);
+                const ps = passSamplingFor(self.gumbel_on, q0_val, r.stream.sampling, r.stream.grammar != null);
+                const k_steps = @min(@as(usize, r.depth), draft.max_block);
+                for (0..k_steps) |j| {
+                    fillLogits(guess.items, &lg);
+                    var shards: [4][draft.gumbel_k_max]draft.MarkovCand = undefined;
+                    for (0..4) |rank| draft.hostShardTopK(lg[q_lo[rank]..][0..q_w[rank]], q_lo[rank], ps, &shards[rank]);
+                    const picked = try draft.hostPickKeyed(&shards, ps, j);
+                    l.held[j] = picked;
+                    try guess.append(self.gpa, picked);
+                }
+                l.nheld = k_steps;
+            }
+        }
+
+        fn release(ptr: *anyopaque, s: *lanes.Stream) void {
+            const self = of(ptr);
+            if (self.lanes_map.fetchRemove(s)) |kv| {
+                var l = kv.value;
+                l.history.deinit(self.gpa);
+                l.rows.deinit(self.gpa);
+            }
+        }
+    };
+
+    const runOne = struct {
+        fn go(alloc: std.mem.Allocator, prompt: []const u32, sm: ?lanes.Sampling, drafts_on: bool, gumbel_on: bool, q0_bias: i64) !struct { emitted: []u32, drafted: u64, accepted: u64 } {
+            var fake: CoupledFake = .{ .gpa = alloc, .gumbel_on = gumbel_on, .q0_bias = q0_bias };
+            defer fake.deinit();
+            var wc: [window_rows]lanes.config.Cost = undefined;
+            for (&wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
+            var sc: [16]lanes.config.Cost = undefined;
+            for (&sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
+            const facts: lanes.Model = .{
+                .exact_width = window_rows,
+                .gpu_tokens = false,
+                .mtp = true,
+                .speculate = true,
+                .speculate_early = false,
+                .drafts = 5,
+                .window_costs = &wc,
+                .mtp_step_ms = 3.5,
+                .streams_exact = true,
+                .hidden_rows = true,
+                .batch_rows = 16,
+                .max_streams = 4,
+                .shared_costs = &sc,
+                .draft_probabilities = false,
+                .draft_streams = true,
+            };
+            var cfg = try lanes.Config.init(alloc, facts, 16, 15);
+            defer cfg.deinit(alloc);
+            var clk: lanes.fake.FixedClock = .{};
+            var eng = lanes.Engine.init(alloc, &cfg, fake.backend(), clk.clock());
+            defer eng.deinit();
+            var stream = try lanes.Stream.init(alloc, .{
+                .id = "s",
+                .prompt = prompt,
+                .max_new = 30,
+                .sampling = sm,
+                .drafts = drafts_on,
+            });
+            defer stream.deinit(alloc);
+            try eng.addStream(&stream);
+            while (!stream.finished) try eng.step();
+            return .{ .emitted = try alloc.dupe(u32, stream.emitted()), .drafted = eng.drafted, .accepted = eng.accepted };
+        }
+    }.go;
+
+    // 1. Multiple seeds & prompt lengths at T=0.7, top_k=20, top_p=0.95 -> MUST achieve 100.0% draft acceptance!
+    const seeds = [_]u64{ 0, 42, 101, 404, 0x7fff_ffff_ffff_ffff };
+    const prompt_lens = [_]usize{ 3, 17, 64 };
+    for (prompt_lens) |plen| {
+        const prompt = try gpa.alloc(u32, plen);
+        defer gpa.free(prompt);
+        for (prompt, 0..) |*p, idx| p.* = @intCast((idx * 37 + plen) % V);
+        for (seeds) |seed| {
+            const sm: lanes.Sampling = .{ .seed = seed, .temperature = 0.7, .top_k = 20, .top_p = 0.95 };
+            const serial = try runOne(gpa, prompt, sm, false, true, 0);
+            defer gpa.free(serial.emitted);
+            const coupled = try runOne(gpa, prompt, sm, true, true, 0);
+            defer gpa.free(coupled.emitted);
+            // Bit-identical target output AND 100.0% draft acceptance!
+            try std.testing.expectEqualSlices(u32, serial.emitted, coupled.emitted);
+            try std.testing.expect(coupled.drafted > 0);
+            try std.testing.expectEqual(coupled.drafted, coupled.accepted);
+        }
+    }
+
+    // 2. Negative controls on seed=101, plen=17:
+    //    (a) gumbel_on=false (TF_DS_GUMBEL_DRAFT=0) yields exact same output with < 100% acceptance.
+    //    (b) off-by-1 key (q0_bias=-1 -> q0 + j instead of q0 + 1 + j) drops acceptance sharply.
+    {
+        var p17: [17]u32 = undefined;
+        for (&p17, 0..) |*p, idx| p.* = @intCast((idx * 37 + 17) % V);
+        const sm: lanes.Sampling = .{ .seed = 101, .temperature = 0.7, .top_k = 20, .top_p = 0.95 };
+        const serial = try runOne(gpa, &p17, sm, false, true, 0);
+        defer gpa.free(serial.emitted);
+        const stock_greedy = try runOne(gpa, &p17, sm, true, false, 0);
+        defer gpa.free(stock_greedy.emitted);
+        const off_by_one = try runOne(gpa, &p17, sm, true, true, -1);
+        defer gpa.free(off_by_one.emitted);
+        try std.testing.expectEqualSlices(u32, serial.emitted, stock_greedy.emitted);
+        try std.testing.expectEqualSlices(u32, serial.emitted, off_by_one.emitted);
+        try std.testing.expect(stock_greedy.accepted < stock_greedy.drafted);
+        try std.testing.expect(off_by_one.accepted < off_by_one.drafted);
+    }
+
+    // 3. Mixed concurrent batch: greedy + sampled (T=0.7, k=20) + sampled with min_p + top_k > K_max fallback
+    {
+        var fake: CoupledFake = .{ .gpa = gpa, .gumbel_on = true };
+        defer fake.deinit();
+        var wc: [window_rows]lanes.config.Cost = undefined;
+        for (&wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
+        var sc: [24]lanes.config.Cost = undefined;
+        for (&sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
+        const facts: lanes.Model = .{
+            .exact_width = window_rows,
+            .gpu_tokens = false,
+            .mtp = true,
+            .speculate = true,
+            .speculate_early = false,
+            .drafts = 5,
+            .window_costs = &wc,
+            .mtp_step_ms = 3.5,
+            .streams_exact = true,
+            .hidden_rows = true,
+            .batch_rows = 24,
+            .max_streams = 4,
+            .shared_costs = &sc,
+            .draft_probabilities = false,
+            .draft_streams = true,
+        };
+        var cfg = try lanes.Config.init(gpa, facts, 24, 23);
+        defer cfg.deinit(gpa);
+        var clk: lanes.fake.FixedClock = .{};
+        var eng = lanes.Engine.init(gpa, &cfg, fake.backend(), clk.clock());
+        defer eng.deinit();
+        const p_a = [_]u32{ 1, 2, 3, 4, 5 };
+        const p_b = [_]u32{ 10, 20, 30, 40, 50, 60 };
+        const p_c = [_]u32{ 7, 14, 21, 28, 35, 42, 49 };
+        var s_greedy = try lanes.Stream.init(gpa, .{ .id = "greedy", .prompt = &p_a, .max_new = 20, .sampling = null, .drafts = true });
+        defer s_greedy.deinit(gpa);
+        var s_sampled = try lanes.Stream.init(gpa, .{ .id = "sampled", .prompt = &p_b, .max_new = 20, .sampling = .{ .seed = 777, .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, .drafts = true });
+        defer s_sampled.deinit(gpa);
+        var s_minp = try lanes.Stream.init(gpa, .{ .id = "minp", .prompt = &p_c, .max_new = 20, .sampling = .{ .seed = 888, .temperature = 0.8, .top_k = 24, .top_p = 0.95, .min_p = 0.05 }, .drafts = true });
+        defer s_minp.deinit(gpa);
+        try eng.addStream(&s_greedy);
+        try eng.addStream(&s_sampled);
+        try eng.addStream(&s_minp);
+        while (eng.activeCount() > 0) try eng.step();
+        // Every stream in the mixed batch achieves 100.0% acceptance!
+        try std.testing.expect(s_greedy.drafted > 0 and s_greedy.accepted == s_greedy.drafted);
+        try std.testing.expect(s_sampled.drafted > 0 and s_sampled.accepted == s_sampled.drafted);
+        try std.testing.expect(s_minp.drafted > 0 and s_minp.accepted == s_minp.drafted);
+    }
+}
+
+test "W2-Merge Overlap 4: L3 16-row copy-burst + pass suppression + L4b local top-K + L2 Gumbel resume preserves exact q0+1+j" {
+    const gpa = std.testing.allocator;
+    const V: usize = 1024;
+    const q_lo = [4]usize{ 0, 512, 769, 257 };
+    const q_w = [4]usize{ 257, 257, 255, 255 };
+
+    // Prompt has a 44-token unique pattern [100..143], followed by a 2-token separator, followed by prefix [100..107] (8 tokens = enter_match).
+    // While the stream continues repeating [108..143], SuffixLookup proposes verbatim copies ramping 6 -> 12 -> 16 rows
+    // and suppresses solo DSpark passes (depth=0); once the copy ends at position prompt_len + 36, copy misses and DSpark
+    // resumes in coupled Gumbel mode at exact q0 = cache_len (predicting pos = q0 + 1 + j) with 100.0% acceptance!
+    const prompt_len: usize = 54;
+    var prompt_buf: [prompt_len]u32 = undefined;
+    for (0..44) |i| prompt_buf[i] = @intCast(100 + i);
+    prompt_buf[44] = 900;
+    prompt_buf[45] = 901;
+    for (0..8) |i| prompt_buf[46 + i] = @intCast(100 + i);
+    const copy_stop_pos: usize = prompt_len + 34; // 34 tokens verbatim copy, then stochastic Gumbel tail
+
+    const CombinedFake = struct {
+        const Self = @This();
+        const FLane = struct {
+            history: std.ArrayList(u32) = .empty,
+            held: [draft.max_block]u32 = undefined,
+            nheld: usize = 0,
+            base: usize = 0,
+            rows: std.ArrayList(u32) = .empty,
+        };
+        gpa: std.mem.Allocator,
+        lanes_map: std.AutoHashMapUnmanaged(*lanes.Stream, FLane) = .empty,
+        drawn: std.ArrayList(u32) = .empty,
+        last_samp: draft.PassSampling = .{},
+        max_copy_window_rows: usize = 0,
+        copy_rounds: usize = 0,
+        suppressed_passes: usize = 0,
+        gumbel_passes: usize = 0,
+        gumbel_drafted: usize = 0,
+        gumbel_accepted: usize = 0,
+
+        fn deinit(self: *Self) void {
+            var it = self.lanes_map.valueIterator();
+            while (it.next()) |l| {
+                l.history.deinit(self.gpa);
+                l.rows.deinit(self.gpa);
+            }
+            self.lanes_map.deinit(self.gpa);
+            self.drawn.deinit(self.gpa);
+        }
+
+        fn fillLogits(history: []const u32, out: *[V]f32) void {
+            const next_pos = history.len;
+            @memset(out, -6.0);
+            if (next_pos < copy_stop_pos) {
+                // Strongly peaked verbatim continuation matching prompt_buf[0..44]
+                const tok: usize = 100 + 8 + (next_pos - prompt_len);
+                out[tok] = 20.0;
+                return;
+            }
+            // Multi-candidate stochastic regime across all 4 vocab quarters
+            var h: u64 = 0x517cc1b727220a95 ^ (@as(u64, next_pos) *% 0x9E3779B97F4A7C15);
+            for (history) |tok| {
+                h = (h ^ tok) *% 0xBF58476D1CE4E5B9;
+                h ^= h >> 29;
+            }
+            for (0..24) |k| {
+                var z = h +% (@as(u64, k + 1) *% 0x9E3779B97F4A7C15);
+                z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+                z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+                z ^= z >> 31;
+                const q = k % 4;
+                const id = q_lo[q] + @as(usize, @intCast(z % q_w[q]));
+                const val: f32 = 3.0 - @as(f32, @floatFromInt(k)) * 0.08 + @as(f32, @floatFromInt(z & 15)) * 0.01;
+                if (val > out[id]) out[id] = val;
+            }
+        }
+
+        fn backend(self: *Self) be.Backend {
+            return .{ .ptr = self, .vtable = &.{
+                .prefill = prefill,
+                .first = first,
+                .queue = queue,
+                .read = read,
+                .verify = verify,
+                .keep = keep,
+                .draft = draftReq,
+                .release = release,
+            } };
+        }
+
+        fn of(ptr: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ptr));
+        }
+
+        fn prefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
+            const self = of(ptr);
+            const g = try self.lanes_map.getOrPut(self.gpa, s);
+            if (g.found_existing) {
+                g.value_ptr.history.clearRetainingCapacity();
+                g.value_ptr.rows.clearRetainingCapacity();
+                g.value_ptr.nheld = 0;
+            } else g.value_ptr.* = .{};
+            try g.value_ptr.history.appendSlice(self.gpa, s.prompt());
+        }
+
+        fn first(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+            const self = of(ptr);
+            const l = self.lanes_map.getPtr(s).?;
+            if (position != l.history.items.len) return error.PositionMismatch;
+            var lg: [V]f32 = undefined;
+            fillLogits(l.history.items, &lg);
+            const tok = try draw(&lg, position, s.sampling);
+            try self.drawn.append(self.gpa, tok);
+            return self.drawn.items.len - 1;
+        }
+
+        fn queue(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
+            const self = of(ptr);
+            const l = self.lanes_map.getPtr(s).?;
+            const tok: u32 = switch (feed) {
+                .handle => |h| self.drawn.items[h],
+                .value => |v| v,
+            };
+            try l.history.append(self.gpa, tok);
+            if (position != l.history.items.len) return error.PositionMismatch;
+            var lg: [V]f32 = undefined;
+            fillLogits(l.history.items, &lg);
+            const next = try draw(&lg, position, s.sampling);
+            try self.drawn.append(self.gpa, next);
+            return self.drawn.items.len - 1;
+        }
+
+        fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
+            return of(ptr).drawn.items[handle];
+        }
+
+        fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+            const self = of(ptr);
+            var lg: [V]f32 = undefined;
+            for (windows, out) |w, o| {
+                // Enforce exact production row_limit & L4b-exact local top-K eligibility (R <= 16 solo copy, top_k+8 <= 64)
+                const row_limit: usize = if (w.copy and windows.len == 1 and w.masks.len == 0 and w.held == 0) max_copy_rows else window_rows;
+                if (w.rows() > row_limit) return error.WindowTooWide;
+                if (w.copy) {
+                    self.copy_rounds += 1;
+                    self.max_copy_window_rows = @max(self.max_copy_window_rows, w.rows());
+                }
+                const l = self.lanes_map.getPtr(w.stream).?;
+                const start: usize = @intCast(w.stream.cache_len);
+                for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
+                l.base = l.history.items.len;
+                l.rows.clearRetainingCapacity();
+                try l.rows.append(self.gpa, w.pending);
+                try l.rows.appendSlice(self.gpa, l.held[0..w.held]);
+                try l.rows.appendSlice(self.gpa, w.tokens);
+                @memcpy(o.drafts, l.rows.items[1..]);
+                for (0..l.rows.items.len) |r| {
+                    l.history.shrinkRetainingCapacity(l.base);
+                    try l.history.appendSlice(self.gpa, l.rows.items[0 .. r + 1]);
+                    fillLogits(l.history.items, &lg);
+                    // Simulate L4b-exact top_k_local candidate selection -> drawCandidates
+                    if (w.stream.sampling) |sm| {
+                        const smp: sampling.Sampling = .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p };
+                        const cc = sampling.candidateCount(V, smp);
+                        try std.testing.expect(cc <= sampling.max_candidates);
+                        var cvals: [sampling.max_candidates]f32 = undefined;
+                        var cids: [sampling.max_candidates]i64 = undefined;
+                        const got_c = sampling.topCandidates(&lg, cc, cvals[0..cc], cids[0..cc]);
+                        try std.testing.expectEqual(cc, got_c);
+                        o.sampled[r] = try drawCandidates(cvals[0..got_c], cids[0..got_c], V, w.positions[r], w.stream.sampling);
+                    } else {
+                        o.sampled[r] = try draw(&lg, w.positions[r], null);
+                    }
+                }
+                if (!w.copy and w.held > 0) {
+                    self.gumbel_drafted += w.held;
+                    for (0..w.held) |j| {
+                        if (o.sampled[j] == o.drafts[j]) self.gumbel_accepted += 1 else break;
+                    }
+                }
+                l.history.shrinkRetainingCapacity(l.base);
+                try l.history.appendSlice(self.gpa, l.rows.items);
+                l.nheld = 0;
+            }
+        }
+
+        fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+            const self = of(ptr);
+            for (windows, paths) |w, path| {
+                const l = self.lanes_map.getPtr(w.stream).?;
+                l.history.shrinkRetainingCapacity(l.base);
+                for (path) |r| try l.history.append(self.gpa, l.rows.items[r]);
+            }
+        }
+
+        fn draftReq(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+            const self = of(ptr);
+            var lg: [V]f32 = undefined;
+            for (requests) |r| {
+                const l = self.lanes_map.getPtr(r.stream).?;
+                l.nheld = 0;
+                if (r.depth == 0) {
+                    // Suppressed solo copy pass: dr.samp (`last_samp`) must remain untouched
+                    self.suppressed_passes += 1;
+                    continue;
+                }
+                self.gumbel_passes += 1;
+                var guess: std.ArrayList(u32) = .empty;
+                defer guess.deinit(self.gpa);
+                if (r.rows) |path| {
+                    try guess.appendSlice(self.gpa, l.history.items[0..l.base]);
+                    for (path) |row| try guess.append(self.gpa, l.rows.items[row]);
+                } else try guess.appendSlice(self.gpa, l.history.items);
+                if (r.position != guess.items.len + 1) return error.PositionMismatch;
+                const pending: u32 = if (r.rows == null)
+                    switch (r.first.?) {
+                        .handle => |h| self.drawn.items[h],
+                        .value => |v| v,
+                    }
+                else
+                    r.follow[r.follow.len - 1];
+                try guess.append(self.gpa, pending);
+
+                const q0_val: u64 = r.position - 1;
+                const ps = passSamplingFor(true, q0_val, r.stream.sampling, r.stream.grammar != null);
+                self.last_samp = ps;
+                const k_steps = @min(@as(usize, r.depth), draft.max_block);
+                for (0..k_steps) |j| {
+                    fillLogits(guess.items, &lg);
+                    var shards: [4][draft.gumbel_k_max]draft.MarkovCand = undefined;
+                    for (0..4) |rank| draft.hostShardTopK(lg[q_lo[rank]..][0..q_w[rank]], q_lo[rank], ps, &shards[rank]);
+                    const picked = try draft.hostPickKeyed(&shards, ps, j);
+                    l.held[j] = picked;
+                    try guess.append(self.gpa, picked);
+                }
+                l.nheld = k_steps;
+            }
+        }
+
+        fn release(ptr: *anyopaque, s: *lanes.Stream) void {
+            const self = of(ptr);
+            if (self.lanes_map.fetchRemove(s)) |kv| {
+                var l = kv.value;
+                l.history.deinit(self.gpa);
+                l.rows.deinit(self.gpa);
+            }
+        }
+    };
+
+    const sm: lanes.Sampling = .{ .seed = 2026, .temperature = 0.7, .top_k = 20, .top_p = 0.95 };
+    var wc: [window_rows]lanes.config.Cost = undefined;
+    for (&wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
+    var sc: [16]lanes.config.Cost = undefined;
+    for (&sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = 20.0 + @as(f64, @floatFromInt(i)) * 4.0 };
+    const facts: lanes.Model = .{
+        .exact_width = window_rows,
+        .copy_width = max_copy_rows,
+        .suppress_copy_pass = true,
+        .gpu_tokens = false,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .drafts = 5,
+        .window_costs = &wc,
+        .mtp_step_ms = 3.5,
+        .streams_exact = true,
+        .hidden_rows = true,
+        .batch_rows = 16,
+        .max_streams = 4,
+        .shared_costs = &sc,
+        .draft_probabilities = false,
+        .draft_streams = true,
+    };
+
+    // Serial baseline (no drafts, no copy)
+    var fake_serial: CombinedFake = .{ .gpa = gpa };
+    defer fake_serial.deinit();
+    var cfg_s = try lanes.Config.init(gpa, facts, 16, 15);
+    defer cfg_s.deinit(gpa);
+    var clk_s: lanes.fake.FixedClock = .{};
+    var eng_s = lanes.Engine.init(gpa, &cfg_s, fake_serial.backend(), clk_s.clock());
+    defer eng_s.deinit();
+    var s_serial = try lanes.Stream.init(gpa, .{ .id = "serial", .prompt = &prompt_buf, .max_new = 60, .sampling = sm, .drafts = false });
+    defer s_serial.deinit(gpa);
+    try eng_s.addStream(&s_serial);
+    while (!s_serial.finished) try eng_s.step();
+
+    // Combined L3 (16-row copy + suppress) + L4b-exact (topk_local) + L2 (Gumbel resume)
+    var fake_all: CombinedFake = .{ .gpa = gpa };
+    defer fake_all.deinit();
+    var cfg_a = try lanes.Config.init(gpa, facts, 16, 15);
+    defer cfg_a.deinit(gpa);
+    var clk_a: lanes.fake.FixedClock = .{};
+    var eng_a = lanes.Engine.init(gpa, &cfg_a, fake_all.backend(), clk_a.clock());
+    defer eng_a.deinit();
+    var lookup = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 });
+    defer lookup.deinit();
+    var s_all = try lanes.Stream.init(gpa, .{
+        .id = "combined",
+        .prompt = &prompt_buf,
+        .max_new = 60,
+        .sampling = sm,
+        .drafts = true,
+        .proposer = lookup.proposer(),
+    });
+    defer s_all.deinit(gpa);
+    try eng_a.addStream(&s_all);
+    while (!s_all.finished) try eng_a.step();
+
+    // Exact bit-identical output + copy burst ramp > 6 + suppressed pass + 100% Gumbel resume acceptance
+    try std.testing.expectEqualSlices(u32, s_serial.emitted(), s_all.emitted());
+    try std.testing.expect(fake_all.copy_rounds >= 3);
+    try std.testing.expect(fake_all.max_copy_window_rows > window_rows);
+    try std.testing.expect(fake_all.max_copy_window_rows <= max_copy_rows);
+    try std.testing.expect(fake_all.suppressed_passes > 0);
+    try std.testing.expect(fake_all.gumbel_passes > 0);
+    try std.testing.expect(fake_all.gumbel_drafted > 0);
+    try std.testing.expectEqual(fake_all.gumbel_drafted, fake_all.gumbel_accepted);
 }
